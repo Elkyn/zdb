@@ -40,11 +40,11 @@ The verifier checks uncached Blood release results, SDK type checking and tests,
 | W3 | One-field patch | Synchronous update of a 32 KiB record. |
 | W4, W5 | Sorted top 20 | W4 has no row policy. W5 applies a selective policy. |
 | W6 | Idle connection state | Connection registration and release in memory. Cumulative allocated bytes per context and process RSS change measure different things. |
-| W7, W8 | Selective subscriptions and broadcast | Asynchronous writes, event matching, outbound filtering and local queue drains. There are no TCP clients in these two runs. |
+| W7, W8 | Selective subscriptions and broadcast | Stock runs use asynchronous writes, matching and queue retirement. Use `--authorized-delivery` to measure a synchronous commit and member-authorized delivery. Both modes run inside the process. |
 | W9 | Reconnect after a retention gap | Journal catch-up and a fallback snapshot for an expired cursor. |
 | W10 | Offline mutation replay | Asynchronous apply, receipt hits and conflicts. Throughput includes automatic WAL barriers and one final explicit sync. Individual operation timings exclude the final sync. |
 | W11 | Subtree deletion | A synchronous range deletion and flush followed by compaction. Throughput counts covered records. Latency samples describe the delete and individual maintenance steps. |
-| W12 | Continuous load | 60% synchronous writes, 30% point reads and 10% queries with compaction and garbage collection. |
+| W12 | Continuous load | 60% synchronous writes, 30% point reads and 10% queries. Check compaction every ten operations. Run a GC step every twenty operations with a 64-key inspection limit and 50 retained revisions. |
 | W13 | Vector retrieval | In-memory 128-dimensional cosine search for ten neighbors. |
 | W14 | Field filters | Prefix, tag and existence predicates. |
 | W15 | Aggregation | Grouping, sum and average with row filtering. |
@@ -75,6 +75,100 @@ For local disk tests the default mode syncs the WAL with its inline sequence wat
 
 Report median throughput from repeated runs alongside latency percentiles and operation counts. Alternate engine order. If a run loses a reply, returns the wrong row count or fails the durability checks, keep the error and exclude the run from speed comparisons. Do not infer a cold-cache result from restarting the database process. The operating system can retain file pages.
 
+## Hemefox and Zig on one machine
+
+Use Node.js 24 or later, Blood 0.0.28 and Zig 0.17.1. The reference build reads commit `8d57d98` from Git. If the object is in another checkout, set `ZIG_REFERENCE_REPO` to its path. Both builds extract private copies under `build/`.
+
+```sh
+node bench/compare/build_release.mjs
+node bench/compare/build_reference.mjs
+node bench/compare/run_paired.mjs > build/paired.json
+node bench/compare/run_delivery.mjs > build/delivery.json
+node bench/compare/run_paired.mjs --verify build/paired.json
+node bench/compare/run_delivery.mjs --verify build/delivery.json
+```
+
+The paired run starts each embedded workload in its own process with a fresh directory. The WebSocket suite uses the same Hemefox client binary for both servers. E1 through E7 use a loopback development server. E8 starts a separate server with HS256 JWT verification, membership checks and row policies. Each pair alternates which engine runs first. Before each launch, at least 90% of aggregate CPU time must be idle over a one-second interval. The driver retains every completed timing and stops if it cannot get a quiet interval in a minute.
+
+Both engines use their release builds, the same default seed and an inline WAL watermark. Synchronous writes request `F_FULLFSYNC` on macOS or `fdatasync` on Linux. The embedded Hemefox driver rejects any fallback or failed file barrier when recording a comparison. The Zig driver and the WebSocket client do not expose fallback counts. W10 replays asynchronous mutations through a final explicit sync. Automatic barriers depend on how quickly each MemTable fills.
+
+Four details affect interpretation.
+
+- W1 times the direct LSM phase. A separately timed map lookup does not serve these reads. W6 counts registered contexts. Its two memory counters measure different things, so only rates are compared.
+- Hemefox retains mutation results in retry receipts. Zig records an absent result for these mutations. W3 and W11 therefore write different numbers of bytes for identical input documents.
+- W12 caps GC inspections at 64 keys per step in both engines. Hemefox uses the same resumable collector as the server. Sweeps that delete rows, elapsed time, compaction count and write amplification are included in the raw data.
+- W16 returns ten results per query in both engines. A document found by both search indexes needs one primary read and policy decision in Hemefox. The two engines count filtered candidates differently.
+
+The median paired rate favored Hemefox on 21 of 26 workloads, using the authorized delivery rows for W7 and W8. Zig led on subtree deletion (W11), collection groups (W18), concurrent point reads (E2), single-client writes (E3) and subscriber throughput (E7). Zig led all six E3 pairs. The other four ranges include pairs in both directions. The measurements cannot isolate disk time from other costs.
+
+For E7 the median per-run p99 delay after the write acknowledgment was 104.45 µs for Hemefox and 129.45 µs for Zig. The E7 row below includes the commit as well.
+
+### Paired results
+
+Hemefox `23caaa93d9d2` and Zig `8d57d98003d3` ran on the same Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. The lowest aggregate idle CPU reading in the second before a measured process started was 90.5%.
+
+Each row uses six pairs. Rates are median operations per second. The p99 columns are medians of per-run percentiles in microseconds. The ratio is the median of the six Hemefox/Zig rate ratios. The range includes every pair. A ratio over 1 favors Hemefox. [Full measurements](../bench/results/paired.json) include the build hashes, arguments and counters.
+
+| ID | Operation | Hemefox/s | Zig/s | Hemefox p99 µs | Zig p99 µs | Rate ratio | Pair range |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W1 | Exact LSM read | 901,302.4 | 579,443.1 | 1.6 | 2.5 | 1.546 | 1.396–1.879 |
+| W2 | Index write sweep | 229.8 | 224.2 | 18,087.9 | 31,916 | 1.026 | 1.013–1.035 |
+| W3 | 32 KiB patch | 186.1 | 127.9 | 42,205.2 | 53,084.2 | 1.460 | 1.429–1.492 |
+| W4 | Indexed top 20 | 30,052.7 | 27,275.1 | 55.4 | 56.4 | 1.191 | 1.044–1.495 |
+| W5 | Selective RLS top 20 | 7,554.4 | 5,075.6 | 225.3 | 374.8 | 1.499 | 1.370–1.553 |
+| W6 | Register idle context | 12,730,828.8 | 7,152,739.4 | 0.1 | 1 | 1.774 | 0.910–2.032 |
+| W7 | Mixed subscriptions¹ | 2,457.8 | 1,879.3 | 806.9 | 11,993.1 | — | — |
+| W8 | Broadcast¹ | 792 | 362.6 | 2,059.8 | 4,216.5 | — | — |
+| W9 | Reconnect | 70,406.7 | 63,795.9 | 45.9 | 47 | 1.087 | 1.039–1.272 |
+| W10 | Offline replay | 6,920 | 6,620.4 | 99.6 | 84.7 | 1.037 | 0.923–1.116 |
+| W11 | Subtree records removed | 45,439.8 | 48,134.6 | 27,721.7 | 25,612.3 | 0.950 | 0.867–1.032 |
+| W12 | Mixed load | 242.6 | 220.8 | 17,825.8 | 18,874.4 | 1.090 | 1.067–1.102 |
+| W13 | HNSW 128D | 28,470.1 | 27,456.3 | 44.3 | 47 | 1.038 | 1.035–1.047 |
+| W14 | Field filters | 2,965.7 | 2,032.3 | 1,014.8 | 1,716.2 | 1.457 | 1.446–2.149 |
+| W15 | Aggregation | 1,385.9 | 1,050.1 | 2,310.1 | 2,981.9 | 1.318 | 1.207–1.365 |
+| W16 | Hybrid RRF | 2,611.4 | 1,752.1 | 790.5 | 1,646.6 | 1.487 | 1.442–1.543 |
+| W17 | Geographic search | 2,547.6 | 2,217.9 | 1,065 | 1,170.4 | 1.149 | 0.787–1.296 |
+| W18 | Collection group | 3,295.6 | 3,310.7 | 641 | 575 | 0.985 | 0.716–1.360 |
+| E1 | Point read, 1 client | 28,571 | 26,514.1 | 61.2 | 63.9 | 1.086 | 0.975–1.115 |
+| E2 | Point read, 8 clients | 80,027.1 | 81,508.4 | 188.4 | 181.2 | 0.976 | 0.922–1.139 |
+| E3 | Write, 1 client | 275.2 | 283.6 | 4,685.8 | 4,259.8 | 0.970 | 0.948–0.979 |
+| E4 | Write, 16 clients | 3,404.5 | 2,021 | 8,077.3 | 8,650.8 | 1.658 | 1.608–1.737 |
+| E5 | Indexed top 20 | 13,011.6 | 11,226.1 | 129.8 | 158.7 | 1.166 | 1.081–1.304 |
+| E6 | Cursor page | 8,767.3 | 6,556.1 | 157.2 | 339.6 | 1.416 | 0.803–1.559 |
+| E7 | Subscriber delta | 4,017.2 | 4,029.2 | 4,325.4 | 4,276.2 | 0.997 | 0.980–1.008 |
+| E8 | JWT, write and query² | 4,783.1 | 2,904.8 | 8,282.1 | 8,159.2 | 1.646 | 1.516–1.772 |
+
+¹ W7 and W8 measure the stock queue paths. W7 maintains five top-k views in Hemefox and one in Zig. These rates do not measure authorized delivery. See the separate delivery trials below.
+
+² E8 counts each JWT refresh, RLS write and RLS query as one operation. Both servers also rejected a cross-organization read.
+
+W13 used 10,000 vectors of 128 dimensions, k = 10 and ef = 64. Both engines reported recall@10 of 89.5%.
+
+## Authorized realtime delivery
+
+The stock embedded drivers retire queue entries before delivery. For the delivery test, both engines use 4,096 authenticated subscriptions, the default per-tenant quota. Each writer waits for a durable sequence advance. Every drain applies the membership policy, and the driver verifies event and view-delta counts. A resync, a failed registration or a missing delivery invalidates the sample. This measures local dispatch through the authorized drain. For socket delivery, use E7.
+
+The [Zig driver patch](../bench/compare/zig_delivery.patch) changes only W7 and W8 in the archived benchmark source. It leaves the engine and the stock binaries intact. W7 uses 2,048 exact paths and 2,048 subscribers to one shared top-ten query. W8 targets one hot record with 3,276 matching subscriptions and 820 nonmatching subscriptions.
+
+### Delivery results
+
+Hemefox `23caaa93d9d2` and Zig `8d57d98003d3` ran on Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64, APFS SSD. Both requested `F_FULLFSYNC` with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. The Zig driver checks the durable sequence after every write and does not record the OS fallback count.
+
+The [24 process runs](../bench/results/delivery.json) form six pairs per workload. The table reports median writes per second, median per-process p99 in milliseconds and the median paired rate ratio (Hemefox divided by Zig). A ratio above 1 favors Hemefox. The range covers all six pairs.
+
+| Workload | Writes | Events | View deltas | Hemefox/s | Zig/s | Hemefox p99 ms | Zig p99 ms | Rate ratio | Pair range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Paths and one top-10 query | 150 | 10240 | 614400 | 126.74 | 119.38 | 20.71 | 21.43 | 1.06 | 0.94–1.17 |
+| 80% matching paths | 10 | 32760 | 0 | 136.27 | 127.66 | 7.88 | 8.64 | 1.07 | 0.70–1.11 |
+
+## Verify the published tables
+
+These checks recompute each pair and validate the source against its Git commit. Run them from a checkout with the measured commits in its history.
+
+```sh
+node bench/compare/run_paired.mjs --verify-tables bench/results/paired.json --historical
+node bench/compare/run_delivery.mjs --verify-tables bench/results/delivery.json --historical
+```
 
 ## Reproduce a recorded build
 

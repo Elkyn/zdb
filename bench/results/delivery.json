@@ -1,0 +1,2001 @@
+{
+  "format": 1,
+  "smoke": false,
+  "started": "2027-01-02T10:49:09.415Z",
+  "completed": "2027-01-02T10:49:52.376Z",
+  "source": {
+    "commit": "23caaa93d9d2ed715ada33bcdcc6298d9b812edd",
+    "dirty": false,
+    "inputs_sha256": "85cfa6f843fae32fadb39108505b494b699bf3a6336ca53552896c977f0a204b"
+  },
+  "binary_sha256": "8ee2aa0a0eb9cdb64a122ac92a9f060f2d4ee6cb1f6c8608efb810201756ac7d",
+  "build": {
+    "format": 2,
+    "source": {
+      "commit": "23caaa93d9d2ed715ada33bcdcc6298d9b812edd",
+      "dirty": false,
+      "inputs_sha256": "85cfa6f843fae32fadb39108505b494b699bf3a6336ca53552896c977f0a204b"
+    },
+    "tree": "64e35b2fe4ae119d328a8332b46e211be2c884b3",
+    "archive_sha256": "1270b840d81b0d5ab44c1890aa63a7996096dbf768a8f1bd0e1ecb33930977a8",
+    "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
+    "platform": "darwin",
+    "arch": "arm64",
+    "command": "bash scripts/build.sh tools",
+    "blood_cpu": null,
+    "started": "2027-01-02T10:38:51.159Z",
+    "completed": "2027-01-02T10:38:57.820Z",
+    "log": [
+      "Building for Darwin arm64, CPU default, CRC provider arm_crc",
+      "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
+      "ok: built zdb_bench.arm_crc.main -> build/bin/hemefox-bench",
+      "hemefox --verify-crc",
+      "CRC-32C, WAL and SST format verification passed",
+      "hemefox-bench --verify-crc",
+      "CRC-32C, WAL and SST format verification passed"
+    ],
+    "binaries": {
+      "hemefox": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+      "hemefox-bench": "8ee2aa0a0eb9cdb64a122ac92a9f060f2d4ee6cb1f6c8608efb810201756ac7d"
+    },
+    "checks": {
+      "hemefox": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      },
+      "hemefox-bench": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "8ee2aa0a0eb9cdb64a122ac92a9f060f2d4ee6cb1f6c8608efb810201756ac7d",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      }
+    }
+  },
+  "reference": {
+    "commit": "8d57d98003d3258ef5b1e3b6be8667a2cbb7325b",
+    "tree": "63f65b1681c57c309f599158c1b2d77065138b10",
+    "compiler": "0.17.1",
+    "commands": [
+      [
+        "build",
+        "bench-build",
+        "server",
+        "-Doptimize=ReleaseFast"
+      ],
+      [
+        "build",
+        "bench-build",
+        "-Doptimize=ReleaseFast"
+      ]
+    ],
+    "original_sha256": "4032d1b2d1fb44b6684ca0bb000581ef901a51ee61013b4a7830548f6cc0bc78",
+    "delivery_sha256": "236f4ec6305039f35036e34c32879f31e0c9709ecb750c527c2b3925c1379642",
+    "patch_sha256": "5a598eaae5ea6f31867b67981c76f1a8c08ff781bc01d1624be0bd3b5f1ae96b",
+    "archive_sha256": "a017533e89c0c04d9d656f6608635423601deacb22d6200b090edf52b6257470",
+    "started": "2027-01-02T10:14:22.549Z",
+    "completed": "2027-01-02T10:16:43.626Z",
+    "os": "darwin",
+    "arch": "arm64",
+    "binaries": {
+      "zdb-server": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+      "zdb-bench": "6fc81c74da0790c23e3a46036076f1f561d23f2aa971ffe3212b924befad4862",
+      "zdb-delivery": "d24bc5970d59cff5090cc464a20691eba28d1c47904f330a54e1fa65ae7995f5"
+    }
+  },
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "25.4.0",
+    "cpu": "Apple M5 Max",
+    "memory_bytes": 51539607552,
+    "node": "v26.13.0",
+    "storage": {
+      "observed_at": "2027-01-02T10:49:09.423Z",
+      "filesystem": "APFS",
+      "medium": "SSD",
+      "location": "Internal",
+      "protocol": "Apple Fabric",
+      "bytes": 1995165736960
+    }
+  },
+  "summary": [
+    {
+      "id": 7,
+      "writes": 150,
+      "subscribers": 4096,
+      "events": 10240,
+      "view_deltas": 614400,
+      "median_paired_rate_ratio": 1.0570150612922835,
+      "min_paired_rate_ratio": 0.9425241804857935,
+      "max_paired_rate_ratio": 1.1711421539575015,
+      "hemefox": {
+        "ops_per_sec": 126.74000000000001,
+        "p50_us": 7847.936,
+        "p99_us": 20709.376
+      },
+      "zig": {
+        "ops_per_sec": 119.38499999999999,
+        "p50_us": 8208.384,
+        "p99_us": 21430.272
+      }
+    },
+    {
+      "id": 8,
+      "writes": 10,
+      "subscribers": 4096,
+      "events": 32760,
+      "view_deltas": 0,
+      "median_paired_rate_ratio": 1.0703766309914953,
+      "min_paired_rate_ratio": 0.7009937512043384,
+      "max_paired_rate_ratio": 1.1086275529048055,
+      "hemefox": {
+        "ops_per_sec": 136.26999999999998,
+        "p50_us": 7372.8,
+        "p99_us": 7880.704
+      },
+      "zig": {
+        "ops_per_sec": 127.66,
+        "p50_us": 7913.472,
+        "p99_us": 8639.492
+      }
+    }
+  ],
+  "samples": [
+    {
+      "trial": 0,
+      "id": 7,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17240,
+          "total": 18060
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 187,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 1399.625,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "4096 active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1181.101,
+            "ops_per_sec": 127,
+            "p50_us": 7880.704,
+            "p95_us": 8552.448,
+            "p99_us": 20905.984,
+            "p999_us": 21002.375,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=487104B",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 1,
+              "retired_items": 0,
+              "events": 10240,
+              "view_deltas": 614400,
+              "segment_syncs": 150,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 487104,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 0,
+      "id": 7,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17360,
+          "total": 17970
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 1455.165,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "Active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1274.422,
+            "ops_per_sec": 117.7,
+            "p50_us": 8339.456,
+            "p95_us": 9404.416,
+            "p99_us": 20905.984,
+            "p999_us": 21430.272,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=488192B, events=10240, view_deltas=614400"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 488192,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 0,
+      "id": 8,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 16900,
+          "total": 18080
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 83.886,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 50.93,
+            "ops_per_sec": 196.35,
+            "p50_us": 5062.656,
+            "p95_us": 5939,
+            "p99_us": 5939,
+            "p999_us": 5939,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=661752, events=32760, view_deltas=0"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 661752,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 0,
+      "id": 8,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17500,
+          "total": 18040
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 13,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 155.888,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 72.654,
+            "ops_per_sec": 137.64,
+            "p50_us": 7192.576,
+            "p95_us": 7913.472,
+            "p99_us": 7913.472,
+            "p999_us": 7913.472,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=638820",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 0,
+              "retired_items": 0,
+              "events": 32760,
+              "view_deltas": 0,
+              "segment_syncs": 10,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 638820,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "id": 8,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17460,
+          "total": 18010
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 13,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 154.913,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 71.949,
+            "ops_per_sec": 138.99,
+            "p50_us": 7159.808,
+            "p95_us": 7782.4,
+            "p99_us": 7782.4,
+            "p999_us": 7782.4,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=638820",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 0,
+              "retired_items": 0,
+              "events": 32760,
+              "view_deltas": 0,
+              "segment_syncs": 10,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 638820,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "id": 8,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17290,
+          "total": 18030
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 136.982,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 77.006,
+            "ops_per_sec": 129.86,
+            "p50_us": 7847.936,
+            "p95_us": 8661,
+            "p99_us": 8661,
+            "p999_us": 8661,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=661752, events=32760, view_deltas=0"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 661752,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "id": 7,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17340,
+          "total": 17980
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 1299.059,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "Active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1117.812,
+            "ops_per_sec": 134.19,
+            "p50_us": 7421.952,
+            "p95_us": 9338.88,
+            "p99_us": 22347.776,
+            "p999_us": 23396.352,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=488192B, events=10240, view_deltas=614400"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 488192,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "id": 7,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17390,
+          "total": 18060
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 187,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 1397.622,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "4096 active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1185.977,
+            "ops_per_sec": 126.48,
+            "p50_us": 7815.168,
+            "p95_us": 8421.376,
+            "p99_us": 20250.624,
+            "p999_us": 21540.875,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=487104B",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 1,
+              "retired_items": 0,
+              "events": 10240,
+              "view_deltas": 614400,
+              "segment_syncs": 150,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 487104,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "id": 7,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17360,
+          "total": 18040
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 187,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 1395.005,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "4096 active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1187.61,
+            "ops_per_sec": 126.3,
+            "p50_us": 7847.936,
+            "p95_us": 8617.984,
+            "p99_us": 21168.128,
+            "p999_us": 21517.334,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=487104B",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 1,
+              "retired_items": 0,
+              "events": 10240,
+              "view_deltas": 614400,
+              "segment_syncs": 150,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 487104,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "id": 7,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17180,
+          "total": 17990
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 1373.899,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "Active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1177.056,
+            "ops_per_sec": 127.44,
+            "p50_us": 7847.936,
+            "p95_us": 9273.344,
+            "p99_us": 17235.968,
+            "p999_us": 21954.56,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=488192B, events=10240, view_deltas=614400"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 488192,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "id": 8,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 16680,
+          "total": 18090
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 145.233,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 80.285,
+            "ops_per_sec": 124.56,
+            "p50_us": 8044.544,
+            "p95_us": 9063,
+            "p99_us": 9063,
+            "p999_us": 9063,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=661752, events=32760, view_deltas=0"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 661752,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "id": 8,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17310,
+          "total": 18010
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 13,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 160.835,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 74.276,
+            "ops_per_sec": 134.63,
+            "p50_us": 7585.792,
+            "p95_us": 7847.936,
+            "p99_us": 7847.936,
+            "p999_us": 7847.936,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=638820",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 0,
+              "retired_items": 0,
+              "events": 32760,
+              "view_deltas": 0,
+              "segment_syncs": 10,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 638820,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "id": 8,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17470,
+          "total": 18100
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 13,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 157.428,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 73.103,
+            "ops_per_sec": 136.79,
+            "p50_us": 7356.416,
+            "p95_us": 7684.096,
+            "p99_us": 7684.096,
+            "p999_us": 7684.096,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=638820",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 0,
+              "retired_items": 0,
+              "events": 32760,
+              "view_deltas": 0,
+              "segment_syncs": 10,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 638820,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "id": 8,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17490,
+          "total": 18030
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 138.274,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 81.044,
+            "ops_per_sec": 123.39,
+            "p50_us": 8175.616,
+            "p95_us": 8722,
+            "p99_us": 8722,
+            "p999_us": 8722,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=661752, events=32760, view_deltas=0"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 661752,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "id": 7,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17450,
+          "total": 18000
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 1439.731,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "Active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1262.987,
+            "ops_per_sec": 118.77,
+            "p50_us": 8241.152,
+            "p95_us": 9469.952,
+            "p99_us": 22216.704,
+            "p999_us": 26490,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=488192B, events=10240, view_deltas=614400"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 488192,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "id": 7,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17380,
+          "total": 18050
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 187,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 1404.866,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "4096 active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1199.356,
+            "ops_per_sec": 125.07,
+            "p50_us": 7913.472,
+            "p95_us": 8552.448,
+            "p99_us": 20512.768,
+            "p999_us": 21247.833,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=487104B",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 1,
+              "retired_items": 0,
+              "events": 10240,
+              "view_deltas": 614400,
+              "segment_syncs": 150,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 487104,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "id": 7,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17320,
+          "total": 18090
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 187,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 1387.274,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "4096 active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1178.172,
+            "ops_per_sec": 127.32,
+            "p50_us": 7847.936,
+            "p95_us": 8683.52,
+            "p99_us": 21692.416,
+            "p999_us": 21692.416,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=487104B",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 1,
+              "retired_items": 0,
+              "events": 10240,
+              "view_deltas": 614400,
+              "segment_syncs": 150,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 487104,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "id": 7,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17390,
+          "total": 18070
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 1431.544,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "Active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1250.012,
+            "ops_per_sec": 120,
+            "p50_us": 8175.616,
+            "p95_us": 9535.488,
+            "p99_us": 21954.56,
+            "p999_us": 22085.632,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=488192B, events=10240, view_deltas=614400"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 488192,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "id": 8,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17480,
+          "total": 18060
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 107.373,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 61.402,
+            "ops_per_sec": 162.86,
+            "p50_us": 6144,
+            "p95_us": 7057,
+            "p99_us": 7057,
+            "p999_us": 7057,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=661752, events=32760, view_deltas=0"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 661752,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "id": 8,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17500,
+          "total": 18020
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 13,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 157.789,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 73.667,
+            "ops_per_sec": 135.75,
+            "p50_us": 7487.488,
+            "p95_us": 7979.008,
+            "p99_us": 7979.008,
+            "p999_us": 7979.008,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=638820",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 0,
+              "retired_items": 0,
+              "events": 32760,
+              "view_deltas": 0,
+              "segment_syncs": 10,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 638820,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 5,
+      "id": 8,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17270,
+          "total": 17990
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 13,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 162.123,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 74.46,
+            "ops_per_sec": 134.3,
+            "p50_us": 7389.184,
+            "p95_us": 8136.083,
+            "p99_us": 8136.083,
+            "p999_us": 8136.083,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=638820",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 0,
+              "retired_items": 0,
+              "events": 32760,
+              "view_deltas": 0,
+              "segment_syncs": 10,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 638820,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 5,
+      "id": 8,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=8",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17470,
+          "total": 18010
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 144.683,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 8,
+            "name": "Fan-out: 1 write -> N subscribers",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 10,
+            "elapsed_ms": 79.707,
+            "ops_per_sec": 125.46,
+            "p50_us": 7979.008,
+            "p95_us": 8617.984,
+            "p99_us": 8617.984,
+            "p999_us": 8617.984,
+            "detail": "subs=4096, candidates/write=3276.0, fanout=3276.0, peak_pending_socket_bytes=661752, events=32760, view_deltas=0"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 3276,
+          "subscription_fanout": 3276,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 661752,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 5,
+      "id": 7,
+      "engine": "zig",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096"
+      ],
+      "before": [
+        {
+          "idle": 17370,
+          "total": 18020
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "total_elapsed_ms": 1453.601,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "Active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1268.621,
+            "ops_per_sec": 118.24,
+            "p50_us": 8421.376,
+            "p95_us": 9404.416,
+            "p99_us": 20905.984,
+            "p999_us": 21392,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=488192B, events=10240, view_deltas=614400"
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_p50": 0,
+          "commit_latency_p95": 0,
+          "commit_latency_p99": 0,
+          "commit_latency_p999": 0,
+          "write_amplification": 1,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 488192,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": 0,
+          "storage_bytes_per_record": 0
+        }
+      }
+    },
+    {
+      "trial": 5,
+      "id": 7,
+      "engine": "hemefox",
+      "args": [
+        "--json",
+        "--workload=7",
+        "--subscribers=4096",
+        "--authorized-delivery"
+      ],
+      "before": [
+        {
+          "idle": 17400,
+          "total": 18050
+        }
+      ],
+      "data": {
+        "mode": "full",
+        "io_backend": "posix",
+        "file_sync": "F_FULLFSYNC (fsync fallback)",
+        "file_barriers": {
+          "primary": 187,
+          "fallback": 0,
+          "failed": 0
+        },
+        "crc32c": "arm_crc32c",
+        "wal_sync_durable_meta_per_commit": false,
+        "total_elapsed_ms": 1284.136,
+        "config": {
+          "duration_sec": 5,
+          "connections": 100000,
+          "subscribers": 4096,
+          "fanout_subscribers": 4096,
+          "records": 2000,
+          "offline_mutations": 1000
+        },
+        "workloads": [
+          {
+            "id": 7,
+            "name": "4096 active Class A & B subscriptions",
+            "durability_tier": "synchronous_wal",
+            "security_tier": "member_rls_delivery",
+            "ops": 150,
+            "elapsed_ms": 1083.234,
+            "ops_per_sec": 138.47,
+            "p50_us": 7225.344,
+            "p95_us": 8749.056,
+            "p99_us": 19595.264,
+            "p999_us": 22684.667,
+            "detail": "subs=4096 (A+B), shared_views=1, cands/w=2116.3, fanout/w=4164.3, peak_pending=487104B",
+            "realtime": {
+              "active_subscriptions": 4096,
+              "shared_views": 1,
+              "retired_items": 0,
+              "events": 10240,
+              "view_deltas": 614400,
+              "segment_syncs": 150,
+              "watermark_syncs": 0
+            }
+          }
+        ],
+        "index_sweep": [],
+        "observability_metrics": {
+          "commit_latency_samples": 0,
+          "setup_physical_bytes": 0,
+          "measured_physical_bytes": 0,
+          "measured_logical_bytes": 0,
+          "block_cache_hits": 0,
+          "block_cache_misses": 0,
+          "w10_automatic_wal_syncs": 0,
+          "w10_explicit_wal_syncs": 0,
+          "w10_watermark_syncs": 0,
+          "w12_working_set": 0,
+          "commit_latency_p50": null,
+          "commit_latency_p95": null,
+          "commit_latency_p99": null,
+          "commit_latency_p999": null,
+          "write_amplification": null,
+          "index_entries_per_write": 0,
+          "records_scanned_per_result": 0,
+          "subscription_candidates_per_write": 2116.2667,
+          "subscription_fanout": 4164.2667,
+          "changefeed_lag": 0,
+          "pending_socket_bytes": 487104,
+          "offline_replay_latency": 0,
+          "transaction_conflict_rate": 0,
+          "cache_hit_ratio": null,
+          "storage_bytes_per_record": 0
+        }
+      }
+    }
+  ]
+}
