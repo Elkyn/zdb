@@ -134,11 +134,11 @@ const cells = values => "| " + values.join(" | ") + " |";
 export function tables(summary) {
   const warm = summary.filter(r => r.suite === "node-compare");
   const cold = summary.filter(r => r.suite === "cold-disk");
-  const headings = ["Engine", "Get 1", "Get 16", "Top 20 1", "Top 20 16", "Insert 1", "Insert 16", "Fan-out"];
+  const headings = ["Engine", "Get (1)", "Get (16)", "Top 20 (1)", "Top 20 (16)", "Insert (1)", "Insert (16)", "Fan-out"];
   const columns = ["point_get_1c", "point_get_nc", "range_1c", "range_nc", "write_1c", "write_nc", "realtime_fanout"];
   const result = [];
   for (const key of ["ops_per_sec", "p99_ms"]) {
-    result.push(key === "ops_per_sec" ? "Median operations per second across six runs. Fan-out counts deliveries per second." :
+    result.push(key === "ops_per_sec" ? "Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second." :
       "Median of six per-run p99 latencies in milliseconds.", "", cells(headings), cells(["---", ...columns.map(() => "---:")]));
     for (const { info, rates } of warm) {
       result.push(cells([info.label, ...columns.map(c => rates[c] ?

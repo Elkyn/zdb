@@ -195,9 +195,9 @@ node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json
 
 Hemefox `ccf3d3593dbe` and Zig `8d57d98` ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. [All samples](../bench/results/engines.json) include durations, counts, driver versions and sync settings.
 
-Median operations per second across six runs. Fan-out counts deliveries per second.
+Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second.
 
-| Engine | Get 1 | Get 16 | Top 20 1 | Top 20 16 | Insert 1 | Insert 16 | Fan-out |
+| Engine | Get (1) | Get (16) | Top 20 (1) | Top 20 (16) | Insert (1) | Insert (16) | Fan-out |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Hemefox | 19,784.1 | 133,880.6 | 16,720.7 | 47,058.1 | 278.3 | 3,256.4 | 3,988.2 |
 | Zig 8d57d98 | 20,119.6 | 133,294.9 | 14,248.1 | 45,185.9 | 288.4 | 2,063.6 | 3,982.7 |
@@ -208,7 +208,7 @@ Median operations per second across six runs. Fan-out counts deliveries per seco
 
 Median of six per-run p99 latencies in milliseconds.
 
-| Engine | Get 1 | Get 16 | Top 20 1 | Top 20 16 | Insert 1 | Insert 16 | Fan-out |
+| Engine | Get (1) | Get (16) | Top 20 (1) | Top 20 (16) | Insert (1) | Insert (16) | Fan-out |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Hemefox | 0.114 | 0.281 | 0.084 | 1.041 | 4.259 | 7.72 | 4.419 |
 | Zig 8d57d98 | 0.112 | 0.281 | 0.093 | 0.933 | 4.171 | 8.522 | 4.592 |
