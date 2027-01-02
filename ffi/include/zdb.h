@@ -170,7 +170,9 @@ ZdbStatus zdb_get(
  *    "kind":"scalar|composite|array_contains|fulltext|vector|geo",
  *    "state":"ready|building|dropping",
  *    "fields":[{"name":"score","direction":"desc"}]}
- * or a Wire Codec `AdminIndexReq` payload.
+ * or a Wire Codec `AdminIndexReq` payload. At most 16 fields are
+ * accepted, with tighter limits for particular index kinds. JSON keys
+ * must be unique and valid for the selected kind. Omit unused options.
  * Dropping an unknown ID is a no-op. For an existing index, wire action 2
  * or state "dropping" retires the ID permanently and
  * advances one bounded page of index cleanup. Repeat the same drop
@@ -197,7 +199,8 @@ ZdbStatus zdb_drop_index_page(ZdbHandle* handle, uint32_t index_id, uint8_t* has
 
 /**
  * Registers a compiled RLS policy and any initial memberships in one
- * synchronous transaction. If supplied, memberships is an array of objects
+ * synchronous transaction. Unknown and duplicate JSON keys are rejected.
+ * If supplied, memberships is an array of objects
  * with org_id, uid and role strings. WRITE_BUSY means nothing was submitted.
  * On OUTCOME_UNKNOWN reopen and check the catalog before retrying.
  * `rules_json` is a UTF-8 JSON object with optional fields:
@@ -227,7 +230,8 @@ ZdbStatus zdb_pull_changes(
 /**
  * Pull strictly after a complete revision. Identity bytes use the same
  * encoding as zdb_mutate_auth. Authenticated empty pages always request
- * a fresh snapshot, echo the supplied cursor and mask the retention floor.
+ * a fresh snapshot, echo the normalized cursor and mask the retention floor.
+ * For UINT64_MAX, that cursor is revision 0 with ordinal UINT32_MAX.
  */
 ZdbStatus zdb_pull_changes_auth(
     ZdbHandle* handle,

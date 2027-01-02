@@ -3565,55 +3565,23 @@ priv fn handle_admin_restore_http(
             return HttpResponseData.error_json(400u16, "invalid_argument", "Configure separate archive and restore roots.")
         }
     }
-    let use_sigv4 = rt.config.archive_access_key_id.len() > 0u64 &&
-        rt.config.archive_secret_access_key.len() > 0u64 &&
-        (effective_ep.starts_with("http://") || effective_ep.starts_with("https://"))
-
-    if use_sigv4 && allow_legacy_lineage {
-        return HttpResponseData.error_json(400u16, "invalid_argument", "SigV4 restore requires lineage metadata")
+    let opts = zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+        backup_id_or_path: backup_id,
+        target_data_dir: canon_target.clone(),
+        archive_endpoint: effective_ep,
+        archive_bucket: archive_bucket,
+        signing_key: if rt.config.archive_signing_key.len() > 0u64 { .Some(rt.config.archive_signing_key.clone()) } else { .None },
+        bearer_token: if rt.config.archive_bearer_token.len() > 0u64 { .Some(rt.config.archive_bearer_token.clone()) } else { .None },
+        aws_access_key_id: rt.config.archive_access_key_id.clone(),
+        aws_secret_access_key: rt.config.archive_secret_access_key.clone(),
+        aws_session_token: rt.config.archive_session_token.clone(),
+        aws_region: rt.config.archive_region.clone(),
+        replay_wal,
+        node_id: source.clone(),
+        allow_legacy_lineage,
     }
-    let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = if use_sigv4 {
-        let client_res: Result<zdb_server.archive.local_object_store.ObjectStoreClient, zdb_server.background_workers.WorkerError> = try {
-            .Ok(zdb_server.background_workers.open_archive_client(rt.config, archive_bucket)?)
-        } catch {
-            e => .Err(e)
-        }
-        match move client_res {
-            .Err(_) => .Err(.ObjectStore(.InvalidEndpoint)),
-            .Ok(client) => try {
-                defer client.close()
-                .Ok(zdb_server.archive.backup_restore.BackupManager.restore_from_store_pitr_for_node(
-                    client,
-                    backup_id,
-                    canon_target,
-                    zdb_server.archive.backup_restore.default_max_total_backup_bytes,
-                    .None,
-                    .None,
-                    replay_wal,
-                    source,
-                )?)
-            } catch {
-                e => .Err(e)
-            },
-        }
-    } else {
-        let opts = zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
-            backup_id_or_path: backup_id,
-            target_data_dir: canon_target.clone(),
-            archive_endpoint: effective_ep,
-            archive_bucket: archive_bucket,
-            signing_key: if rt.config.archive_signing_key.len() > 0u64 { .Some(rt.config.archive_signing_key.clone()) } else { .None },
-            bearer_token: if rt.config.archive_bearer_token.len() > 0u64 { .Some(rt.config.archive_bearer_token.clone()) } else { .None },
-            replay_wal,
-            node_id: source.clone(),
-            allow_legacy_lineage,
-        }
-        try {
-            .Ok(zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?)
-        } catch {
-            e => .Err(e)
-        }
-    }
+    let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> =
+        try { zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)? }
     restore_response(move res, canon_target)
 }
 
@@ -3629,6 +3597,9 @@ priv fn restore_response(
             out.push_str("}")
             HttpResponseData.bytes(200u16, "application/json; charset=utf-8", out.into_vec())
         }
+        .Err(.InvalidRestoreCredentials) => HttpResponseData.error_json(
+            400u16, "invalid_argument", "SigV4 restore requires complete archive credentials and lineage metadata.",
+        ),
         .Err(.BackupBudgetExceeded) => HttpResponseData.error_json(
             413u16, "backup_too_large", "A backup file or the complete snapshot exceeds the restore limit",
         ),
@@ -3660,7 +3631,8 @@ priv fn restore_response(
         .Err(.ObjectStore(_)) | .Err(.WalArchive(.ObjectStore(_))) => HttpResponseData.error_json(
             502u16, "archive_unavailable", "Could not read the backup from the archive.",
         ),
-        .Err(.Storage(_)) | .Err(.Io(_)) | .Err(.WalArchive(.Io(_))) => HttpResponseData.error_json(
+        .Err(.RestoreWriteFailed) | .Err(.Storage(_)) | .Err(.Io(_)) |
+        .Err(.WalArchive(.Io(_))) => HttpResponseData.error_json(
             500u16, "restore_storage_failed", "Storage failed while preparing the restore. Check free space and the server log.",
         ),
         .Err(.CorruptBackupMeta) | .Err(.InvalidBackupPath) | .Err(.DuplicateBackupPath) |
@@ -4675,6 +4647,8 @@ test "HTTP security and GC reply write_busy before submission under immutable pr
 }
 
 test "HTTP restore distinguishes archive, size and local storage errors and reports recovery position" {
+    let invalid = restore_response(.Err(.InvalidRestoreCredentials), "target")
+    assert invalid.status == 400u16
     let large = restore_response(.Err(.BackupBudgetExceeded), "target")
     assert large.status == 413u16 && std.bytes.to_str(large.body.view_of())?.contains("backup_too_large")
     for cause in [zdb_server.archive.local_object_store.ObjectStoreError.RequestTimedOut,
@@ -4682,6 +4656,8 @@ test "HTTP restore distinguishes archive, size and local storage errors and repo
         let response = restore_response(.Err(.WalArchive(.ObjectStore(cause))), "target")
         assert response.status == 502u16 && std.bytes.to_str(response.body.view_of())?.contains("archive_unavailable")
     }
+    let failed = restore_response(.Err(.RestoreWriteFailed), "target")
+    assert failed.status == 500u16 && std.bytes.to_str(failed.body.view_of())?.contains("restore_storage_failed")
     let restored = restore_response(.Ok(zdb_server.archive.backup_restore.RestoreSummary {
         backup_name: "snapshot", previous_epoch: 1u64, replaced_epoch: .Some(2u64), new_epoch: 3u64,
         sst_count: 5u64, wal_count: 1u64, partitions_updated: 8u64, recovered_max_seq: 71u64,

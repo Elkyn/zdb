@@ -1,6 +1,4 @@
 /// Offline point-in-time recovery (PITR) CLI subcommand (`hemefox restore ...`).
-///
-/// Mirrors `server/restore_cli.zig` 1:1.
 namespace zdb_server.restore_cli
 
 @derive(Eq, Show)
@@ -16,7 +14,7 @@ pub enum RestoreCliError {
     Io(std.sys.IoError),
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct RestoreCliArgs {
     pub backup_id_or_path: str = "",
     pub target_data_dir: str = "",
@@ -451,7 +449,8 @@ pub fn print_restore_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --aws-session-token <tok>    AWS SigV4 session token (env: AWS_SESSION_TOKEN)")
     std.sys.Stdio.eprintln("  --aws-region <region>        AWS region (default: us-east-1, env: AWS_REGION)")
     std.sys.Stdio.eprintln("  --node-id <id>               Node ID for node-scoped WAL archive lookup")
-    std.sys.Stdio.eprintln("  --allow-legacy-lineage       Allow restoring legacy backups missing lineage metadata")
+    std.sys.Stdio.eprintln("  --allow-legacy-lineage       Accept a missing lineage on legacy backups.")
+    std.sys.Stdio.eprintln("                               Unavailable for SigV4. Supply both AWS credentials for a signed restore.")
     std.sys.Stdio.eprintln("  --max-bytes <n>              Maximum total downloaded/restored bytes budget")
     std.sys.Stdio.eprintln("  --target-time <ts>           PITR cutoff time (Unix seconds or RFC-3339 e.g. 2026-01-01T00:00:00Z)")
     std.sys.Stdio.eprintln("  --target-seq <seq>           PITR cutoff sequence number (inclusive)")
@@ -552,70 +551,30 @@ pub fn run_restore_subcommand(
         .None => parsed.signing_key,
     }
 
-    let summary: zdb_server.archive.backup_restore.RestoreSummary =
-        if (parsed.aws_access_key_id is .Some(ak)) && (parsed.aws_secret_access_key is .Some(sk)) &&
-           (parsed.archive_endpoint.starts_with("http://") || parsed.archive_endpoint.starts_with("https://")) {
-            if parsed.allow_legacy_lineage {
-                // Fail closed instead of silently ignoring --allow-legacy-lineage on the SigV4 client path.
-                fail .InvalidArgs
-            }
-            let sigv4 = zdb_server.archive.sigv4.Credentials {
-                access_key_id: ak,
-                secret_access_key: sk,
-                aws_region: parsed.aws_region,
-                service: "s3",
-                session_token: parsed.aws_session_token ?? "",
-            }
-            let http_cfg = zdb_server.archive.local_object_store.HttpConfig {
-                bearer_token: parsed.bearer_token,
-                sigv4: .Some(sigv4),
-                signing_key: effective_signing_key,
-            }
-            let client = try {
-                zdb_server.archive.local_object_store.ObjectStoreClient.init_http_with_config(
-                    parsed.archive_endpoint,
-                    parsed.archive_bucket,
-                    http_cfg,
-                )?
-            } catch {
-                e => fail .ObjectStoreFailed(e)
-            }
-            defer client.close()
-            try {
-                zdb_server.archive.backup_restore.BackupManager.restore_from_store_pitr_for_node(
-                    client,
-                    parsed.backup_id_or_path,
-                    parsed.target_data_dir,
-                    parsed.max_total_bytes,
-                    parsed.target_time_ns,
-                    parsed.target_seq,
-                    parsed.replay_wal,
-                    parsed.node_id,
-                )?
-            } catch {
-                e => fail .BackupFailed(e)
-            }
-        } else {
-            let opts = zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
-                backup_id_or_path: parsed.backup_id_or_path,
-                target_data_dir: parsed.target_data_dir,
-                archive_endpoint: parsed.archive_endpoint,
-                archive_bucket: parsed.archive_bucket,
-                signing_key: effective_signing_key,
-                bearer_token: parsed.bearer_token,
-                max_total_bytes: parsed.max_total_bytes,
-                target_time_ns: parsed.target_time_ns,
-                target_seq: parsed.target_seq,
-                replay_wal: parsed.replay_wal,
-                node_id: parsed.node_id,
-                allow_legacy_lineage: parsed.allow_legacy_lineage,
-            }
-            try {
-                zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?
-            } catch {
-                e => fail .BackupFailed(e)
-            }
-        }
+    let opts = zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+        backup_id_or_path: parsed.backup_id_or_path,
+        target_data_dir: parsed.target_data_dir,
+        archive_endpoint: parsed.archive_endpoint,
+        archive_bucket: parsed.archive_bucket,
+        signing_key: effective_signing_key,
+        bearer_token: parsed.bearer_token,
+        aws_access_key_id: parsed.aws_access_key_id ?? "",
+        aws_secret_access_key: parsed.aws_secret_access_key ?? "",
+        aws_region: parsed.aws_region,
+        aws_session_token: parsed.aws_session_token ?? "",
+        max_total_bytes: parsed.max_total_bytes,
+        target_time_ns: parsed.target_time_ns,
+        target_seq: parsed.target_seq,
+        replay_wal: parsed.replay_wal,
+        node_id: parsed.node_id,
+        allow_legacy_lineage: parsed.allow_legacy_lineage,
+    }
+    let summary = try {
+        zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?
+    } catch {
+        zdb_server.archive.backup_restore.BackupError.InvalidRestoreCredentials => fail RestoreCliError.InvalidArgs,
+        e => fail RestoreCliError.BackupFailed(e),
+    }
 
     let out = std.bytes.Bytes.new()
     out.push_str("{")
@@ -632,7 +591,6 @@ pub fn run_restore_subcommand(
 }
 
 // ============================================================================
-// Unit Tests (1:1 parity with server/restore_cli.zig: 3 tests)
 // ============================================================================
 
 test "restore_cli parse_target_time_ns unix iso and invalid" {

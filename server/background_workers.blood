@@ -1231,7 +1231,17 @@ priv fn backup_retry_delay_ms(attempt: BackupAttempt, retries: u64) -> Option<u6
     }
 }
 
-pub fn run_scheduled_backup_once(
+priv service ScheduledCheckpoint {
+    fn capture(lsm: zdb_core.storage.lsm.LsmEngine) -> Result<zdb_core.storage.lsm.Checkpoint, zdb_core.storage.lsm.LsmError>;
+}
+
+priv layer DrainedCheckpoint : ScheduledCheckpoint needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    fn capture(lsm: zdb_core.storage.lsm.LsmEngine) -> Result<zdb_core.storage.lsm.Checkpoint, zdb_core.storage.lsm.LsmError> {
+        try { zdb_server.archive.backup_restore.capture_drained_checkpoint(lsm)? }
+    }
+}
+
+priv fn run_scheduled_backup_once(
     rt: WorkerRuntime,
     seq: u64,
 ) -> BackupAttempt needs { std.os.Libc,
@@ -1247,6 +1257,7 @@ pub fn run_scheduled_backup_once(
     zdb_core.io.storage_io.StorageIo,
     zdb_core.io.clock.Clock,
     WorkerHost,
+    ScheduledCheckpoint,
 } {
     // In Raft mode, only the Group 0 leader runs scheduled backups
     if WorkerHost.has_raft() {
@@ -1274,21 +1285,22 @@ pub fn run_scheduled_backup_once(
     // Other tasks own all pending tickets. Keep out the next writer just
     // until we have pinned a checkpoint and then release before streaming.
     WorkerHost.lock_shared()
-    let cp_res: Result<zdb_core.storage.lsm.Checkpoint, zdb_core.storage.lsm.LsmError> = try {
-        zdb_server.archive.backup_restore.capture_drained_checkpoint(rt.lsm)?
-    }
+    let cp_res = ScheduledCheckpoint.capture(rt.lsm)
     WorkerHost.unlock_shared()
 
     let cp = match move cp_res {
         .Ok(c) => c,
         .Err(error) => {
-            let stalled = error is .WriteStall
+            if error is .WriteStall {
+                rt.metrics.record_backup_deferral()
+                return .Deferred
+            }
             rt.logger.err("backup", "could not capture scheduled checkpoint", [
                 zdb_server.logger.Field.str("backup_id", name),
-                zdb_server.logger.Field.str("reason", if stalled { "write_busy" } else { "storage" }),
+                zdb_server.logger.Field.str("reason", "storage"),
             ])
             rt.metrics.record_backup_failure()
-            return if stalled { .Deferred } else { .Failed }
+            return .Failed
         }
     }
     defer cp.close()
@@ -1353,6 +1365,42 @@ pub fn run_scheduled_backup_once(
     }
 }
 
+priv fn scheduled_backup_cycle(
+    rt: WorkerRuntime,
+    seq: u64,
+    mut poller: std.sys.Poller,
+) -> BackupAttempt needs { std.os.Libc,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    std.sys.Stdio,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+    WorkerHost,
+    ScheduledCheckpoint,
+} {
+    let retries = 0u64
+    while !rt.is_stopping() {
+        let outcome = run_scheduled_backup_once(rt, seq)
+        if outcome != .Deferred { return outcome }
+        let .Some(delay) = backup_retry_delay_ms(outcome, retries) else {
+            rt.logger.err("backup", "scheduled backup exhausted checkpoint retries", [
+                zdb_server.logger.Field.str("reason", "write_busy"),
+            ])
+            rt.metrics.record_backup_failure()
+            return .Failed
+        }
+        sleep_poll_interruptible(rt, mut poller, delay)
+        retries = retries + 1u64
+    }
+    .Deferred
+}
+
 pub fn scheduled_backup_loop(
     rt: WorkerRuntime,
 ) needs { std.os.Libc,
@@ -1391,12 +1439,8 @@ pub fn scheduled_backup_loop(
     while !rt.is_stopping() {
         sleep_poll_interruptible(rt, mut poller, interval_ms)
         if rt.is_stopping() { break }
-        let retries = 0u64
-        while !rt.is_stopping() {
-            let outcome = run_scheduled_backup_once(rt, backup_seq)
-            let .Some(delay) = backup_retry_delay_ms(outcome, retries) else { break }
-            sleep_poll_interruptible(rt, mut poller, delay)
-            retries = retries + 1u64
+        provide { DrainedCheckpoint } {
+            let _ = scheduled_backup_cycle(rt, backup_seq, mut poller)
         }
         backup_seq = backup_seq.saturating_add(1u64)
     }
@@ -1436,6 +1480,27 @@ priv struct MockClusterHostState {
     ws_deltas_broadcast: u64 = 0u64,
     realtime_subs: u64 = 0u64,
     is_leader: bool = true,
+    stalls: u64 = 0u64,
+    lose_leadership: bool = false,
+}
+
+priv layer ContendedCheckpoint(st: std.sync.Shared<std.sync.Mutex<MockClusterHostState>>) : ScheduledCheckpoint
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    fn capture(lsm: zdb_core.storage.lsm.LsmEngine) -> Result<zdb_core.storage.lsm.Checkpoint, zdb_core.storage.lsm.LsmError> {
+        let stall = std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.lock_held
+            if s.stalls == 0u64 { false } else {
+                s.stalls = s.stalls - 1u64
+                if s.lose_leadership { s.is_leader = false }
+                true
+            }
+        }
+        if !stall { return try { zdb_server.archive.backup_restore.capture_drained_checkpoint(lsm)? } }
+        // Model a writer acquiring a ticket between drain and capture.
+        lsm.begin_wal_pipeline_batch()
+        defer lsm.abort_wal_pipeline_batch()
+        try { lsm.create_checkpoint()? }
+    }
 }
 
 priv layer MockClusterHostLayer(st: std.sync.Shared<std.sync.Mutex<MockClusterHostState>>): WorkerHost {
@@ -1935,12 +2000,33 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
 
             // 3. Follower skips scheduled backup; Leader completes backup and updates metrics
             std.sync.Shared.with_mutex(host) { mut s => s.is_leader = false }
-            assert run_scheduled_backup_once(rt, 1u64) == .NotLeader
-            assert metrics.snapshot().backup_success_total == 0u64
-
-            std.sync.Shared.with_mutex(host) { mut s => s.is_leader = true }
-            assert run_scheduled_backup_once(rt, 2u64) == .Complete
-            assert metrics.snapshot().backup_success_total == 1u64
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try { std.sys.Poll.close(mut poller)? } }
+            provide { ContendedCheckpoint(mh) } {
+                assert scheduled_backup_cycle(rt, 1u64, mut poller) == .NotLeader
+                assert metrics.snapshot().backup_success_total == 0u64
+                std.sync.Shared.with_mutex(host) { mut s =>
+                    s.is_leader = true
+                    s.stalls = 1u64
+                    s.lose_leadership = true
+                }
+                assert scheduled_backup_cycle(rt, 2u64, mut poller) == .NotLeader
+                assert metrics.snapshot().backup_deferrals_total == 1u64
+                assert metrics.snapshot().backup_failures_total == 0u64
+                std.sync.Shared.with_mutex(host) { mut s =>
+                    s.is_leader = true
+                    s.stalls = 4u64
+                    s.lose_leadership = false
+                }
+                assert scheduled_backup_cycle(rt, 3u64, mut poller) == .Failed
+                assert metrics.snapshot().backup_failures_total == 1u64
+                assert metrics.snapshot().backup_deferrals_total == 5u64
+                std.sync.Shared.with_mutex(host) { mut s => s.stalls = 1u64 }
+                assert scheduled_backup_cycle(rt, 4u64, mut poller) == .Complete
+                assert metrics.snapshot().backup_success_total == 1u64
+                assert metrics.snapshot().backup_failures_total == 1u64
+                assert metrics.snapshot().backup_deferrals_total == 6u64
+            }
 
             let client = open_archive_client(rt.config, rt.config.archive_bucket)?
             defer client.close()

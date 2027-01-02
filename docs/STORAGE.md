@@ -69,7 +69,7 @@ Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `no
 - Checkpoint capture times the entire call, including work outside the write gate. Each of six trials starts in a fresh directory. Eight successive captures each follow a durable batch of 1,024 records with 1 KiB values. The compaction trigger is four files. Background maintenance stays off so the backlog is reproducible. The engine reopens and verifies all 8,192 records. This measures capture without contention or upload. Concurrent maintenance can increase writer wait time.
 - Archive polling measures one active WAL segment, a local object directory and 21 durable writes per run. The scheduler clock advances one second per write. The elapsed timer measures the actual poll call. Four trials alternate which setting runs first for each payload. The verifier reconstructs each publication from the frame length and the ten-second deadline. Transfer counts include segment bodies only. The largest unpublished count is measured immediately after a poll. Network latency and remote storage charges are outside this measurement.
 
-From a checkout with full Git history, run `node bench/compare/verify_storage_set.mjs`. It recalculates each report, checks that all four files refer to the same clean release build and benchmark executable, and checks the recorded tree against an ancestor of the checkout. It also compares the tables below, the range lookup table and the WAL rotation table with the samples. After replacing the reports, use `--update-tables` to regenerate those rows.
+From a checkout with full Git history, run `node bench/compare/verify_storage_set.mjs`. It recalculates the four reports, checks their shared build and benchmark executable, and compares the storage tables with the samples. It hashes the measured input files in the recorded Git tree and again in your checkout. A release must match both. Use `--historical` to verify a published measurement on a later development checkout. That check covers only the recorded commit. After replacing the reports, use `--update-tables` to regenerate the tables for a matching checkout.
 
 The [48 checkpoint captures and 336 archive polls](../bench/results/storage-maintenance.json) ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each checkpoint row summarizes six calls.
 
@@ -84,9 +84,9 @@ The [48 checkpoint captures and 336 archive polls](../bench/results/storage-main
 | 6 | 18.582 | 20.244 |
 | 7 | 19.519 | 20.261 |
 
-Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. The elapsed column is the median total time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.
+Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. Elapsed times show the minimum, median and maximum of the four trial totals for time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.
 
-| Value | Upload threshold | Uploads | New bytes | Segment bytes sent | Max lag (writes) | Elapsed (ms) |
+| Value | Upload threshold | Uploads | New bytes | Segment bytes sent | Max lag (writes) | Min / median / max (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 400.879 |
 | 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 87.728 |
@@ -138,6 +138,8 @@ Send a JSON object to `POST /admin/restore` on a node with `--restore-root` conf
 | `allow_legacy_lineage` | Boolean, default `false`. Signed S3 requests require lineage metadata. |
 | `archive_bucket` | Omit, use `null` or match the configured bucket. |
 | `archive_endpoint` | Omit or use `null`. Only the configured endpoint is used. |
+
+For a signed S3 restore, the CLI and HTTP endpoint require both an access key ID and a secret access key. They reject incomplete credentials and `--allow-legacy-lineage` for SigV4. Local restores ignore AWS credentials in the environment.
 
 Use the restore CLI with `--target-seq` or `--target-time` to stop at a specific sequence or timestamp. HTTP rejects `target_seq` and `target_time_ns`. Omitting `replay_wal` restores only the checkpoint. A quoted value such as `"true"` or a JSON null returns HTTP 400.
 
@@ -199,7 +201,7 @@ When creating a directory Hemefox syncs its entry in the parent. Startup resolve
 
 Embedded access defaults to `allow_anonymous=true` and `sync_wal=true`. Without a JWT secret the caller can supply a JSON identity directly. Only trusted local code should construct those identities. To require signed tokens, set `allow_anonymous=false`, supply `jwt_hs256_secret`, and configure `jwt_issuer` and `jwt_audience`. Secrets shorter than 32 bytes are rejected. Keep the secret outside source control. The embedded API rejects unknown or duplicate settings, mistyped values and issuer or audience settings without a secret.
 
-The configuration JSON, authentication context, path and each policy string may each occupy at most 64 KiB. A change pull accepts partition IDs of 1–256 bytes. Each wire request, encoded value and index definition has a 16 MiB limit. The embedded configuration accepts `max_payload_bytes` between 1 and 16,777,216 inclusive. Both the embedded engine and server default to 256 KiB per record and cap the effective limit at 1 MiB. Leave space for the request metadata and frame header within the wire limit.
+The configuration JSON, authentication context, path and each policy string have a 64 KiB limit. An unsigned local identity accepts `uid`, `authenticated` and `claims`. Unknown or repeated keys in the identity envelope, policy, membership, index definition or field options are rejected. Index definitions accept up to 16 fields. Some kinds have tighter limits. Omit vector and geographic options for other index kinds. A change pull accepts partition IDs of 1–256 bytes. Each wire request, encoded value and index definition has a 16 MiB limit. The embedded configuration accepts `max_payload_bytes` between 1 and 16,777,216 inclusive. Both the embedded engine and server default to 256 KiB per record and cap the effective limit at 1 MiB. Leave space for the request metadata and frame header within the wire limit.
 
 Readers can share a handle. Mutations, policy changes and index updates wait for active readers. Closing the handle prevents new calls from acquiring the engine. Calls already using it can finish. The data directory stays locked until the last call releases it.
 
@@ -209,7 +211,7 @@ Readers can share a handle. Mutations, policy changes and index updates wait for
 
 Standalone creation persists the `Building` definition before writing the first secondary key. Once every partition is covered, a second catalog commit publishes `Ready`. If a batch returns `WRITE_BUSY`, back off and repeat the same ID and definition. A stopped build can already own keys. Reopening preserves that ownership. To abandon it, drop the index and use a new ID. A dropped ID remains retired after cleanup.
 
-Use `zdb_drop_index_page(handle, index_id, &has_more)` in an embedded application. On `OK`, repeat while `has_more` is 1. The final call returns 0 in that byte. An unknown ID also returns `OK` with 0. Each page scans at most 4,096 index keys and removes up to 500 entries, including build checkpoints. On `WRITE_BUSY` the index may already be retired. Back off and retry the same ID. Only read the output byte after `OK`.
+Use `zdb_drop_index_page(handle, index_id, &has_more)` in an embedded application. On `OK`, repeat while `has_more` is 1. The final call returns 0 in that byte. An unknown ID also returns `OK` with 0. Each page scans at most 4,096 index keys and removes up to 500 entries, including build checkpoints. The sweep seeks to the retiring ID in each partition and skips the rest of that partition after the ID passes. Its scan count includes matching keys and up to two boundary keys per partition. On `WRITE_BUSY` the index may already be retired. Back off and retry the same ID. Only read the output byte after `OK`.
 
 In Node, call `client.dropIndexPage(indexId)` until it returns `false`. Each call is synchronous. Yield to the event loop between pages if the process also handles requests. An interrupted drop can resume after reopening the database. The native binding throws `ZDB_INVALID_ARGUMENT` for an ID outside 1 through 4,294,967,295 and `ZDB_CLOSED` for a closed handle. For `WRITE_BUSY` use the same retry rule as in C. Retired IDs cannot be registered again.
 
@@ -223,7 +225,7 @@ Pass `UINT64_MAX` as the starting revision to read from the beginning. The engin
 
 The TypeScript embedded client takes `pullChanges(partitionId, afterRevision, expectedEpoch?, afterOrdinal?, authCtx?)`. The raw Node addon takes `pullChanges(handle, partitionId, afterRevision, authCtx?, afterOrdinal?, expectedEpoch?)`. Supply the token or JSON identity as a string or UTF-8 buffer. Use `bigint` for revisions and epochs above `Number.MAX_SAFE_INTEGER`. Pass ordinals as integers between 0 and 4,294,967,295.
 
-A batch scans up to 2,048 events or 4 MiB of encoded entries. A single large entry can exceed the byte target. A pull can skip up to four batches of hidden events. **Every empty authenticated page requires a fresh authorized snapshot**, including a page from an empty partition. Both cases echo the input position, set the retention floor to zero and clear `has_more`. This prevents an empty response from disclosing hidden activity. On `snapshotRequired`, a changed epoch or an expired cursor, refresh the local view from a snapshot before resuming. After a masked pull, clients can resume from the lowest snapshot revision across all refreshed scopes in the same epoch. Advance only if every scope completed and that minimum exceeds the saved revision. A zero revision or an unversioned miss keeps the old position, including a partial event ordinal. Retrying that position can return the same empty page.
+A batch scans up to 2,048 events or 4 MiB of encoded entries. A single large entry can exceed the byte target. A pull can skip up to four batches of hidden events. **Every empty authenticated page requires a fresh authorized snapshot**, including a page from an empty partition. Both cases echo the normalized position, set the retention floor to zero and clear `has_more`. An initial `UINT64_MAX` request returns revision 0 and ordinal `UINT32_MAX` on such a page regardless of the supplied ordinal. This prevents an empty response from disclosing hidden activity. On `snapshotRequired`, a changed epoch or an expired cursor, refresh the local view from a snapshot before resuming. After a masked pull, clients can resume from the lowest snapshot revision across all refreshed scopes in the same epoch. Advance only if every scope completed and that minimum exceeds the saved revision. A zero revision or an unversioned miss keeps the old position, including a partial event ordinal. Retrying that position can return the same empty page.
 
 On the wire, `SyncPullResp` ends with a one-byte `has_more` and a little-endian `u32` ordinal. An additional byte of 1 signals `snapshot_required`. Its absence means no snapshot was requested.
 
@@ -287,7 +289,7 @@ The background worker alternates between flushing immutable tables and compactin
 
 `POST /admin/raft/compact` advances each group's log snapshot independently. `compacted_groups` counts the groups that advanced. `snapshot_index` is the final group's position. HTTP 503 with `write_busy` indicates storage pressure. HTTP 500 with `compaction_failed` calls for checking storage health. Earlier groups can already have advanced. Repeating the operation skips completed work.
 
-A Raft proposal group can span multiple WAL frames. Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
+A Raft proposal group can span multiple WAL frames. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes. If the group ends there, that barrier covers the applied position too. Later unsynced frames require another barrier. Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
 
 When using the Blood LSM directly with `background_compaction=true`, start `run_background_worker_loop` before serving writes and call `stop_background_worker` on shutdown. Without a worker a caller waiting for capacity may block indefinitely. Finish any outstanding group before retrying.
 
@@ -311,7 +313,7 @@ Run `node bench/compare/build_release.mjs` and `node bench/compare/run_wal_rollo
 
 The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. All 23,412 file barriers completed with `F_FULLFSYNC`. There were no fallbacks or failed barriers. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.
 
-| Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 (ms) | Rotating p50 / p95 / p99 (ms) |
+| Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 / max (ms) | Rotating p50 / p95 / p99 / max (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | 64 KiB | 16 KiB | Inline | 616 | 204 | 3.89 / 4.21 / 4.30 | 19.88 / 21.13 / 25.98 |
 | 64 KiB | 16 KiB | Separate | 616 | 204 | 7.02 / 8.06 / 10.99 | 24.01 / 25.99 / 29.17 |

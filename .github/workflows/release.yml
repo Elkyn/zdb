@@ -17,6 +17,8 @@ jobs:
   verify:
     name: Run Full CI Verification Suite
     uses: ./.github/workflows/ci.yml
+    with:
+      release: true
 
   build-binaries:
     name: Build zdb-server (${{ matrix.target }})

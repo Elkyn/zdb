@@ -24,6 +24,7 @@ pub enum ObjectStoreError {
     IsDir,
     PathAlreadyExists,
     InputOutput,
+    DestinationWrite,
 }
 
 @derive(Copy, Eq, Show)
@@ -1080,8 +1081,8 @@ pub fn ObjectStoreClient.get_object_to_file(
                 if n == 0u64 { fail .UnexpectedEof }
                 if offset + n > effective_limit { fail .ResponseTooLarge }
                 let sl = chunk.view_of()[0u64..n]
+                write_destination(dest_fd, offset, sl)?
                 hasher.update(sl)
-                let _ = try { std.sys.Fs.write_at(dest_fd, offset, sl)? } catch { e => fail map_fs_err(e) }
                 offset = offset + n
             }
             let sha = hasher.finish()
@@ -1188,14 +1189,22 @@ priv enum ClientSink {
     File { raw_fd: i32 },
 }
 
-priv fn write_raw_fd_at(raw_fd: i32, offset: u64, piece: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+// Fs.write_at promises all bytes or an error. Check the count before
+// hashing or publishing an offset even when using a custom Fs provider.
+priv fn check_destination_count(n: u64, expected: u64) fails { ObjectStoreError } {
+    if n != expected { fail .DestinationWrite }
+}
+
+pub fn write_destination(fd: std.os.Fd, offset: u64, piece: [u8]) needs { std.sys.Fs } fails { ObjectStoreError } {
+    let n = try { std.sys.Fs.write_at(fd, offset, piece)? } catch { _ => fail .DestinationWrite }
+    check_destination_count(n, piece.len)?
+}
+
+priv fn write_raw_fd_at(raw_fd: i32, offset: u64, piece: [u8]) -> Result<(), ObjectStoreError> needs { std.sys.Fs } {
     let fd = std.os.from_raw(raw_fd)
-    let r: Result<u64, std.sys.IoError> = try { std.sys.Fs.write_at(fd, offset, piece)? }
+    let r: Result<(), ObjectStoreError> = try { write_destination(fd, offset, piece)? }
     let _ = std.os.into_raw(move fd)
-    match r {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(e),
-    }
+    r
 }
 
 priv fn poll_client_fd_until(
@@ -1331,7 +1340,7 @@ priv fn write_body_piece(
         .Discard => {}
         .Memory => mem_out.push_bytes(piece),
         .File { raw_fd } => {
-            if write_raw_fd_at(raw_fd, offset, piece) is .Err(e) { fail map_fs_err(e) }
+            if write_raw_fd_at(raw_fd, offset, piece) is .Err(e) { fail e }
             hasher.update(piece)
         }
     }
@@ -2716,6 +2725,12 @@ test "local_dir archive containment rejects planted .tmp symlinks, target symlin
 
         // 4. list_objects must never traverse symlinked files/dirs
         client.put_object("safe/ok.bin", "hello")?
+        {
+            let sink = std.sys.Fs.open(sentinel, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move sink)
+            let rejected = try { client.get_object_to_file("safe/ok.bin", sink, 1024u64)? }
+            assert rejected is .Err(.DestinationWrite)
+        }
         let listed = client.list_objects("")?
         assert listed.len() == 1u64
         assert listed[0u64] == "safe/ok.bin"
@@ -2723,6 +2738,29 @@ test "local_dir archive containment rejects planted .tmp symlinks, target symlin
         // 5. Verify external sentinel file remains 100% intact
         let sentinel_bytes = std.sys.Fs.read(sentinel)?
         assert std.bytes.eq(sentinel_bytes.view_of(), "UNTOUCHED-SENTINEL")
+    }
+}
+
+test "archive downloads account only for completed destination writes" {
+    check_destination_count(4u64, 4u64)?
+    for count in [0u64, 3u64, 5u64] {
+        assert (try { check_destination_count(count, 4u64)? }) is .Err(.DestinationWrite)
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox-sink-")?
+        defer { let _ = try { tmp.close()? } }
+        let path = "${tmp.path()}/out"
+        std.sys.Fs.write_atomic(path, "original")?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let mem: Vec<u8> = Vec.new()
+        let hash = std.crypto.Sha256.new()
+        let expected = std.crypto.Sha256.new()
+        let sink = ClientSink.File { raw_fd: fd.borrow().raw_fd() }
+        let res = try { write_body_piece("data", 0u64, .None, 4u64, sink, mut mem, mut hash)? }
+        assert res is .Err(.DestinationWrite)
+        assert hash.finish() == expected.finish()
+        assert std.bytes.eq(std.sys.Fs.read(path)?.view_of(), "original")
     }
 }
 

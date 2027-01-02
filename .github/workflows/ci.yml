@@ -5,6 +5,10 @@ on:
     branches: ["main", "blood-port"]
   pull_request:
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,7 +41,11 @@ jobs:
         run: blood check --all-errors
       - name: Run uncached release tests
         run: blood test --release --timeout 600 --slowest 10
-      - name: Verify recorded storage measurements and release checks
+      - name: Verify published measurements against the recorded Git inputs
+        if: ${{ !inputs.release }}
+        run: node bench/compare/verify_storage_set.mjs --historical
+      - name: Require matching measurements for the release checkout
+        if: ${{ inputs.release }}
         run: node bench/compare/verify_storage_set.mjs
       - name: Run all tests with runtime guards
         run: blood test --guard --timeout 600 --slowest 10

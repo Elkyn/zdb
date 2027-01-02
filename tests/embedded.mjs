@@ -56,6 +56,9 @@ function checkPaging(dir) {
     const empty = bindings.pullChanges(h, "hidden", 0, auth, undefined);
     assert.equal(empty.length, 58);
     assert.equal(empty.at(-1), 1);
+    assert.equal(empty.readBigUInt64LE(24), 0n);
+    assert.equal(empty.readUInt32LE(empty.length - 5), 0xffffffff);
+    assert.deepEqual(bindings.pullChanges(h, "hidden", (1n << 64n) - 1n, auth, 7, epoch), empty);
     for (let i = 2; i <= 5; i++) commit(i, "hidden", 17, 245760, "other");
     commit(6, "hidden", 1, 65536, "reader");
     const masked = bindings.pullChanges(h, "hidden", 0n, auth, null);
@@ -151,6 +154,20 @@ try {
   });
   const start = bindings.open(indexedDir, '{"allow_anonymous":true}');
   try {
+    const def = JSON.parse(spec);
+    for (const bad of [
+      spec.replace('"id":17', '"id":17,"id":17'),
+      spec.replace('"name":"owner"', '"name":"owner","name":"other"'),
+      ...[{ tyop: "desc" }, { collection_group: null }, { kind: null }, { state: null },
+          { dimensions: 3 }, { geo_curve: "hilbert64" }, { fields: [{ name: "owner", dir: "desc" }] },
+          { fields: Array.from({ length: 17 }, (_, i) => ({ name: "field" + i })) },
+      ].map(extra => JSON.stringify({ ...def, ...extra })),
+    ]) assert.throws(() => bindings.registerIndex(start, bad), { code: "INVALID_ARGUMENT" });
+    for (const bad of [
+      '{"can_get":"true","can_get":"false"}', '{"can_get":"true","can_lst":"false"}',
+      '{"memberships":[{"org_id":"a","uid":"bob","role":"r","rol":"r"}]}',
+      '{"memberships":[{"org_id":"a","uid":"bob","uid":"joe","role":"r"}]}',
+    ]) assert.throws(() => bindings.registerPolicy(start, "/items/$id", bad), { code: "INVALID_ARGUMENT" });
     assert.equal(bindings.registerIndex(start, spec), 0);
     for (let i = 1; i <= 6; i++) {
       assert.equal(bindings.mutate(start, tx(i, "items", 100, 4, "reader"))[3], 8);

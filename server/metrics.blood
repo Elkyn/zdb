@@ -124,6 +124,7 @@ pub struct MetricsSnapshot {
     pub query_latency_p99: u64 = 0u64,
     pub backup_success_total: u64 = 0u64,
     pub backup_failures_total: u64 = 0u64,
+    pub backup_deferrals_total: u64 = 0u64,
     pub fulltext_catchup_errors_total: u64 = 0u64,
     pub search_partitions_total: u64 = 0u64,
     pub vector_catchup_errors_total: u64 = 0u64,
@@ -155,6 +156,7 @@ priv struct MetricsAtomics {
     queries_total: std.sync.Atomic<u64>,
     backup_success_total: std.sync.Atomic<u64>,
     backup_failures_total: std.sync.Atomic<u64>,
+    backup_deferrals_total: std.sync.Atomic<u64>,
     fulltext_catchup_errors_total: std.sync.Atomic<u64>,
     search_partitions_total: std.sync.Atomic<u64>,
     vector_catchup_errors_total: std.sync.Atomic<u64>,
@@ -205,6 +207,7 @@ priv fn MetricsAtomics.new() -> MetricsAtomics {
         queries_total: std.sync.Atomic.new(0u64),
         backup_success_total: std.sync.Atomic.new(0u64),
         backup_failures_total: std.sync.Atomic.new(0u64),
+        backup_deferrals_total: std.sync.Atomic.new(0u64),
         fulltext_catchup_errors_total: std.sync.Atomic.new(0u64),
         search_partitions_total: std.sync.Atomic.new(0u64),
         vector_catchup_errors_total: std.sync.Atomic.new(0u64),
@@ -302,6 +305,12 @@ pub fn MetricsRegistry.record_backup_success(r: MetricsRegistry) {
 pub fn MetricsRegistry.record_backup_failure(r: MetricsRegistry) {
     std.sync.Shared.with(r.atomics) { a =>
         let _ = a.backup_failures_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_backup_deferral(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.backup_deferrals_total.fetch_add(1u64, .Relaxed)
     }
 }
 
@@ -544,6 +553,7 @@ pub fn MetricsRegistry.snapshot(r: MetricsRegistry) -> MetricsSnapshot {
             query_latency_p99: a.query_hist.percentile(990u64),
             backup_success_total: a.backup_success_total.load(.Relaxed),
             backup_failures_total: a.backup_failures_total.load(.Relaxed),
+            backup_deferrals_total: a.backup_deferrals_total.load(.Relaxed),
             fulltext_catchup_errors_total: ft_err,
             search_partitions_total: a.search_partitions_total.load(.Relaxed),
             vector_catchup_errors_total: a.vector_catchup_errors_total.load(.Relaxed),
@@ -619,6 +629,8 @@ pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
     out.push_u64(s.backup_success_total)
     out.push_str("\n# TYPE zdb_backup_failures_total counter\nzdb_backup_failures_total ")
     out.push_u64(s.backup_failures_total)
+    out.push_str("\n# TYPE zdb_backup_deferrals_total counter\nzdb_backup_deferrals_total ")
+    out.push_u64(s.backup_deferrals_total)
     out.push_str("\n# TYPE zdb_fulltext_catchup_errors_total counter\nzdb_fulltext_catchup_errors_total ")
     out.push_u64(s.fulltext_catchup_errors_total)
     out.push_str("\n# TYPE zdb_vector_catchup_errors_total counter\nzdb_vector_catchup_errors_total ")
@@ -714,6 +726,8 @@ pub fn MetricsRegistry.render_json(r: MetricsRegistry) -> str {
     out.push_u64(s.backup_success_total)
     out.push_str(",\"backup_failures_total\":")
     out.push_u64(s.backup_failures_total)
+    out.push_str(",\"backup_deferrals_total\":")
+    out.push_u64(s.backup_deferrals_total)
     out.push_str(",\"fulltext_catchup_errors_total\":")
     out.push_u64(s.fulltext_catchup_errors_total)
     out.push_str(",\"vector_catchup_errors_total\":")
@@ -767,6 +781,7 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     reg.record_backup_success()
     reg.record_backup_success()
     reg.record_backup_failure()
+    reg.record_backup_deferral()
     reg.record_fulltext_catchup_error()
     reg.set_engine_fulltext_catchup_errors(3u64)
     reg.set_engine_fulltext_catchup_errors(3u64) // idempotent refresh must not double-count
@@ -777,17 +792,20 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     assert snap.query_latency_p99 >= 400u64 && snap.query_latency_p99 <= 520u64
     assert snap.backup_success_total == 2u64
     assert snap.backup_failures_total == 1u64
+    assert snap.backup_deferrals_total == 1u64
     assert snap.fulltext_catchup_errors_total == 4u64
 
     let json = reg.render_json()
     assert json.contains("\"backup_success_total\":2")
     assert json.contains("\"backup_failures_total\":1")
+    assert json.contains("\"backup_deferrals_total\":1")
     assert json.contains("\"fulltext_catchup_errors_total\":4")
     assert json.contains("\"query_latency_p99\":")
 
     let prom = reg.render_prometheus()
     assert prom.contains("zdb_backup_success_total 2")
     assert prom.contains("zdb_backup_failures_total 1")
+    assert prom.contains("zdb_backup_deferrals_total 1")
     assert prom.contains("zdb_fulltext_catchup_errors_total 4")
     assert prom.contains("query_latency_p99")
     assert prom.contains("archive_errors_total 0")

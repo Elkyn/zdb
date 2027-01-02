@@ -264,9 +264,9 @@ pub fn RaftLog.reload(mut rl: RaftLog) needs { zdb_core.io.storage_io.StorageIo 
         let opt_kv = try {
             it.next()?
         } catch {
-            _ => {
+            e => {
                 it.close()
-                fail RaftLogError.CorruptRaftState
+                fail wrap_lsm(.Sstable(e))
             }
         }
         match move opt_kv {

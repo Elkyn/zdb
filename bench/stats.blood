@@ -478,7 +478,7 @@ pub fn LatencyRecorder.summarize(r: LatencyRecorder) -> PercentileSummary {
 }
 
 // ============================================================================
-// Benchmark Report & Metric Structures (1:1 with bench/stats.zig & e2e_server_bench.zig)
+// Benchmark report and metric structures
 // ============================================================================
 
 // Count bytes emitted during each timed interval, including any

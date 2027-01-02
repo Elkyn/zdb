@@ -33,10 +33,8 @@ priv linear struct ZdbEngineInner {
     membership: zdb_core.security.revocation.MembershipStore,
     security_tracker: zdb_core.security.revocation.SecurityVersionTracker,
     pe: zdb_core.partition.partition_engine.PartitionEngine,
-    jwt_config: zdb_core.security.jwt.JwtValidationConfig,
+    validator: Option<zdb_core.security.jwt.SharedSecretValidator>,
     allow_anonymous: bool,
-    has_jwt_secret: bool,
-    jwt_secret: Option<Vec<u8>>,
     sync_wal: bool,
     commit_latency_ring: Vec<u64>,
     commit_latency_pos: u64,
@@ -56,9 +54,7 @@ priv linear struct OpenParts {
     membership: zdb_core.security.revocation.MembershipStore,
     security_tracker: zdb_core.security.revocation.SecurityVersionTracker,
     pe: zdb_core.partition.partition_engine.PartitionEngine,
-    jwt_config: zdb_core.security.jwt.JwtValidationConfig,
-    has_jwt_secret: bool,
-    jwt_secret: Option<Vec<u8>>,
+    validator: Option<zdb_core.security.jwt.SharedSecretValidator>,
 }
 
 // --- Internal Helpers ---
@@ -227,6 +223,24 @@ priv fn json_to_model_value(jv: std.json.Value, depth: u64) -> zdb_core.model.va
     }
 }
 
+// JSON preserves duplicate keys. Bound the key count before the pairwise
+// comparison so oversized option objects are rejected in constant work.
+priv fn only_fields(obj: view std.json.Value, allowed: [str]) -> bool {
+    if obj is .Object { keys, .. } {
+        if keys.len() > allowed.len { return false }
+        for i in 0..keys.len() {
+            let known = false
+            for name in allowed {
+                if name == keys[i] { known = true; break }
+            }
+            if !known { return false }
+            for j in 0..i { if keys[j] == keys[i] { return false } }
+        }
+        return true
+    }
+    false
+}
+
 priv fn parse_auth_bytes(
     eng: ZdbEngineInner,
     raw: [u8],
@@ -239,7 +253,7 @@ priv fn parse_auth_bytes(
     let trimmed = raw_str.trim()
     if trimmed.len() > 0u64 && trimmed.byte(0u64) == '{' {
         // Security: when a JWT secret is configured, reject unsigned JSON AuthContext.
-        if eng.has_jwt_secret {
+        if eng.validator.is_some() {
             fail zdb_core.model.record.ErrorCode.PermissionDenied
         }
         let parsed = try {
@@ -247,7 +261,7 @@ priv fn parse_auth_bytes(
         } catch {
             _ => fail zdb_core.model.record.ErrorCode.PermissionDenied
         }
-        if !parsed.is_object() {
+        if !only_fields(parsed, ["uid", "authenticated", "claims"]) {
             fail zdb_core.model.record.ErrorCode.PermissionDenied
         }
         let uid_str = match parsed.get_view("uid") {
@@ -281,16 +295,7 @@ priv fn parse_auth_bytes(
             authenticated: authed,
         }
     }
-    let jwks = zdb_core.security.jwt.JwksCache.new()
-    if eng.jwt_secret is .Some(sec) {
-        let sec_copy: Vec<u8> = Vec.with_capacity(sec.len())
-        for b in sec.view_of() {
-            sec_copy.push(b)
-        }
-        jwks.put_key("default", .HS256(move sec_copy), .None)
-        jwks.set_default_kid("default")
-    }
-    let validator = zdb_core.security.jwt.JwtValidator.new(jwks, eng.jwt_config)
+    let .Some(validator) = eng.validator else { fail zdb_core.model.record.ErrorCode.PermissionDenied }
     try {
         validator.validate(trimmed, eng.security_tracker.current_version())?
     } catch {
@@ -521,16 +526,15 @@ priv fn close_inner(move eng: ZdbEngineInner) needs { std.sys.Fs, zdb_core.io.st
         membership,
         security_tracker,
         pe,
-        jwt_config: _,
+        validator,
         allow_anonymous: _,
-        has_jwt_secret: _,
-        jwt_secret: _,
         sync_wal: _,
         commit_latency_ring: _,
         commit_latency_pos: _,
         index_entries_written_total: _,
         index_writes_counted: _,
     } = move eng
+    if move validator is .Some(v) { v.clear_keys() }
     access.close()
     pe.close()
     membership.close()
@@ -686,13 +690,6 @@ pub fn open_handle_with_posix(
                     lsm.close()
                     if reason == .StorageFailure { .Err(.InternalError) } else { .Err(.CorruptStorage) }
                 } else {
-                    let has_secret = false
-                    let secret_opt: Option<Vec<u8>> = if jwt_secret is .Some(sec) {
-                        has_secret = true
-                        .Some(std.bytes.of_str(sec))
-                    } else {
-                        .None
-                    }
                     let jwt_config = zdb_core.security.jwt.JwtValidationConfig {
                         expected_issuer: jwt_issuer,
                         expected_audience: jwt_audience,
@@ -700,6 +697,10 @@ pub fn open_handle_with_posix(
                         require_exp: true,
                         require_kid: false,
                     }
+
+                    let validator: Option<zdb_core.security.jwt.SharedSecretValidator> = if jwt_secret is .Some(sec) {
+                        .Some(zdb_core.security.jwt.SharedSecretValidator.new(std.bytes.of_str(sec), move jwt_config))
+                    } else { .None }
 
                     let opt_mem: Option<zdb_core.security.revocation.MembershipStore> = .Some(membership.share())
                     let opt_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
@@ -743,9 +744,7 @@ pub fn open_handle_with_posix(
                             membership: move membership,
                             security_tracker: move tracker,
                             pe: move pe,
-                            jwt_config: move jwt_config,
-                            has_jwt_secret: has_secret,
-                            jwt_secret: move secret_opt,
+                            validator: move validator,
                         })
                     }
                 }
@@ -768,9 +767,7 @@ pub fn open_handle_with_posix(
         membership,
         security_tracker,
         pe,
-        jwt_config,
-        has_jwt_secret,
-        jwt_secret,
+        validator,
     } = move parts
 
     let io = posix.handle()
@@ -784,10 +781,8 @@ pub fn open_handle_with_posix(
         membership: move membership,
         security_tracker: move security_tracker,
         pe: move pe,
-        jwt_config: move jwt_config,
+        validator: move validator,
         allow_anonymous: allow_anon,
-        has_jwt_secret: has_jwt_secret,
-        jwt_secret: move jwt_secret,
         sync_wal: sync_wal,
         commit_latency_ring: Vec.new(),
         commit_latency_pos: 0u64,
@@ -1529,9 +1524,11 @@ pub fn register_index(
                     .Ok(v) => v,
                     .Err(_) => return .InvalidArgument,
                 }
-                if !parsed.is_object() {
-                    return .InvalidArgument
-                }
+                if !only_fields(parsed, [
+                    "id", "name", "collection_pattern", "kind", "state", "max_array_index_elements",
+                    "dimensions", "metric", "m", "ef_construction", "geo_curve", "geo_min_level",
+                    "geo_max_level", "collection_group", "fields",
+                ]) { return .InvalidArgument }
                 let id_i64 = match parsed.get_view("id") {
                     .Some(iv) => match iv.as_i64() {
                         .Some(v) => v,
@@ -1575,11 +1572,21 @@ pub fn register_index(
                         } else if ks != "scalar" {
                             return .InvalidArgument
                         }
-                    } else if !kv.is_null() {
+                    } else {
                         return .InvalidArgument
                     }
                 }
 
+                if kind != .Vector {
+                    for field in ["dimensions", "metric", "m", "ef_construction"] {
+                        if parsed.get_view(field) is .Some(_) { return .InvalidArgument }
+                    }
+                }
+                if kind != .Geo {
+                    for field in ["geo_curve", "geo_min_level", "geo_max_level"] {
+                        if parsed.get_view(field) is .Some(_) { return .InvalidArgument }
+                    }
+                }
                 let state = zdb_core.model.schema.IndexState.Ready
                 if parsed.get_view("state") is .Some(sv) {
                     if sv.as_str() is .Some(ss) {
@@ -1590,7 +1597,7 @@ pub fn register_index(
                         } else if ss != "ready" {
                             return .InvalidArgument
                         }
-                    } else if !sv.is_null() {
+                    } else {
                         return .InvalidArgument
                     }
                 }
@@ -1663,12 +1670,7 @@ pub fn register_index(
                 let geo_max = zdb_core.model.schema.default_geo_max_level
                 if kind == .Geo {
                     if parsed.get_view("geo_curve") is .Some(gcv) {
-                        if !gcv.is_null() {
-                            match gcv.as_str() {
-                                .Some(gs) => if gs != "hilbert64" { return .InvalidArgument },
-                                .None => return .InvalidArgument,
-                            }
-                        }
+                        if gcv.as_str() != .Some("hilbert64") { return .InvalidArgument }
                     }
                     if parsed.get_view("geo_min_level") is .Some(glv) {
                         match glv.as_i64() {
@@ -1695,12 +1697,7 @@ pub fn register_index(
 
                 let collection_group = false
                 if parsed.get_view("collection_group") is .Some(cgv) {
-                    if !cgv.is_null() {
-                        match cgv.as_bool() {
-                            .Some(b) => collection_group = b,
-                            .None => return .InvalidArgument,
-                        }
-                    }
+                    collection_group = cgv.as_bool() ?? { return .InvalidArgument }
                 }
                 if collection_group {
                     if kind == .Vector || kind == .Fulltext {
@@ -1713,7 +1710,6 @@ pub fn register_index(
                     return .InvalidArgument
                 }
 
-                let fields_vec: Vec<zdb_core.model.schema.IndexField> = Vec.new()
                 let fv = match parsed.get_view("fields") {
                     .Some(f) => f,
                     .None => return .InvalidArgument,
@@ -1723,14 +1719,14 @@ pub fn register_index(
                 }
                 let fi: u64 = 0u64
                 let flen = fv.len()
+                if flen > zdb_core.partition.index_manager.max_composite_fields { return .InvalidArgument }
+                let fields_vec: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(flen)
                 while fi < flen {
                     let item = match fv.at_view(fi) {
                         .Some(it) => it,
                         .None => return .InvalidArgument,
                     }
-                    if !item.is_object() {
-                        return .InvalidArgument
-                    }
+                    if !only_fields(item, ["name", "direction"]) { return .InvalidArgument }
                     let fname = match item.get_view("name") {
                         .Some(nv) => match nv.as_str() {
                             .Some(s) => s,
@@ -1822,6 +1818,7 @@ pub fn register_index(
                 .Ok(v) => v,
                 .Err(_) => return .InvalidArgument,
             }
+            if fcount.to_u64() > zdb_core.partition.index_manager.max_composite_fields { return .InvalidArgument }
             let chk_r: Result<(), zdb_core.codec.wire_payloads.PayloadError> = try {
                 zdb_core.codec.wire_payloads.check_decode_count(def_bytes, pos, fcount, 5u64)?
             }
@@ -1987,7 +1984,7 @@ pub fn register_policy(
         .Ok(v) => v,
         .Err(_) => return .InvalidArgument,
     }
-    if !parsed.is_object() {
+    if !only_fields(parsed, ["can_get", "can_list", "can_create", "can_update", "can_delete", "memberships"]) {
         return .InvalidArgument
     }
 
@@ -2005,7 +2002,7 @@ pub fn register_policy(
                 if !mv.is_array() { return .InvalidArgument }
                 for i in 0u64..mv.len() {
                     let item = mv.at_view(i) ?? { return .InvalidArgument }
-                    if !item.is_object() { return .InvalidArgument }
+                    if !only_fields(item, ["org_id", "uid", "role"]) { return .InvalidArgument }
                     let oid = item.get_view("org_id") ?? { return .InvalidArgument }
                     let uid = item.get_view("uid") ?? { return .InvalidArgument }
                     let role = item.get_view("role") ?? { return .InvalidArgument }

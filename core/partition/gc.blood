@@ -894,31 +894,16 @@ pub fn GcManager.sweep_all(
     sweep_all_internal(g, partition_id, target_floor, false, true)?
 }
 
-priv fn extract_index_id_from_key(key: [u8]) -> Option<u32> {
+// The partition component is escaped and terminated. Keep the encoded
+// prefix to seek across the other index IDs without allocating a decoded ID.
+priv fn index_prefix(key: [u8]) -> Option<(u64, u32)> {
     if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Index.to_u8() {
         return .None
     }
     let off: u64 = 1u64
-    let _pid = try {
-        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
-    } catch {
-        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
-        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
-        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
-        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
-        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
-        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
-    }
-    try {
-        .Some(zdb_core.codec.storage_codec.read_u32_be(key, mut off)?)
-    } catch {
-        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
-        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
-        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
-        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
-        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
-        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => .None
-    }
+    try { zdb_core.codec.storage_codec.skip_bytes(key, mut off)? } catch { _ => return .None }
+    if key.len - off < 4u64 { return .None }
+    .Some((off, std.bytes.load_u32_be(key, off)))
 }
 
 priv fn index_position_key(id: u32) -> Vec<u8> {
@@ -942,7 +927,7 @@ priv fn load_index_position(
     let expected = zdb_core.partition.index_manager.IndexManager.encode_index_def(def)
     if std.bytes.cmp(expected.view_of(), bytes.view_range(5u64, 5u64 + n)) != .Equal { fail GcError.CorruptData }
     let next = bytes.view_range(5u64 + n, bytes.len())
-    if extract_index_id_from_key(next) is .None { fail GcError.CorruptData }
+    if index_prefix(next) is .None { fail GcError.CorruptData }
     next.to_vec()
 }
 
@@ -1071,13 +1056,27 @@ priv fn collect_index_page(
                 break
             }
             scanned = scanned + 1u64
-            let kid = match extract_index_id_from_key(entry.key.view_of()) {
-                .Some(k) => k,
+            let (len, kid) = match index_prefix(entry.key.view_of()) {
+                .Some(pair) => pair,
                 .None => { iter.close(); fail GcError.CorruptData }
             }
             if kid == def.id {
                 batch.delete(entry.key.view_of())
                 del = del + 1u64
+                continue
+            }
+
+            // Below target, advance to this partition's requested ID. Above
+            // it, advance past its 00 00 terminator. Longer partition IDs
+            // (including escaped zeros) still sort after the new bound.
+            let seek = entry.key.view_range(0u64, len).to_vec()
+            if kid < def.id {
+                seek.push_u32_be(def.id)
+            } else {
+                seek[len - 1u64] = 1u8
+            }
+            try { iter.reseek(seek.view_of(), idx_end)? } catch {
+                _ => { iter.close(); fail GcError.StorageFailure }
             }
         }
         iter.close()
@@ -1755,6 +1754,71 @@ test "GC scan budgets resume through retained receipts and live records to the l
     }
 }
 
+test "index retirement seeks past unrelated IDs in each encoded partition and resumes with one scan" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1024u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(3000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_seek", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem, trk, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem { .Some(m) => m.close(), .None => {} }
+        match move trk { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+        let gc = GcManager.new(pe, GcConfig { max_deletes_per_step: 1u64, max_scanned_per_step: 1u64 })
+        defer gc.close()
+        let def = zdb_core.model.schema.IndexDef {
+            id: 7u32, name: "age", collection_pattern: "/users", kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "age", direction: .Asc }],
+        }
+        pe.index_mgr.add_index(def)?
+        assert pe.index_mgr.set_index_state(7u32, .Dropping)
+        let wb = zdb_core.storage.wal.WriteBatch.new()
+        let partitions = ["p", "p\x00", "pa", "z"]
+        let ids = [1u32, 7u32, 8u32, 0xffffffffu32]
+        for pid in partitions {
+            for id in ids {
+                for n in 0..16u64 {
+                    if id == 7u32 && (n > 0u64 || pid == "pa") { continue }
+                    let path = zdb_core.model.path.Path.parse("/users/u$n")?
+                    let key = zdb_core.codec.storage_codec.encode_index_key(pid, id, [], path)?
+                    wb.put(key.view_of(), "v")
+                }
+            }
+        }
+        let _ = lsm.apply_write_batch(wb, true)?
+        lsm.flush()?
+        let scans = 0u64
+        let deleted = 0u64
+        for pass in 0..12u64 {
+            let stats = gc.collect_dropped_index(7u32)?
+            assert stats.len() == 1u64 && stats[0].scanned == 1u64
+            scans = scans + stats[0].scanned
+            deleted = deleted + stats[0].keys_deleted
+            if !stats[0].has_more { break }
+        }
+        assert deleted == 3u64 && scans == 11u64
+        assert pe.index_mgr.get_index(7u32) is .None
+        for pid in partitions {
+            for id in ids {
+                let path = zdb_core.model.path.Path.parse("/users/u0")?
+                let key = zdb_core.codec.storage_codec.encode_index_key(pid, id, [], path)?
+                let present = lsm.get(key.view_of(), .None)?.is_some()
+                assert present == (id != 7u32)
+            }
+        }
+    }
+}
+
 test "GC shares one scan budget for timestamps, journal, receipts, records and sparse dropped indexes" {
     let sim = zdb_core.io.sim_io.SimStorageIo.new(1002u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim.close()
@@ -1913,7 +1977,9 @@ test "GC resumes pages of retained receipts live rows and unrelated index keys o
             index_keys = index_keys + page.dropped_index_keys_deleted
             done = !page.has_more
         }
-        assert done && receipts == 3u64 && tombs == 1u64 && index_keys == 7u64 && sparse_pages >= 18u64
+        // Six redundant pages disappear when the sweep seeks from the
+        // first unrelated key to the retiring index in this partition.
+        assert done && receipts == 3u64 && tombs == 1u64 && index_keys == 7u64 && sparse_pages == 14u64
     }
 }
 

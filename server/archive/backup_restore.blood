@@ -17,6 +17,8 @@ priv const backup_stream_chunk_bytes: u64 = 64u64 * 1024u64
 
 @derive(Eq, Show)
 pub enum BackupError {
+    InvalidRestoreCredentials,
+    RestoreWriteFailed,
     CorruptBackupMeta,
     InvalidBackupName,
     BackupAlreadyExists,
@@ -50,6 +52,7 @@ pub enum BackupError {
 }
 
 priv fn wrap_obj(e: zdb_server.archive.local_object_store.ObjectStoreError) -> BackupError {
+    if e == .DestinationWrite { return .RestoreWriteFailed }
     .ObjectStore(e)
 }
 
@@ -93,7 +96,7 @@ pub struct RestoreSummary {
     pub recovered_max_seq: u64 = 0u64,
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct RestoreFromArchiveOptions {
     pub backup_id_or_path: str,
     pub target_data_dir: str,
@@ -101,6 +104,10 @@ pub struct RestoreFromArchiveOptions {
     pub archive_bucket: str = "hemefox-backups",
     pub signing_key: Option<str> = .None,
     pub bearer_token: Option<str> = .None,
+    pub aws_access_key_id: str = "",
+    pub aws_secret_access_key: str = "",
+    pub aws_session_token: str = "",
+    pub aws_region: str = "us-east-1",
     pub max_total_bytes: u64 = default_max_total_backup_bytes,
     pub target_time_ns: Option<i64> = .None,
     pub target_seq: Option<u64> = .None,
@@ -1345,11 +1352,12 @@ priv fn copy_file_fsync(
                 e => fail wrap_sys_io(move e)
             }
             if n == 0u64 { fail BackupError.BackupIntegrityMismatch }
-            try {
+            let written = try {
                 std.sys.Fs.write_at(dst, offset, chunk.view_of()[0u64..n])?
             } catch {
                 e => fail wrap_sys_io(move e)
             }
+            if written != n { fail .RestoreWriteFailed }
             offset = offset + n
         }
         try { std.sys.Fs.sync(dst, .Stable)? } catch { e => fail wrap_sys_io(move e) }
@@ -2460,6 +2468,25 @@ priv fn restore_from_store_pitr_for_node_internal(
     }
 }
 
+// Local restores ignore the caller's AWS environment. A remote restore
+// never falls back to unsigned access when a credential is incomplete.
+priv fn restore_credentials(opts: RestoreFromArchiveOptions) -> Option<zdb_server.archive.sigv4.Credentials>
+    fails { BackupError } {
+    if !opts.archive_endpoint.starts_with("http://") && !opts.archive_endpoint.starts_with("https://") {
+        return .None
+    }
+    let id = opts.aws_access_key_id
+    let secret = opts.aws_secret_access_key
+    if id.len() == 0u64 && secret.len() == 0u64 && opts.aws_session_token.len() == 0u64 { return .None }
+    if id.len() == 0u64 || secret.len() == 0u64 || opts.allow_legacy_lineage {
+        fail .InvalidRestoreCredentials
+    }
+    .Some(zdb_server.archive.sigv4.Credentials {
+        access_key_id: id.clone(), secret_access_key: secret.clone(),
+        session_token: opts.aws_session_token.clone(), aws_region: opts.aws_region.clone(),
+    })
+}
+
 pub fn BackupManager.restore_from_archive(
     opts: RestoreFromArchiveOptions,
 ) -> RestoreSummary needs { std.os.Libc,
@@ -2474,6 +2501,7 @@ pub fn BackupManager.restore_from_archive(
     zdb_core.io.storage_io.StorageIo,
     zdb_core.io.clock.Clock,
 } fails { BackupError } {
+    let credentials = restore_credentials(opts)?
     let bucket_default = if opts.archive_bucket.len() > 0u64 {
         opts.archive_bucket
     } else {
@@ -2521,6 +2549,9 @@ pub fn BackupManager.restore_from_archive(
         }
 
     defer client.close()
+    if credentials is .Some(creds) {
+        try { client.set_sigv4_credentials(creds)? } catch { _ => fail BackupError.InvalidRestoreCredentials }
+    }
     if opts.signing_key is .Some(sk) {
         if sk.len() > 0u64 {
             client.set_signing_key(sk)
@@ -2546,6 +2577,23 @@ pub fn BackupManager.restore_from_archive(
 }
 
 // --- Unit Tests ---
+
+test "HTTP and CLI archive restores share region, session, credential and lineage validation" {
+    let opts = RestoreFromArchiveOptions {
+        backup_id_or_path: "a", target_data_dir: "restore", archive_endpoint: "https://archive.example",
+        aws_region: "us-west-2", aws_session_token: "session",
+    }
+    assert (try { restore_credentials(opts)? }) is .Err(.InvalidRestoreCredentials)
+    opts.aws_access_key_id = "test-id"
+    assert (try { restore_credentials(opts)? }) is .Err(.InvalidRestoreCredentials)
+    opts.aws_secret_access_key = "test-secret"
+    let creds = restore_credentials(opts)?.get()?
+    assert creds.aws_region == "us-west-2" && creds.session_token == "session" && creds.service == "s3"
+    opts.allow_legacy_lineage = true
+    assert (try { restore_credentials(opts)? }) is .Err(.InvalidRestoreCredentials)
+    opts.archive_endpoint = "file://local"
+    assert restore_credentials(opts)? is .None
+}
 
 test "malicious BackupMeta with huge file_count, bad paths, or legacy magic is rejected before allocation" {
     let dummy_aa: [u8; 32] = [0xAAu8; 32]

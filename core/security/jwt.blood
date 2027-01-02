@@ -662,6 +662,53 @@ pub fn validate_jwt_at_ns(
     now_ns: i64,
     security_version: u64,
 ) -> AuthContext fails { JwtError } {
+    let header = parse_envelope(token)?
+    let key_mat = jwks.resolve_key(header.kid, header.alg, now_ns, config.require_kid)?
+    defer key_mat.wipe()
+    if key_mat.algorithm() != header.alg { fail JwtError.AlgorithmMismatch }
+    verify_signature(header.alg, key_mat, token[0..header.dot2], header.signature.view_of())?
+    validated_claims(token[(header.dot1 + 1)..header.dot2], config, now_ns, security_version)?
+}
+
+// A single configured HS256 key is portable across embedded engine leases.
+// The general JWKS cache can also contain non-portable custom verifiers.
+pub struct SharedSecretValidator {
+    secret: Vec<u8>,
+    config: JwtValidationConfig,
+}
+
+pub fn SharedSecretValidator.new(move secret: Vec<u8>, move config: JwtValidationConfig) -> SharedSecretValidator {
+    SharedSecretValidator { secret: move secret, config: move config }
+}
+
+pub fn SharedSecretValidator.clear_keys(mut v: SharedSecretValidator) {
+    std.crypto.Wipe.wipe_in_place(mut v.secret)
+    v.secret.clear()
+}
+
+pub fn SharedSecretValidator.validate(v: SharedSecretValidator, token: str, security_version: u64) -> AuthContext
+    needs { zdb_core.io.clock.Clock } fails { JwtError } {
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    let header = parse_envelope(token)?
+    if v.secret.len() < 32u64 { fail JwtError.UnknownKeyId }
+    match header.kid {
+        .Some(kid) => if kid != "default" { fail JwtError.UnknownKeyId },
+        .None => if v.config.require_kid { fail JwtError.UnknownKeyId },
+    }
+    if header.alg != .HS256 { fail JwtError.AlgorithmMismatch }
+    verify_hs256(v.secret.view_of(), token[0..header.dot2], header.signature.view_of())?
+    validated_claims(token[(header.dot1 + 1)..header.dot2], v.config, now_ns, security_version)?
+}
+
+priv struct Envelope {
+    alg: Algorithm,
+    kid: Option<str>,
+    signature: Vec<u8>,
+    dot1: u64,
+    dot2: u64,
+}
+
+priv fn parse_envelope(token: str) -> Envelope fails { JwtError } {
     let tlen = token.len()
     let dot1 = match std.bytes.find_byte_opt(token, '.') {
         .Some(idx) => idx,
@@ -727,15 +774,13 @@ pub fn validate_jwt_at_ns(
     }
     let sig_bytes = decode_base64url_bytes(sig_b64)?
 
-    let key_mat = jwks.resolve_key(kid_opt, alg, now_ns, config.require_kid)?
-    if key_mat.algorithm() != alg {
-        fail JwtError.AlgorithmMismatch
-    }
+    Envelope { alg, kid: move kid_opt, signature: move sig_bytes, dot1, dot2 }
+}
 
-    let signing_input = token[0..dot2]
-    verify_signature(alg, key_mat, signing_input, sig_bytes.view_of())?
-
-    // Parse & validate payload claims only AFTER signature verification succeeds.
+// Only called after successful signature verification.
+priv fn validated_claims(
+    payload_b64: [u8], config: JwtValidationConfig, now_ns: i64, security_version: u64,
+) -> AuthContext fails { JwtError } {
     let payload_json_bytes = decode_base64url_bytes(payload_b64)?
     let claims_parsed = try {
         std.json.Value.parse_bytes(payload_json_bytes.view_of())?
@@ -846,6 +891,18 @@ pub fn validate_jwt_at_ns(
     }
 }
 
+priv fn verify_hs256(secret: [u8], signing_input: [u8], signature: [u8]) fails { JwtError } {
+    if signature.len() != 32 {
+        fail JwtError.InvalidSignature
+    }
+    let expected = std.crypto.hmac_sha256(secret, signing_input)
+    let eq = std.crypto.ct_eq(expected, signature)
+    std.crypto.Wipe.wipe_in_place(mut expected)
+    if !eq {
+        fail JwtError.InvalidSignature
+    }
+}
+
 pub fn verify_signature(
     alg: Algorithm,
     key: KeyMaterial,
@@ -868,15 +925,7 @@ pub fn verify_signature(
                 .HS256(s) => s,
                 _ => fail JwtError.AlgorithmMismatch,
             }
-            if signature.len() != 32 {
-                fail JwtError.InvalidSignature
-            }
-            let expected = std.crypto.hmac_sha256(secret.view_of(), signing_input)
-            let eq = std.crypto.ct_eq(expected, signature)
-            std.crypto.Wipe.wipe_in_place(mut expected)
-            if !eq {
-                fail JwtError.InvalidSignature
-            }
+            verify_hs256(secret.view_of(), signing_input, signature)?
         }
         .EdDSA => {
             let pk = match key {
@@ -1079,4 +1128,49 @@ test "security_jwt_base64url_strict_and_auth_context" {
     assert !is_admin_claims(metrics_auth)
     assert is_metrics_authorized(metrics_auth)
     assert metrics_auth.effective_exp_sec() == .Some(1700000600i64)
+}
+
+test "single-key embedded validator matches the default key and checks time and identity on each call" {
+    let clock = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clock.close()
+    provide { zdb_core.io.clock.SimClockLayer(clock.handle()) } {
+        let secret = "0123456789abcdef0123456789abcdef"
+        let cfg = JwtValidationConfig {
+            expected_issuer: .Some("issuer"), expected_audience: .Some("embedded"),
+            clock_skew_seconds: 0i64, require_exp: true, require_kid: false,
+        }
+        let jwks = JwksCache.new()
+        defer jwks.clear()
+        jwks.put_key("default", .HS256(std.bytes.of_str(secret)), .None)
+        jwks.set_default_kid("default")
+        let validator = SharedSecretValidator.new(std.bytes.of_str(secret), cfg.clone())
+        let signer = JwtSigner.HS256(std.bytes.of_str(secret))
+        let claims = r#"{"sub":"reader","exp":1700000005,"iss":"issuer","aud":"embedded"}"#
+        for header in [r#"{"alg":"HS256"}"#, r#"{"alg":"HS256","kid":"default"}"#] {
+            let jwt = sign_compact_jwt(header, claims, signer)
+            for ver in [1u64, 2u64] {
+                let accepted = validator.validate(jwt, ver)?
+                let expected = validate_jwt(jwks, cfg, jwt, ver)?
+                assert accepted.authenticated && accepted.uid == expected.uid && accepted.security_version == ver
+                assert accepted.exp_sec == expected.exp_sec
+            }
+        }
+        let h = r#"{"alg":"HS256"}"#
+        for bad in [
+            sign_compact_jwt(r#"{"alg":"HS256","kid":"other"}"#, claims, signer),
+            sign_compact_jwt(r#"{"alg":"EdDSA"}"#, claims, signer),
+            sign_compact_jwt(h, claims, .HS256(std.bytes.of_str("other-test-secret-other-test-secret"))),
+            sign_compact_jwt(h, r#"{"sub":"reader","exp":1699999999,"iss":"issuer","aud":"embedded"}"#, signer),
+            sign_compact_jwt(h, r#"{"sub":"reader","exp":1700000005,"iss":"issuer","aud":"other"}"#, signer),
+            sign_compact_jwt(h, r#"{"sub":"reader","exp":1700000005,"iss":"other","aud":"embedded"}"#, signer),
+            sign_compact_jwt(h, r#"{"sub":"reader","iss":"issuer","aud":"embedded"}"#, signer),
+        ] {
+            let a = try { validator.validate(bad, 3u64)? }
+            let b = try { validate_jwt(jwks, cfg, bad, 3u64)? }
+            if a is .Err(e) && b is .Err(f) { assert e == f } else { assert false }
+        }
+        validator.clear_keys()
+        let jwt = sign_compact_jwt(h, claims, signer)
+        assert (try { validator.validate(jwt, 4u64)? }) is .Err(.UnknownKeyId)
+    }
 }

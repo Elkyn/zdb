@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
@@ -32,6 +32,30 @@ export function inputDigest(root) {
     hash.update(path).update("\0").update(String(body.length)).update("\0").update(body);
   }
   return hash.digest("hex");
+}
+
+// Recompute the measured inputs from the named Git object. Metadata in
+// two copied JSON files can agree without identifying that source tree.
+export function verifySource({ source, build }, { historical = false } = {}) {
+  assert.match(source.commit, /^[a-f0-9]{40}$/);
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  git("merge-base", "--is-ancestor", source.commit, "HEAD");
+  assert.equal(git("rev-parse", source.commit + "^{tree}"), build.tree, "recorded source tree");
+  mkdirSync(join(root, "build"), { recursive: true });
+  const stage = mkdtempSync(join(root, "build/verify-input-"));
+  try {
+    const archive = join(stage, "input.tar");
+    git("-C", git("rev-parse", "--show-toplevel"), "archive", "--format=tar", "-o", archive, source.commit);
+    execFileSync("tar", ["-xf", archive], { cwd: stage });
+    // Git versions can serialize identical trees to different tar bytes.
+    assert.equal(inputDigest(stage), source.inputs_sha256, "recorded Git inputs");
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+  if (!historical) {
+    assert.equal(inputDigest(root), source.inputs_sha256,
+      "Checkout differs from measured inputs. Rebuild and remeasure for this release.");
+  }
 }
 
 export function sourceId() {
