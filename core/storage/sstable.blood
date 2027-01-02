@@ -1378,12 +1378,14 @@ priv fn BlockFences.build(blocks: [BlockHandle]) -> BlockFences {
     result
 }
 
-priv fn lower_block(blocks: [BlockHandle], target: [u8], lo: u64, hi: u64) -> u64 {
+priv fn lower_block(blocks: [BlockHandle], key: [u8], lo: u64, hi: u64, matched: u64 = 0u64) -> u64 {
+    let target = key[matched..key.len]
     let left = lo
     let right = hi
     while left < right {
         let mid = left + ((right - left) >> 1u64)
-        if zdb_core.storage.key_order.compare(blocks[mid].last_key.view_of(), target) == .Less {
+        let separator = blocks[mid].last_key.view_of()
+        if zdb_core.storage.key_order.compare(separator[matched..separator.len], target) == .Less {
             left = mid + 1u64
         } else { right = mid }
     }
@@ -1427,8 +1429,15 @@ priv fn BlockFences.lookup(fences: BlockFences, blocks: [BlockHandle], key: [u8]
         // shared segment. Limit the full search to the equal-word group.
         let last = base + 2u64
         while last < run.end && last < base + 8u64 && words[last] == word { last = last + 1u64 }
-        if last < run.end && words[last] == word { last = run.end }
-        return lower_block(blocks, key, base + 1u64, last)
+        // Every separator in the run has the shared prefix. The first
+        // word can be padded for short keys, so only skip a full word
+        // when both sides contain it and the entire group is bounded.
+        if last < run.end && words[last] == word {
+            return lower_block(blocks, key, base + 1u64, run.end, run.prefix)
+        }
+        let width = run.prefix + 8u64
+        let matched = if key.len >= width && blocks[base].last_key.len() >= width { width } else { run.prefix }
+        return lower_block(blocks, key, base + 1u64, last, matched)
     }
     blocks.len
 }

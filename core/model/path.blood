@@ -57,6 +57,14 @@ pub struct SegmentInfo {
     pub collection_start: u64 = 0u64,
 }
 
+@inline(always)
+priv fn valid_segment_size_and_name(segment: [u8]) -> bool {
+    let size = segment.len
+    size != 0u64 && size <= max_segment_bytes &&
+        !(size == 1u64 && segment[0] == '.') &&
+        !(size == 2u64 && segment[0] == '.' && segment[1u64] == '.')
+}
+
 priv fn check_path_segments(raw: [u8]) -> SegmentInfo fails { PathError } {
     let n = raw.len
     if n == 0u64 || raw[0] != '/' { fail PathError.InvalidPath }
@@ -66,12 +74,7 @@ priv fn check_path_segments(raw: [u8]) -> SegmentInfo fails { PathError } {
     let i = 1u64
     while i <= n {
         if i == n || raw[i] == '/' {
-            let size = i - start
-            if size == 0u64 || size > max_segment_bytes ||
-               (size == 1u64 && raw[start] == '.') ||
-               (size == 2u64 && raw[start] == '.' && raw[start + 1u64] == '.') {
-                fail PathError.InvalidPath
-            }
+            if !valid_segment_size_and_name(raw[start..i]) { fail PathError.InvalidPath }
             info.depth = info.depth + 1u64
             if info.depth > max_depth { fail PathError.InvalidPath }
             info.collection_start = info.parent_end + 1u64
@@ -90,10 +93,16 @@ priv fn check_path_segments(raw: [u8]) -> SegmentInfo fails { PathError } {
 pub fn is_sibling_under(parent: str, raw: [u8]) -> bool {
     let n = parent.len()
     if raw.len <= n + 1u64 || raw[n] != '/' || !std.bytes.eq(raw[0..n], parent) { return false }
-    let tail = raw[n..raw.len]
-    let parts = check_path_segments(tail) catch { _ => return false }
-    if parts.depth != 1u64 { return false }
-    try { std.bytes.validate_utf8(tail)? } catch { _ => return false }
+    let tail = raw[n + 1u64..raw.len]
+    if !valid_segment_size_and_name(tail) { return false }
+    let high = 0u8
+    for c in tail {
+        if c == '/' || c == 0u8 { return false }
+        high = high | c
+    }
+    if high >= 128u8 {
+        try { std.bytes.validate_utf8(tail)? } catch { _ => return false }
+    }
     true
 }
 

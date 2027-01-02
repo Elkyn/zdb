@@ -60,6 +60,7 @@ pub fn RangeTombstone.covers(rt: RangeTombstone, user_key: [u8]) -> bool {
     zdb_core.storage.key_order.compare(user_key, rt.end_key.view_of()) == .Less
 }
 
+@inline(always)
 pub fn compare_internal_keys(
     a_key: [u8],
     a_seq: u64,
