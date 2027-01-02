@@ -935,7 +935,10 @@ priv fn handle_query_req(
                     .Some(read_snap_seq),
                 )?
             } catch {
-                _ => 0u64
+                _ => {
+                    rt.engine_lock.unlock_shared()
+                    return encode_error_frame(req_id, .InternalError, "snapshot revision read failed")
+                }
             }
         } else {
             0u64
@@ -1453,12 +1456,9 @@ priv fn handle_sync_pull_req(
         }
     }
 
-    // The network sentinel requests an initial pull. Revisions start at one.
-    let start = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
-    let ordinal: Option<u32> = if after_rev == std.u64.MAX { Option.None } else { after_ordinal }
     let response: Result<zdb_core.partition.change_journal.PullPage, zdb_core.partition.change_journal.JournalError> = try {
         zdb_core.partition.change_journal.ChangeJournal.pull_page(
-            rt.partition_engine, part_id, start, ordinal, auth_opt,
+            rt.partition_engine, part_id, after_rev, after_ordinal, auth_opt,
         )?
     }
     rt.engine_lock.unlock_shared()

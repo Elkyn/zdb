@@ -11,6 +11,62 @@ struct ZdbSwiftTests {
         return dir
     }
 
+    @Test("Embedded auth validates identities, shares concurrent reads and locks on failed reauthentication")
+    func testEmbeddedAuthenticationAndReaders() async throws {
+        let dir = try makeTempDir("embedded_auth")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = try ZdbEmbeddedEngine.open(dataDir: dir.path, options: EmbeddedOpenOptions(allowAnonymous: false))
+        defer { engine.close() }
+        let alice = #"{"uid":"alice","authenticated":true}"#
+        let bob = #"{"uid":"bob","authenticated":true}"#
+        try engine.registerIndex(IndexDef(
+            id: 1, name: "notes_by_owner", collectionPattern: "/notes/$id", kind: .scalar, state: .ready,
+            fields: [IndexFieldDef(name: "owner", direction: .asc)]
+        ))
+        try engine.registerPolicy(pattern: "/notes/$id", policy: PolicyDef(
+            canGet: "record.owner == auth.uid", canList: "record.owner == auth.uid",
+            canCreate: "auth != null && newRecord.owner == auth.uid"
+        ))
+        let auth = try await engine.authenticate(alice)
+        #expect(auth.subject == "alice")
+        let write = MutationEnvelope(clientId: "swift", mutationId: "create", op: .set, path: "/notes/a",
+                                     payload: .object(["owner": .string("alice")]))
+        _ = try engine.executeMutateSync(write)
+        let list = QueryRequest(path: "/notes")
+        let first = try engine.pullChangesSync(partitionId: "notes", afterRevision: UInt64.max, afterOrdinal: 7)
+        #expect(first.events.count == 1)
+        do {
+            _ = try engine.pullChangesSync(partitionId: "notes", afterRevision: 0, expectedEpoch: first.databaseEpoch + 1)
+            Issue.record("Expected epoch mismatch")
+        } catch let e as ZdbError { #expect(e.code == .forceResync) }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for i in 0..<24 {
+                group.addTask {
+                    let own = i.isMultiple(of: 2)
+                    let page = try engine.executeQuerySync(list, authContext: own ? alice : bob)
+                    #expect(page.items.count == (own ? 1 : 0))
+                }
+            }
+            group.addTask { _ = try engine.authenticateSync(bob) }
+            try await group.waitForAll()
+        }
+        #expect(try engine.executeQuerySync(list).items.isEmpty)
+        do {
+            _ = try engine.authenticateSync("invalid")
+            Issue.record("Invalid token accepted")
+        } catch let e as ZdbError { #expect(e.code == .permissionDenied) }
+        do {
+            _ = try engine.executeQuerySync(list)
+            Issue.record("Prior identity retained")
+        } catch let e as ZdbError { #expect(e.code == .permissionDenied) }
+        _ = try engine.authenticateSync(alice)
+        #expect(try engine.executeQuerySync(list).items.count == 1)
+        #expect(try engine.pullChangesSync(partitionId: "notes", afterRevision: 0, authContext: bob).snapshotRequired)
+        engine.close()
+        #expect(throws: ZdbError.self) { try engine.executeQuerySync(list) }
+    }
+
     @Test("Canonical ZdbValue.compare parity against C-ABI zdb_value_compare")
     func testValueCompareParityWithCAbi() throws {
         let two53: Int64 = 9_007_199_254_740_992
@@ -1425,8 +1481,10 @@ struct ZdbSwiftTests {
         func authenticate(_ token: String) async throws -> AuthResp {
             AuthResp(authenticated: true, subject: "epoch-user", securityVersion: 1)
         }
+        var queryHandler: (@Sendable (QueryRequest) throws -> QueryResponse)?
         func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
-            QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [], nextPageCursor: nil, includedRefs: [])
+            if let queryHandler { return try queryHandler(req) }
+            return QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [], nextPageCursor: nil, includedRefs: [])
         }
         func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
             ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
@@ -1452,6 +1510,134 @@ struct ZdbSwiftTests {
                 return try fn(partitionId, afterRevision, expectedEpoch, afterOrdinal)
             }
             return SyncPullResp(databaseEpoch: 1, currentRevision: afterRevision, gcFloorRevision: 0, securityVersion: 1, events: [], hasMore: false, lastOrdinal: nil)
+        }
+    }
+
+    private static func note(_ name: String, _ revision: UInt64) -> RecordEnvelope {
+        RecordEnvelope(
+            partitionId: "notes", path: "/notes/\(name)", revision: revision, generation: 1,
+            deleted: false, payload: .object(["rank": .int64(Int64(revision))])
+        )
+    }
+
+    private func maskedTransport() -> EpochResyncMockTransport {
+        let transport = EpochResyncMockTransport()
+        transport.handler = { id, revision, _, ordinal in
+            SyncPullResp(databaseEpoch: 1, currentRevision: revision, gcFloorRevision: 0,
+                         securityVersion: 1, events: [], lastOrdinal: ordinal, snapshotRequired: id == "notes")
+        }
+        return transport
+    }
+
+    @Test("Failed refresh survives reopen and the next pull starts at the earliest completed read")
+    func testMaskedRefreshRetry() async throws {
+        let dir = try makeTempDir("snapshot_retry")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try OfflineStore(storageDir: dir)
+        try store.putRecords([Self.note("a", 3), Self.note("b", 4)], databaseEpoch: 1)
+        try store.applySyncPull(SyncPullResp(
+            databaseEpoch: 1, currentRevision: 4, gcFloorRevision: 0, securityVersion: 1,
+            events: [], hasMore: true, lastOrdinal: 7
+        ), partitionId: "notes")
+        let transport = maskedTransport()
+        transport.queryHandler = { q in
+            #expect(q.exactGet)
+            if q.path == "/notes/b" { throw URLError(.networkConnectionLost) }
+            return QueryResponse(snapshotRevision: 10, databaseEpoch: 1, count: 1, items: [Self.note("a", 10)])
+        }
+        let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+        let first = try await client.reconnect()
+        #expect(first.incomplete)
+        let retry = try OfflineStore(storageDir: dir)
+        #expect(retry.cachedRecord(at: "/notes/a")?.revision == 3)
+        #expect(retry.cachedRecord(at: "/notes/b")?.revision == 4)
+        #expect(retry.partitionCheckpoint(for: "notes") == PartitionJournalCheckpoint(revision: 4, ordinal: 7))
+
+        transport.queryHandler = { q in
+            let row = q.path == "/notes/a" ? Self.note("a", 10) : Self.note("b", 12)
+            return QueryResponse(snapshotRevision: row.revision, databaseEpoch: 1, count: 1, items: [row])
+        }
+        let resumed = try ZdbClient(transport: transport, store: retry, isOnline: false)
+        let refreshed = try await resumed.reconnect()
+        #expect(!refreshed.incomplete)
+        #expect(retry.partitionCheckpoint(for: "notes") == PartitionJournalCheckpoint(revision: 10))
+        transport.handler = { pid, rev, _, ord in
+            #expect(rev == 10 && ord == nil)
+            let events = ["a", "b"].map { key in
+                ChangeEvent(
+                    partitionId: pid, revision: 11, ordinal: key == "a" ? 0 : 1, txId: 11,
+                    mutationId: "interleaved", recordPath: "/notes/\(key)", op: .update,
+                    changedFields: [], beforeIndexedFields: .absent, afterOrDelta: Self.note(key, 11).payload
+                )
+            }
+            return SyncPullResp(databaseEpoch: 1, currentRevision: 11, gcFloorRevision: 0,
+                                securityVersion: 1, events: events)
+        }
+        _ = try await resumed.reconnect()
+        #expect(retry.cachedRecord(at: "/notes/a")?.revision == 11)
+        #expect(retry.cachedRecord(at: "/notes/b")?.revision == 12)
+    }
+
+    @Test("Masked recovery pages watched scopes, ignores siblings and refuses an incomplete page set")
+    func testMaskedWatcherPaging() async throws {
+        for cap in [1, 2] {
+            let store = try OfflineStore()
+            let transport = maskedTransport()
+            let client = try ZdbClient(transport: transport, store: store, isOnline: false, maxSyncPullPages: cap)
+            let stop = try await client.at("/notes").orderBy("rank", .asc).watch { _ in }
+            let other = try await client.at("/other").orderBy("rank", .asc).watch { _ in }
+            defer { stop(); other() }
+            try store.setPartitionRevision("notes", revision: 4, databaseEpoch: 1)
+            try store.setPartitionRevision("other", revision: 90, databaseEpoch: 1)
+            transport.queryHandler = { q in
+                #expect(q.path == "/notes" && q.orderBy.count == 1)
+                let first = q.pageCursor == nil
+                let cursor = PageCursor(databaseEpoch: 1, queryHash: 23, securityVersion: 1,
+                                        snapshotRevision: 15, lastSortTuple: [.int64(12)], lastPath: "/notes/a")
+                if !first { #expect(q.pageCursor == cursor) }
+                return QueryResponse(snapshotRevision: 15, databaseEpoch: 1, count: 1,
+                                     items: [Self.note(first ? "a" : "b", first ? 12 : 13)],
+                                     nextPageCursor: first ? cursor : nil)
+            }
+            let report = try await client.reconnect()
+            #expect(report.incomplete == (cap == 1))
+            #expect(store.partitionCheckpoint(for: "notes").revision == (cap == 1 ? 4 : 15))
+            #expect(store.partitionCheckpoint(for: "other").revision == 90)
+            #expect((store.cachedRecord(at: "/notes/a") == nil) == (cap == 1))
+            #expect((store.cachedRecord(at: "/notes/b") == nil) == (cap == 1))
+        }
+    }
+
+    @Test("Stale, foreign and mixed-epoch snapshots never overwrite a newer local view")
+    func testStaleRefreshPublication() async throws {
+        for mode in ["concurrent", "foreign", "epoch", "identity", "denied"] {
+            let store = try OfflineStore()
+            try store.putRecord(Self.note("a", 3), databaseEpoch: 1)
+            try store.setPartitionRevision("notes", revision: 4)
+            let transport = maskedTransport()
+            let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+            transport.handler = { _, _, _, _ in throw ZdbError(code: .cursorExpired, message: "expired") }
+            transport.queryHandler = { _ in
+                if mode == "identity" { _ = store.beginAuthTransition() }
+                if mode == "concurrent" { try store.putRecord(Self.note("a", 42)) }
+                if mode == "denied" { throw ZdbError(code: .permissionDenied, message: "revoked") }
+                let row = mode == "foreign"
+                    ? RecordEnvelope(partitionId: "other", path: "/notes/a", revision: 8, generation: 1,
+                                     deleted: false, payload: .int64(1))
+                    : Self.note("a", 8)
+                return QueryResponse(snapshotRevision: 8, databaseEpoch: mode == "epoch" ? 2 : 1, count: 1, items: [row])
+            }
+            do {
+                let report = try await client.reconnect()
+                #expect(mode != "identity" && mode != "denied")
+                #expect(report.incomplete)
+                #expect(store.cachedRecord(at: "/notes/a")?.revision == (mode == "concurrent" ? 42 : 3))
+                #expect(store.partitionCheckpoint(for: "notes").revision == 4)
+            } catch let error as ZdbError {
+                #expect(mode == "identity" || mode == "denied")
+                #expect(error.code == .permissionDenied)
+                #expect(store.cachedRecord(at: "/notes/a") == nil)
+            }
         }
     }
 

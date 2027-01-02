@@ -16,7 +16,7 @@ Gradle links `../../build/lib/libzdb.a` into `build/native-lib/libzdb_jni.dylib`
 
 ## Quickstart
 
-### Embedded Local Engine (JNI -> `libzdb`)
+### Open a local database
 
 ```kotlin
 import dev.zdb.*
@@ -45,7 +45,13 @@ ZdbClient.openEmbedded(
 }
 ```
 
-### Remote Real-Time WebSocket Client & Typed Collections
+### Embedded authentication
+
+For signed identities, set `allowAnonymous` to `false` and configure `jwtHs256Secret`, `jwtIssuer` and `jwtAudience` when opening the database. Keep the signing key on a trusted host. Use the remote client on untrusted devices.
+
+`ZdbEmbeddedEngine.authenticate` validates the token before returning the subject. The engine checks the token on every subsequent operation. After a failed authentication, reads and writes stay blocked until authentication succeeds. Local code can pass `authContext` directly to a single operation. Without a signing key, the engine accepts JSON identities from the calling process. Reserve that mode for trusted callers.
+
+### Connect over WebSocket
 
 ```kotlin
 import dev.zdb.*
@@ -84,39 +90,17 @@ fun main() = runBlocking {
 
 ## Offline storage
 
-Reconnect saves the revision and ordinal together. An empty authenticated pull can mean that changes are outside the reader’s scope. When the server requests a snapshot, the SDK refreshes the authorized view before resuming. See [change pulls](../../docs/STORAGE.md#resuming-a-change-pull).
+`OfflineStore` uses automatic boundaries by default. The path `/tasks/t1` identifies a record in partition `tasks`. The path `/tasks/t1/title` identifies one of its fields. Configure `boundaries.addRule` for custom partitions before caching data.
 
-`OfflineStore` defaults to `BoundaryRegistry.autoRegistry()`.
+With a storage directory, the SDK persists cached records, pending writes and checkpoints in `zdb_offline_state.bin`. Pending changes are visible immediately in local reads. When the user, tenant or endpoint changes, the client isolates the previous outbox and clears the corresponding cached data. A store bound to an identity stays locked on reopen until the caller supplies that identity.
 
-- Even-depth paths are document records (`/tasks/t1`, `/orgs/acme/tasks/t1`) partitioned by root segment (`"tasks"`, `"orgs"`).
-- Odd-depth paths `>= 3` segments address document field subpaths (`/orgs/acme/tasks/t1/title` -> document `/orgs/acme/tasks/t1`, subpath `"title"`).
-- Custom partition/bucketing rules can be registered opt-in with `boundaries.addRule(...)`.
+### Recover a disconnected client
 
-Key offline capabilities:
+Call `reconnect` after restoring connectivity. The client flushes queued writes and resumes each partition from its last saved revision and ordinal. Check `report.incomplete` before treating the local view as current. Call `reconnect` again after a transient failure or when the page limit leaves work pending.
 
-- **Durable binary snapshot & outbox** (`zdb_offline_state.bin`) with local reads that include pending changes.
-- **Identity isolation**: unauthenticated reopens stay locked; account/tenant/endpoint changes wipe cached records and quarantine prior outbox entries (`store.quarantinedOutbox()`).
-- **Mid-revision `(revision, ordinal)` crash-resume & conflict resolver**: `client.reconnect(...)` tracks unsigned 32-bit ordinals safely as `Long`, invokes `onConflict` (`ctx.retryWith(...)` / `ctx.discard()`), and durably retains unresolved conflicts in `client.pendingConflicts()`.
-- **Unified wire codec**: `WireCodec` exposes the Hemefox v1 binary framing, value, query, mutation, subscription, sync-pull, and admin-index codec surface (`ZdbWireCodec` delegates to `WireCodec` for backwards compatibility).
+An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client reads cached paths and follows the pages of watched queries in that partition. It publishes the records and checkpoint together. The checkpoint uses the earliest snapshot revision, including zero when a read is masked. A failed fetch keeps the previous view for retry. An explicit permission denial clears the affected partition and returns an error.
 
-```kotlin
-val store = OfflineStore(storageDir = File("./zdb_offline"))
-val client = ZdbClient(
-    transport = transport,
-    store = store,
-    endpoint = "ws://127.0.0.1:7654/ws",
-    onConflict = { ctx ->
-        if (ctx.status == ZdbStatus.RECEIPT_EXPIRED) {
-            ctx.retryWith(ctx.localValue)
-        } else {
-            ctx.discard()
-        }
-    }
-)
-val report = client.reconnect(partitions = listOf("tasks"))
-```
-
----
+Inspect `pendingConflicts()` before retrying a rejected write. A receipt can expire after the original write committed. Repeating an increment with a new mutation ID can apply it twice.
 
 ## Testing
 

@@ -1519,6 +1519,7 @@ priv fn handle_json_query(
                 }
                 for key in ["field", "text", "query", "match_mode", "matchMode"] {
                     if ftv.get_view(key) is .Some(v) && v.as_str_view() is .None {
+                        if v.is_null() && key != "text" && key != "query" { continue }
                         return HttpResponseData.error_json(400u16, "invalid_argument", "fulltext.${key} must be a string")
                     }
                 }
@@ -1661,6 +1662,9 @@ priv fn handle_json_query(
                     return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid must be an object")
                 }
                 let spec = zdb_core.codec.wire_payloads.HybridRrfSpec {}
+                if hv.get_view("bm25_only") is .Some(v) && !v.is_null() && v.as_bool() is .None {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_only must be boolean")
+                }
                 if j_bool(hv, "bm25_only") is .Some(bo) {
                     spec.bm25_only = bo
                     if bo { spec.vector_weight = 0.0f32 }
@@ -2025,6 +2029,7 @@ priv fn handle_json_query(
 
     let t0_ns = std.sys.Clock.now()
     rt.engine_lock.lock_shared()
+    let query_epoch = rt.partition_engine.database_epoch()
     let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
         .Ok(zdb_core.query.executor.Executor.execute(
             rt.partition_engine,
@@ -2084,7 +2089,7 @@ priv fn handle_json_query(
             b.push_str(",\"snapshot_revision\":")
             b.push_u64(exposed_snap_rev)
             b.push_str(",\"database_epoch\":")
-            b.push_u64(rt.partition_engine.database_epoch())
+            b.push_u64(query_epoch)
             b.push_str(",\"has_more\":")
             b.push_str(if res.has_more { "true" } else { "false" })
             b.push_str(",\"unindexed_scan_warning\":")

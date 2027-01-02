@@ -33,6 +33,14 @@ static void check_paging(const char *dir) {
     assert(le32(out.ptr + 24) == 1 && le32(out.ptr + 28) == 0);
     assert(out.ptr[out.len - 5] == 1 && le32(out.ptr + out.len - 4) == 19);
     uint32_t ordinal = le32(out.ptr + out.len - 4);
+    uint64_t epoch = le32(out.ptr + 16) | ((uint64_t)le32(out.ptr + 20) << 32);
+    zdb_buffer_free(&out);
+    assert(zdb_pull_changes_checked(db, "notes", UINT64_MAX, 7, &epoch, NULL, 0, &out) == ZDB_STATUS_OK);
+    assert(le32(out.ptr + 48) == 20 && le32(out.ptr + out.len - 4) == ordinal);
+    zdb_buffer_free(&out);
+    epoch++;
+    assert(zdb_pull_changes_checked(db, "notes", 0, UINT32_MAX, &epoch, NULL, 0, &out) == ZDB_STATUS_FORCE_RESYNC);
+    assert(out.len > 17 && out.ptr[16] == ZDB_STATUS_FORCE_RESYNC);
     zdb_buffer_free(&out);
     assert(zdb_pull_changes_cursor(db, "notes", 1, ordinal, NULL, 0, &out) == ZDB_STATUS_OK);
     assert(out.len >= 57 && le32(out.ptr + 48) == 1 && out.ptr[out.len - 5] == 0);
@@ -109,6 +117,11 @@ int main(int argc, char **argv) {
     assert(zdb_pull_changes(secured, "tenant", 0, &response) == ZDB_STATUS_PERMISSION_DENIED);
     zdb_buffer_free(&response);
     const char identity[] = "{\"uid\":\"reader\",\"authenticated\":true}";
+    assert(zdb_validate_auth(secured, (const uint8_t *)identity, sizeof(identity) - 1, &response) == ZDB_STATUS_OK);
+    assert(response.len > 17 && response.ptr[3] == 2 && response.ptr[16] == 1);
+    zdb_buffer_free(&response);
+    assert(zdb_pull_changes(secured, "tenant", 0, &response) == ZDB_STATUS_PERMISSION_DENIED);
+    zdb_buffer_free(&response);
     assert(zdb_pull_changes_auth(secured, "tenant", 0, (const uint8_t *)identity,
                                  sizeof(identity) - 1, &response) == ZDB_STATUS_OK);
     assert(response.ptr && response.len > 16);

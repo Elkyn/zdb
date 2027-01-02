@@ -255,9 +255,36 @@ test("Offline sync pull: OfflineZdbClient loops across hasMore pages with (revis
     maxSyncPullPages: 5,
   });
   await capped.at("/orgs/acme/posts").list();
-  await capped.reconnect();
+  const limited = await capped.reconnect();
   assert.equal(buggyCalls, 5);
+  assert.equal(limited.incomplete, true);
+  assert.deepEqual(limited.pulledPartitions, []);
+  assert.deepEqual(capped.getCache().getPartitionCheckpoint("orgs"), { revision: 6n, ordinal: 0 });
   await capped.close();
+
+  for (const reset of [false, true]) {
+    let requests = 0;
+    const stalled = new OfflineZdbClient({
+      clientId: "stalled", storage: new MemoryStorage(), online: true,
+      transport: {
+        ...transport,
+        async pullChanges(_id, rev) {
+          if (reset && ++requests === 1) throw new ZdbError(ErrorCode.FORCE_RESYNC, "resync");
+          return {
+            databaseEpoch: 1n, currentRevision: BigInt(rev), lastOrdinal: 0xffffffff,
+            gcFloorRevision: 0n, securityVersion: 1n, events: [], hasMore: true,
+          };
+        },
+      },
+    });
+    await stalled.at("/notes").list();
+    const report = await stalled.reconnect();
+    assert.equal(report.incomplete, true);
+    assert.equal(report.epochReset, reset);
+    assert.deepEqual(report.pulledPartitions, []);
+    if (reset) assert.equal(requests, 2);
+    await stalled.close();
+  }
 });
 
 // --- 3. CURSOR_EXPIRED paginated snapshot resync (no infinite 0n loop!) ---

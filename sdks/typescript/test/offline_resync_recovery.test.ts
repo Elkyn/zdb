@@ -961,6 +961,13 @@ test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendan
     online: true,
     boundaryRules: [
       {
+        pattern: "/orgs/$orgId/posts/$postId",
+        partitionSource: "orgId",
+        partitionIsLiteral: false,
+        bucketVar: null,
+        bucketCount: 0,
+      },
+      {
         pattern: "/orgs/$orgId/posts/$postId/comments/$commentId",
         partitionSource: "orgId",
         partitionIsLiteral: false,
@@ -1034,7 +1041,9 @@ test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendan
   const refreshed = await client.reconnect();
   assert.equal(refreshed.resynced, true);
   assert.equal(refreshed.incomplete, false);
-  assert.ok(maskedPulls > 0 && maskedPulls <= 3);
+  assert.equal(refreshed.epochReset, false);
+  assert.equal(maskedPulls, 1);
+  assert.deepEqual(client.getCache().getPartitionCheckpoint("acme"), { revision: 0n, ordinal: null });
   await client.simulateOffline();
   const fresh = await client.at("/orgs/acme/posts/p1/comments/c1").get();
   assert.deepEqual(fresh.data, { body: "after masked batch" });
@@ -1785,4 +1794,79 @@ test("Failed or pagination-exhausted collection resync surfaces incomplete: true
     assert.ok(resyncEvents[0].failedPaths?.includes("/orgs/acme/posts"));
     await client.close();
   }
+});
+
+test("A masked partition refresh stages every page without clearing siblings or advancing the journal", async () => {
+  const row = (path: string, rev: bigint, pid = "notes"): RecordEnvelope => ({
+    partitionId: pid, path, revision: rev, generation: 1n, deleted: false, payload: { title: String(rev) },
+  });
+  const storage = new MemoryStorage();
+  const events: OfflineResyncEvent[] = [];
+  const calls: string[] = [];
+  let resets = 0;
+  let mode = "initial";
+  const transport: OfflineTransport = {
+    defaultClientId: "scopes",
+    nextMutationId: () => "unused",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      calls.push(req.path);
+      const second = Boolean(req.pageCursor);
+      const initial = mode === "initial";
+      if (second && mode === "failed") throw new Error("disconnected between pages");
+      const revision = initial ? 4n : 15n;
+      const item = row(second ? "/notes/b" : "/notes/a", revision, mode === "foreign" ? "other" : "notes");
+      return {
+        databaseEpoch: mode === "epoch" && second ? 2n : 1n,
+        snapshotRevision: revision, count: 1n, items: [item], includedRefs: [],
+        nextPageCursor: initial || second ? null : {
+          databaseEpoch: 1n, queryHash: 2n, securityVersion: 1n, snapshotRevision: revision,
+          lastSortTuple: [], lastPath: item.path,
+        },
+      };
+    },
+    async executeExplain() { throw new Error("unused"); },
+    async executeMutate() { throw new Error("unused"); },
+    async executeTx() { throw new Error("unused"); },
+    async pullChanges(pid, revision, _epoch, ordinal) {
+      return {
+        databaseEpoch: 1n, currentRevision: pid === "notes" ? BigInt(revision) : 95n,
+        gcFloorRevision: 0n, securityVersion: 1n, events: [], hasMore: false,
+        snapshotRequired: pid === "notes", lastOrdinal: ordinal ?? 0xffffffff,
+      };
+    },
+  };
+  const open = () => new OfflineZdbClient({
+    clientId: "scopes", storage, transport, online: true,
+    onEpochReset() { resets++; }, onResync(ev) { events.push(ev); },
+  });
+  let client = open();
+  await client.at("/notes").list();
+  const seed = client.getCache();
+  await seed.updatePartitionCursor("notes", 5n, 1n, 1n, undefined, 8);
+  await seed.putRecord(row("/other/x", 90n, "other"));
+  for (const attempt of ["failed", "foreign", "epoch", "success"]) {
+    mode = attempt;
+    calls.length = 0;
+    const report = await client.reconnect();
+    const ok = attempt === "success";
+    assert.equal(report.epochReset, false);
+    assert.equal(report.incomplete, !ok);
+    assert.deepEqual(report.pulledPartitions.sort(), ok ? ["notes", "other"] : ["other"]);
+    assert.deepEqual(report.failedPaths, ok ? [] : ["/notes"]);
+    assert.equal(events.at(-1)?.reason, "snapshot_required");
+    assert.equal(events.at(-1)?.partitionId, "notes");
+    assert.equal(resets, 0);
+    assert.equal(calls.length, attempt === "foreign" ? 1 : 2);
+    assert.ok(calls.every((path) => path === "/notes"));
+    await client.close();
+    client = open();
+    await client.init();
+    const cache = client.getCache();
+    assert.equal(cache.getRecord("/notes/a")?.revision, ok ? 15n : 4n);
+    assert.equal(cache.getRecord("/notes/b")?.revision, ok ? 15n : undefined);
+    assert.equal(cache.getRecord("/other/x")?.revision, 90n);
+    assert.deepEqual(cache.getPartitionCheckpoint("notes"), { revision: 5n, ordinal: 8 });
+    assert.deepEqual(cache.getPartitionCheckpoint("other"), { revision: 95n, ordinal: null });
+  }
+  await client.close();
 });

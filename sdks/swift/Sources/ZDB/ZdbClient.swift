@@ -186,7 +186,11 @@ public extension ZdbRemoteClient {
 
 /// Direct C-ABI wrapper around `libzdb` (`ffi/include/zdb.h`).
 public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = NSCondition()
+    private var activeCalls = 0
+    private var draining = false
+    private var identity = Data()
+    private var authFailed = false
     private var handle: OpaquePointer?
     public let defaultClientId: String
     private var nextReqSeq: UInt32 = 1
@@ -228,13 +232,48 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         return ZdbEmbeddedEngine(handle: h, clientId: clientId)
     }
 
-    public func close() {
+    private func beginDrain() {
         lock.lock()
-        defer { lock.unlock() }
+        while draining { lock.wait() }
+        draining = true
+        while activeCalls != 0 { lock.wait() }
+    }
+
+    private func endDrain() {
+        draining = false
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    public func close() {
+        beginDrain()
+        defer { endDrain() }
         if let h = handle {
             zdb_close(h)
             handle = nil
+            identity = Data()
         }
+    }
+
+    // The native engine serializes writes and permits simultaneous reads.
+    // Pin the handle and identity together until the response is decoded.
+    private func beginCall(_ authContext: String?) throws -> (OpaquePointer, UInt32, Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        while draining { lock.wait() }
+        let h = try requireHandleLocked()
+        guard !authFailed, authContext?.isEmpty != true else {
+            throw ZdbError(code: .permissionDenied, message: "A valid identity is required")
+        }
+        activeCalls += 1
+        return (h, nextRequestIdLocked(), authContext.map { Data($0.utf8) } ?? identity)
+    }
+
+    private func endCall() {
+        lock.lock()
+        activeCalls -= 1
+        if activeCalls == 0 && draining { lock.broadcast() }
+        lock.unlock()
     }
 
     private func requireHandleLocked() throws -> OpaquePointer {
@@ -292,24 +331,40 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
     }
 
     public func authenticate(_ token: String) async throws -> AuthResp {
-        AuthResp(authenticated: true, subject: defaultClientId, securityVersion: 1)
+        try authenticateSync(token)
+    }
+
+    public func authenticateSync(_ token: String) throws -> AuthResp {
+        beginDrain()
+        defer { endDrain() }
+        let h = try requireHandleLocked()
+        identity = Data()
+        authFailed = true
+        let bytes = Data(token.utf8)
+        var out = ZdbBuffer()
+        defer { zdb_buffer_free(&out) }
+        let status = bytes.withUnsafeBytes { raw in
+            zdb_validate_auth(h, raw.bindMemory(to: UInt8.self).baseAddress, bytes.count, &out)
+        }
+        let auth = try decodeFrameResponse(status: status, outBuf: out, expectedType: .authResp) {
+            try WireCodec.decodeAuthResp($0)
+        }
+        guard auth.authenticated else {
+            throw ZdbError(code: .permissionDenied, message: "Authentication failed")
+        }
+        identity = bytes
+        authFailed = false
+        return auth
     }
 
     public func getDirect(_ path: String, authContext: String? = nil) throws -> ZdbValue {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
+        let (h, _, auth) = try beginCall(authContext)
+        defer { endCall() }
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
-
-        let status: ZdbStatus = path.withCString { pathPtr in
-            if let auth = authContext {
-                let authData = Data(auth.utf8)
-                return authData.withUnsafeBytes { abuf in
-                    zdb_get(h, pathPtr, abuf.bindMemory(to: UInt8.self).baseAddress, authData.count, &outBuf)
-                }
-            } else {
-                return zdb_get(h, pathPtr, nil, 0, &outBuf)
+        let status = path.withCString { pathPtr in
+            auth.withUnsafeBytes { bytes in
+                zdb_get(h, pathPtr, bytes.bindMemory(to: UInt8.self).baseAddress, auth.count, &outBuf)
             }
         }
         let code = ZdbStatusCode(cStatus: status)
@@ -391,68 +446,72 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         }
     }
 
-    public func executeMutateSync(_ env: MutationEnvelope) throws -> MutationReceipt {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
-        let reqId = nextRequestIdLocked()
+    public func executeMutateSync(_ env: MutationEnvelope, authContext: String? = nil) throws -> MutationReceipt {
+        let (h, reqId, auth) = try beginCall(authContext)
+        defer { endCall() }
         let frame = WireCodec.encodeMutateReq(requestId: reqId, env: env)
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
 
         let status = frame.withUnsafeBytes { buf in
-            zdb_mutate(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+            auth.withUnsafeBytes { bytes in
+                zdb_mutate_auth(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count,
+                    bytes.bindMemory(to: UInt8.self).baseAddress, auth.count, &outBuf)
+            }
         }
         return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .mutateResp) {
             try WireCodec.decodeMutationReceipt($0)
         }
     }
 
-    public func executeTxSync(_ tx: TxRequest) throws -> MutationReceipt {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
-        let reqId = nextRequestIdLocked()
+    public func executeTxSync(_ tx: TxRequest, authContext: String? = nil) throws -> MutationReceipt {
+        let (h, reqId, auth) = try beginCall(authContext)
+        defer { endCall() }
         let frame = WireCodec.encodeTxReq(requestId: reqId, tx: tx)
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
 
         let status = frame.withUnsafeBytes { buf in
-            zdb_mutate(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+            auth.withUnsafeBytes { bytes in
+                zdb_mutate_auth(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count,
+                    bytes.bindMemory(to: UInt8.self).baseAddress, auth.count, &outBuf)
+            }
         }
         return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .txResp) {
             try WireCodec.decodeMutationReceipt($0)
         }
     }
 
-    public func executeQuerySync(_ req: QueryRequest) throws -> QueryResponse {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
-        let reqId = nextRequestIdLocked()
+    public func executeQuerySync(_ req: QueryRequest, authContext: String? = nil) throws -> QueryResponse {
+        let (h, reqId, auth) = try beginCall(authContext)
+        defer { endCall() }
         let frame = try WireCodec.encodeQueryReq(requestId: reqId, req: req)
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
 
         let status = frame.withUnsafeBytes { buf in
-            zdb_query(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+            auth.withUnsafeBytes { bytes in
+                zdb_query_auth(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count,
+                    bytes.bindMemory(to: UInt8.self).baseAddress, auth.count, &outBuf)
+            }
         }
         return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .queryResp) {
             try WireCodec.decodeQueryResp($0)
         }
     }
 
-    public func executeExplainSync(_ req: QueryRequest) throws -> ExplainReport {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
-        let reqId = nextRequestIdLocked()
+    public func executeExplainSync(_ req: QueryRequest, authContext: String? = nil) throws -> ExplainReport {
+        let (h, reqId, auth) = try beginCall(authContext)
+        defer { endCall() }
         let frame = try WireCodec.encodeExplainReq(requestId: reqId, req: req)
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
 
         let status = frame.withUnsafeBytes { buf in
-            zdb_explain(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+            auth.withUnsafeBytes { bytes in
+                zdb_explain_auth(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count,
+                    bytes.bindMemory(to: UInt8.self).baseAddress, auth.count, &outBuf)
+            }
         }
         return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .explainResp) {
             try WireCodec.decodeExplainResp($0)
@@ -460,24 +519,26 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
     }
 
     public func pullChangesSync(
-        partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64? = nil, afterOrdinal: UInt32? = nil
+        partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64? = nil,
+        afterOrdinal: UInt32? = nil, authContext: String? = nil
     ) throws -> SyncPullResp {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
+        let (h, _, auth) = try beginCall(authContext)
+        defer { endCall() }
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
-
-        let status = partitionId.withCString { pidPtr in
-            zdb_pull_changes_cursor(h, pidPtr, afterRevision, afterOrdinal ?? UInt32.max, nil, 0, &outBuf)
+        let status = partitionId.withCString { pid in
+            auth.withUnsafeBytes { raw in
+                let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                if var epoch = expectedEpoch {
+                    return zdb_pull_changes_checked(h, pid, afterRevision, afterOrdinal ?? UInt32.max,
+                                                    &epoch, ptr, auth.count, &outBuf)
+                }
+                return zdb_pull_changes_cursor(h, pid, afterRevision, afterOrdinal ?? UInt32.max, ptr, auth.count, &outBuf)
+            }
         }
-        let page = try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .syncPullResp) {
+        return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .syncPullResp) {
             try WireCodec.decodeSyncPullResp($0)
         }
-        if let expectedEpoch, expectedEpoch != page.databaseEpoch {
-            throw ZdbError(code: .forceResync, message: "Database epoch changed")
-        }
-        return page
     }
 
     public func statsJson() throws -> String {
@@ -625,6 +686,18 @@ public struct ReconnectReport: Sendable, Equatable {
         self.pulledEvents = pulledEvents
         self.identityReset = identityReset
         self.incomplete = incomplete
+    }
+}
+
+private extension QueryRequest {
+    func resuming(at cursor: PageCursor) -> QueryRequest {
+        QueryRequest(
+            path: path, shallow: shallow, depth: depth, filters: filters, orGroups: orGroups,
+            fulltext: fulltext, vector: vector, hybrid: hybrid, aggregate: aggregate,
+            geo: geo, collectionGroup: collectionGroup, orderBy: orderBy, limit: limit,
+            pageCursor: cursor, projection: projection, countOnly: countOnly,
+            includeRefs: includeRefs, exactGet: exactGet
+        )
     }
 }
 
@@ -1579,8 +1652,9 @@ public final class ZdbClient: @unchecked Sendable {
                         )
                     }
                     if pull.snapshotRequired {
-                        let cleared = try store.resetPartitionCache(pid, expectedGeneration: session.authGeneration)
-                        try await resyncPartitionSnapshot(partitionId: pid, cachedPaths: cleared, session: session)
+                        if try await !resyncPartitionSnapshot(partitionId: pid, session: session) {
+                            incomplete = true
+                        }
                         break
                     }
                     try store.applySyncPull(pull, partitionId: pid, expectedGeneration: session.authGeneration)
@@ -1613,9 +1687,10 @@ public final class ZdbClient: @unchecked Sendable {
                 }
             } catch let err as ZdbError where err.code == .cursorExpired {
                 try store.assertSessionCurrent(session, operation: "reconnecting")
-                let clearedPaths = try store.resetPartitionCache(pid, expectedGeneration: session.authGeneration)
                 epochReset = true
-                try await resyncPartitionSnapshot(partitionId: pid, cachedPaths: clearedPaths, session: session)
+                if try await !resyncPartitionSnapshot(partitionId: pid, session: session) {
+                    incomplete = true
+                }
             }
             if restartAllForEpoch {
                 partitionIdx = 0
@@ -1645,83 +1720,92 @@ public final class ZdbClient: @unchecked Sendable {
         return Array(watchers.values)
     }
 
+    private func refreshRequests(for seed: OfflineStore.PartitionRefresh) -> [QueryRequest] {
+        let id = seed.partitionId
+        var paths = Set(seed.records.keys)
+        var queries: [QueryRequest] = []
+        for watcher in getWatcherSnapshotList() {
+            if let request = watcher.query {
+                guard request.pageCursor?.queryHash != 0,
+                      store.boundaries.resolveCollectionPartition(request.path) == id else { continue }
+                queries.append(request)
+            } else if let boundary = store.boundaries.resolve(watcher.path), boundary.partitionId == id {
+                paths.insert(boundary.boundaryPath)
+            }
+        }
+        if paths.isEmpty && queries.isEmpty {
+            // With no known scope only try a collection the registry assigns
+            // to this partition. Never accept another partition's watermark.
+            for path in ["/orgs/\(id)", "/\(id)"] where store.boundaries.resolveCollectionPartition(path) == id {
+                queries.append(QueryRequest(path: path))
+                break
+            }
+        }
+        return paths.sorted().map { QueryRequest(path: $0, exactGet: true) } + queries
+    }
+
     private func resyncPartitionSnapshot(
         partitionId: String,
-        cachedPaths: [String],
         session: OfflineSessionToken
-    ) async throws {
-        // Re-fetch previously cached paths cleanly at latest snapshot revision
-        var latestRevision: UInt64 = 0
-        var latestEpoch: UInt64 = 0
-
-        for path in cachedPaths {
-            try store.assertSessionCurrent(session, operation: "resyncing partition")
-            if let resp = try? await transport.executeQuery(QueryRequest(path: path, exactGet: true)) {
+    ) async throws -> Bool {
+        let seed = try store.beginPartitionRefresh(partitionId, expectedGeneration: session.authGeneration)
+        var epoch = seed.epoch
+        var floor: UInt64?
+        var records: [String: RecordEnvelope] = [:]
+        var coverage: [(QueryRequest, UInt64)] = []
+        for root in refreshRequests(for: seed) {
+            var request = root
+            var pages = 0
+            var snapshot: UInt64?
+            while true {
+                try Task.checkCancellation()
                 try store.assertSessionCurrent(session, operation: "resyncing partition")
-                latestEpoch = max(latestEpoch, resp.databaseEpoch)
-                latestRevision = max(latestRevision, resp.snapshotRevision)
-                if !resp.items.isEmpty {
-                    try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
-                }
-            }
-        }
-
-        // Re-fetch active collection watchers belonging to this partition
-        for w in getWatcherSnapshotList() {
-            try store.assertSessionCurrent(session, operation: "resyncing partition")
-            if w.isCollection, let q = w.query {
-                if q.pageCursor?.queryHash == 0 {
-                    // Offline-generated cursors cannot be resumed on server; keep this watcher local-only
-                    // without calling transport or aborting reconnect() for healthy sibling watchers.
-                    continue
-                }
-                if let resp = try? await transport.executeQuery(q) {
+                let page: QueryResponse
+                do {
+                    page = try await transport.executeQuery(request)
+                } catch {
+                    try Task.checkCancellation()
                     try store.assertSessionCurrent(session, operation: "resyncing partition")
-                    latestEpoch = max(latestEpoch, resp.databaseEpoch)
-                    latestRevision = max(latestRevision, resp.snapshotRevision)
-                    if !resp.items.isEmpty && q.projection.isEmpty {
-                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                    if error is CancellationError { throw error }
+                    if let status = (error as? ZdbError)?.code, status == .permissionDenied {
+                        _ = try store.resetPartitionCache(partitionId, expectedGeneration: session.authGeneration)
+                        throw error
                     }
-                    if resp.nextPageCursor == nil {
-                        try store.markQueryCoverageComplete(
-                            req: q,
-                            snapshotRevision: resp.snapshotRevision,
-                            partitionIdHint: resp.items.first?.partitionId,
-                            expectedGeneration: session.authGeneration
-                        )
+                    return false
+                }
+                try Task.checkCancellation()
+                try store.assertSessionCurrent(session, operation: "resyncing partition")
+                guard epoch == 0 || page.databaseEpoch == epoch,
+                      snapshot == nil || snapshot == page.snapshotRevision,
+                      page.items.allSatisfy({ $0.partitionId == partitionId && (!root.exactGet || $0.path == root.path) })
+                else { return false }
+                epoch = page.databaseEpoch
+                snapshot = page.snapshotRevision
+                // A masked empty read has revision zero. It cannot justify
+                // advancing past a change seen only by a later scope.
+                floor = min(floor ?? page.snapshotRevision, page.snapshotRevision)
+                if root.projection.isEmpty && !root.countOnly {
+                    for row in page.items where row.revision >= (records[row.path]?.revision ?? 0) {
+                        records[row.path] = row
                     }
                 }
-            }
-        }
-
-        // Fallback collection snapshot when no specific paths/watchers were tracked
-        if cachedPaths.isEmpty {
-            try store.assertSessionCurrent(session, operation: "resyncing partition")
-            let basePart = partitionId.split(separator: "#").first.map(String.init) ?? partitionId
-            if !basePart.isEmpty {
-                let fallbackPath = (store.boundaries.resolve("/orgs/\(basePart)")?.partitionId == basePart)
-                    ? "/orgs/\(basePart)"
-                    : "/\(basePart)"
-                if let resp = try? await transport.executeQuery(QueryRequest(path: fallbackPath)) {
-                    try store.assertSessionCurrent(session, operation: "resyncing partition")
-                    latestEpoch = max(latestEpoch, resp.databaseEpoch)
-                    latestRevision = max(latestRevision, resp.snapshotRevision)
-                    if !resp.items.isEmpty {
-                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
-                    }
+                guard let cursor = page.nextPageCursor else {
+                    coverage.append((root, page.snapshotRevision))
+                    break
                 }
+                pages += 1
+                guard !root.exactGet, pages < maxSyncPullPages, cursor != request.pageCursor,
+                      cursor.queryHash != 0, cursor.databaseEpoch == epoch,
+                      cursor.snapshotRevision == page.snapshotRevision else { return false }
+                request = root.resuming(at: cursor)
             }
         }
-
-        try store.assertSessionCurrent(session, operation: "resyncing partition")
-        if latestRevision > 0 || latestEpoch > 0 {
-            try store.setPartitionRevision(
-                partitionId,
-                revision: latestRevision,
-                databaseEpoch: latestEpoch,
-                expectedGeneration: session.authGeneration
-            )
-        }
+        guard let floor else { return false }
+        try Task.checkCancellation()
+        return try store.commitPartitionRefresh(
+            seed, replacements: records, epoch: epoch, revision: floor, coverage: coverage,
+            expectedGeneration: session.authGeneration
+        )
     }
 
     private static func isConflictError(_ code: ZdbStatusCode) -> Bool {

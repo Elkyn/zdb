@@ -103,6 +103,15 @@ ZdbStatus zdb_open(const char* data_dir, const char* config_json_or_null, ZdbHan
 void zdb_close(ZdbHandle* handle);
 
 /**
+ * Validate an authenticated identity and return an AuthResp or ErrorResp frame.
+ * Does not install an identity on the handle. Pass the same bytes on each
+ * operation so expiry and current authorization rules are enforced.
+ */
+ZdbStatus zdb_validate_auth(
+    ZdbHandle* handle, const uint8_t* auth_ctx, size_t auth_len, ZdbBuffer* out
+);
+
+/**
  * Executes a Wire Codec mutation (`MutateReq` or `TxReq`, with 16-byte `FrameHeader`).
  * Writes a Wire Codec response frame (`MutateResp`, `TxResp`, or `ErrorResp`) to `out`.
  */
@@ -218,6 +227,7 @@ ZdbStatus zdb_pull_changes_auth(
  * Resume a bounded SyncPullResp using its revision and last ordinal when
  * has_more is set. Copy both fields from the response, even if the final
  * visible event differs. UINT32_MAX marks a completed revision.
+ * All pull functions treat UINT64_MAX as revision zero, ignoring the ordinal.
  * Pass NULL and zero for anonymous access where enabled.
  */
 ZdbStatus zdb_pull_changes_cursor(
@@ -225,6 +235,21 @@ ZdbStatus zdb_pull_changes_cursor(
     const char* partition_id,
     uint64_t after_rev,
     uint32_t after_ordinal,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
+    ZdbBuffer* out
+);
+
+/** Check the epoch under the same read lease, before retention checks.
+ * Returns ZDB_STATUS_FORCE_RESYNC when the database epoch has changed.
+ * Pass NULL for expected_epoch_or_null to omit the epoch check.
+ */
+ZdbStatus zdb_pull_changes_checked(
+    ZdbHandle* handle,
+    const char* partition_id,
+    uint64_t after_rev,
+    uint32_t after_ordinal,
+    const uint64_t* expected_epoch_or_null,
     const uint8_t* auth_ctx_or_null,
     size_t auth_len,
     ZdbBuffer* out

@@ -562,10 +562,16 @@ pub struct PullPage {
 pub fn ChangeJournal.pull_page(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     part_id: str,
-    after_rev: u64,
-    after_ordinal: Option<u32>,
+    requested_rev: u64,
+    requested_ordinal: Option<u32>,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
 ) -> PullPage needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { JournalError } {
+    // Both the embedded and network APIs accept UINT64_MAX as the
+    // initial position. A caller-supplied ordinal has no meaning there.
+    let after_rev = if requested_rev == std.u64.MAX { 0u64 } else { requested_rev }
+    let after_ordinal: Option<u32> = if requested_rev == std.u64.MAX || requested_ordinal == .Some(std.u32.MAX) {
+        .None
+    } else { requested_ordinal }
     let epoch = pe.database_epoch()
     let cur_rev = try { pe.current_revision(part_id, .None)? }
         catch { _ => fail JournalError.StorageFailure }
@@ -840,6 +846,9 @@ test "change journal pages split revisions by ordinal and mask expired cursors w
         }
         let _ = lsm.apply_write_batch(batch, true)?
         let page = ChangeJournal.pull_page(pe, "items", 0u64, .None, .None)?
+        let initial = ChangeJournal.pull_page(pe, "items", std.u64.MAX, .Some(9u32), .None)?
+        assert initial.events.len() == page.events.len() && initial.last_ordinal == page.last_ordinal
+        assert initial.revision == page.revision && initial.has_more == page.has_more
         assert page.events.len() == 2048u64 && page.last_ordinal == 2047u32 && page.has_more
         let rest = ChangeJournal.pull_page(pe, "items", page.revision, .Some(page.last_ordinal), .None)?
         assert rest.events.len() == 1u64 && rest.events[0].ordinal == 2048u32 && !rest.has_more

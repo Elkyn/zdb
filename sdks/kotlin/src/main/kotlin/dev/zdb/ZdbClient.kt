@@ -1,11 +1,14 @@
 package dev.zdb
 
-import kotlinx.coroutines.runBlocking
 import java.io.Closeable
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 enum class ResultSource {
     CACHE,
@@ -97,7 +100,11 @@ class ZdbEmbeddedEngine private constructor(
     private var handle: Long,
     override val defaultClientId: String
 ) : ZdbTransport {
-    private val lock = Any()
+    // Share calls while the native engine enforces its own read/write
+    // ordering. A close or identity change drains all in-flight calls.
+    private val lock = ReentrantReadWriteLock(true)
+    private var identity: ByteArray? = null
+    private var authFailed = false
     private val reqSeq = AtomicLong(1L)
     private val mutSeq = AtomicLong(1L)
 
@@ -127,7 +134,9 @@ class ZdbEmbeddedEngine private constructor(
     }
 
     override fun close() {
-        synchronized(lock) {
+        lock.write {
+            identity?.fill(0)
+            identity = null
             if (handle != 0L) {
                 ZdbNative.nativeClose(handle)
                 handle = 0L
@@ -137,17 +146,35 @@ class ZdbEmbeddedEngine private constructor(
 
     override fun nextMutationId(): String = "$defaultClientId-${mutSeq.getAndIncrement()}"
 
-    override fun authenticate(token: String): AuthResp =
-        AuthResp(authenticated = true, subject = defaultClientId, securityVersion = 1L)
-
-    fun getDirect(path: String, authContext: String? = null): ZdbValue = synchronized(lock) {
+    override fun authenticate(token: String): AuthResp = lock.write {
         val h = requireHandle()
-        val authBytes = authContext?.toByteArray(StandardCharsets.UTF_8)
+        identity?.fill(0)
+        identity = null
+        authFailed = true
+        val bytes = token.toByteArray(StandardCharsets.UTF_8)
+        val reply = ZdbNative.nativeValidateAuth(h, bytes)
+        val auth = WireCodec.parseResponseFrame(reply, MsgType.AUTH_RESP, WireCodec::decodeAuthResp)
+        if (!auth.authenticated) throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Authentication failed")
+        identity = bytes
+        authFailed = false
+        auth
+    }
+
+    private fun operationIdentity(explicit: String?): ByteArray? {
+        if (authFailed || explicit?.isEmpty() == true) {
+            throw ZdbException(ZdbStatus.PERMISSION_DENIED, "A valid identity is required")
+        }
+        return explicit?.toByteArray(StandardCharsets.UTF_8) ?: identity
+    }
+
+    fun getDirect(path: String, authContext: String? = null): ZdbValue = lock.read {
+        val h = requireHandle()
+        val authBytes = operationIdentity(authContext)
         val out = ZdbNative.nativeGet(h, path, authBytes)
         if (out.isEmpty()) ZdbValue.Absent else WireCodec.decodeValue(out)
     }
 
-    fun registerIndex(def: IndexDef) = synchronized(lock) {
+    fun registerIndex(def: IndexDef) = lock.read {
         val h = requireHandle()
         val fieldsJson = def.fields.joinToString(",") { f ->
             val dir = if (f.direction == SortDirection.DESC) "desc" else "asc"
@@ -170,7 +197,7 @@ class ZdbEmbeddedEngine private constructor(
         }
     }
 
-    fun registerPolicy(pattern: String, policy: PolicyDef) = synchronized(lock) {
+    fun registerPolicy(pattern: String, policy: PolicyDef) = lock.read {
         val h = requireHandle()
         val parts = ArrayList<String>()
         if (policy.canGet != null) parts.add(""""can_get":"${escapeJson(policy.canGet)}"""")
@@ -191,35 +218,43 @@ class ZdbEmbeddedEngine private constructor(
         }
     }
 
-    fun statsJson(): String = synchronized(lock) {
+    fun statsJson(): String = lock.read {
         ZdbNative.nativeStatsJson(requireHandle())
     }
 
-    override fun executeQuery(req: QueryRequest): QueryResponse = synchronized(lock) {
+    override fun executeQuery(req: QueryRequest): QueryResponse = executeQuery(req, null)
+
+    fun executeQuery(req: QueryRequest, authContext: String?): QueryResponse = lock.read {
         val h = requireHandle()
         val frame = WireCodec.encodeQueryReq(reqSeq.getAndIncrement(), req)
-        val resp = ZdbNative.nativeQuery(h, frame)
+        val resp = ZdbNative.nativeQueryAuth(h, frame, operationIdentity(authContext))
         WireCodec.parseResponseFrame(resp, MsgType.QUERY_RESP, WireCodec::decodeQueryResp)
     }
 
-    override fun executeExplain(req: QueryRequest): ExplainReport = synchronized(lock) {
+    override fun executeExplain(req: QueryRequest): ExplainReport = executeExplain(req, null)
+
+    fun executeExplain(req: QueryRequest, authContext: String?): ExplainReport = lock.read {
         val h = requireHandle()
         val frame = WireCodec.encodeExplainReq(reqSeq.getAndIncrement(), req)
-        val resp = ZdbNative.nativeExplain(h, frame)
+        val resp = ZdbNative.nativeExplainAuth(h, frame, operationIdentity(authContext))
         WireCodec.parseResponseFrame(resp, MsgType.EXPLAIN_RESP, WireCodec::decodeExplainResp)
     }
 
-    override fun executeMutate(env: MutationEnvelope): MutationReceipt = synchronized(lock) {
+    override fun executeMutate(env: MutationEnvelope): MutationReceipt = executeMutate(env, null)
+
+    fun executeMutate(env: MutationEnvelope, authContext: String?): MutationReceipt = lock.read {
         val h = requireHandle()
         val frame = WireCodec.encodeMutateReq(reqSeq.getAndIncrement(), env)
-        val resp = ZdbNative.nativeMutate(h, frame)
+        val resp = ZdbNative.nativeMutateAuth(h, frame, operationIdentity(authContext))
         WireCodec.parseResponseFrame(resp, MsgType.MUTATE_RESP, WireCodec::decodeMutationReceipt)
     }
 
-    override fun executeTx(tx: TxRequest): MutationReceipt = synchronized(lock) {
+    override fun executeTx(tx: TxRequest): MutationReceipt = executeTx(tx, null)
+
+    fun executeTx(tx: TxRequest, authContext: String?): MutationReceipt = lock.read {
         val h = requireHandle()
         val frame = WireCodec.encodeTxReq(reqSeq.getAndIncrement(), tx)
-        val resp = ZdbNative.nativeMutate(h, frame)
+        val resp = ZdbNative.nativeMutateAuth(h, frame, operationIdentity(authContext))
         WireCodec.parseResponseFrame(resp, MsgType.TX_RESP, WireCodec::decodeMutationReceipt)
     }
 
@@ -231,15 +266,18 @@ class ZdbEmbeddedEngine private constructor(
 
     override fun pullChanges(
         partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?
-    ): SyncPullResp = synchronized(lock) {
+    ): SyncPullResp = pullChanges(partitionId, afterRevision, expectedEpoch, afterOrdinal, null)
+
+    fun pullChanges(
+        partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?, authContext: String?
+    ): SyncPullResp = lock.read {
         val h = requireHandle()
         val ordinal = normalizeUnsignedOrdinal(afterOrdinal) ?: 0xFFFFFFFFL
-        val resp = ZdbNative.nativePullChangesCursor(h, partitionId, afterRevision, ordinal)
-        val page = WireCodec.parseResponseFrame(resp, MsgType.SYNC_PULL_RESP, WireCodec::decodeSyncPullResp)
-        if (expectedEpoch != null && page.databaseEpoch != expectedEpoch) {
-            throw ZdbException(ZdbStatus.FORCE_RESYNC, "Database epoch changed")
-        }
-        page
+        val resp = ZdbNative.nativePullChangesChecked(
+            h, partitionId, afterRevision, ordinal, expectedEpoch != null, expectedEpoch ?: 0L,
+            operationIdentity(authContext)
+        )
+        WireCodec.parseResponseFrame(resp, MsgType.SYNC_PULL_RESP, WireCodec::decodeSyncPullResp)
     }
 }
 
@@ -1086,18 +1124,7 @@ class ZdbClient(
                     store.assertSessionCurrent(session, "reconnecting")
                     val localEpoch = store.metadata().databaseEpoch
                     val expectedEpoch: Long? = if (localEpoch > 0L) localEpoch else null
-                    val pull = if (transport is ZdbRemoteClient) {
-                        runBlocking {
-                            transport.syncPull(
-                                partitionId = pid,
-                                afterRevision = curCp.revision,
-                                expectedEpoch = expectedEpoch,
-                                afterOrdinal = curCp.normalizedOrdinal
-                            )
-                        }
-                    } else {
-                        transport.pullChanges(pid, curCp.revision, expectedEpoch, curCp.normalizedOrdinal)
-                    }
+                    val pull = transport.pullChanges(pid, curCp.revision, expectedEpoch, curCp.normalizedOrdinal)
                     store.assertSessionCurrent(session, "reconnecting")
                     // If server epoch differs from our known localEpoch (> 0), DISCARD this
                     // obsolete-cursor response, clear local cache & checkpoints, update databaseEpoch,
@@ -1124,8 +1151,7 @@ class ZdbClient(
                         )
                     }
                     if (pull.snapshotRequired) {
-                        val cleared = store.resetPartitionCache(pid, expectedGeneration = session.authGeneration)
-                        resyncPartitionSnapshot(pid, cleared, session)
+                        if (!resyncPartitionSnapshot(pid, session)) incomplete = true
                         break
                     }
                     store.applySyncPull(pull, pid, expectedGeneration = session.authGeneration)
@@ -1159,9 +1185,8 @@ class ZdbClient(
                     }
                 } else if (ex.status == ZdbStatus.CURSOR_EXPIRED) {
                     store.assertSessionCurrent(session, "reconnecting")
-                    val cleared = store.resetPartitionCache(pid, expectedGeneration = session.authGeneration)
                     epochReset = true
-                    resyncPartitionSnapshot(pid, cleared, session)
+                    if (!resyncPartitionSnapshot(pid, session)) incomplete = true
                 } else {
                     throw ex
                 }
@@ -1186,88 +1211,88 @@ class ZdbClient(
         )
     }
 
-    private fun resyncPartitionSnapshot(
-        partitionId: String,
-        cachedPaths: List<String>,
-        session: OfflineSessionToken
-    ) {
-        var latestRevision = 0L
-        var latestEpoch = 0L
-
-        for (path in cachedPaths) {
-            store.assertSessionCurrent(session, "resyncing partition")
-            val resp = runCatching {
-                transport.executeQuery(QueryRequest(path = path, exactGet = true))
-            }.getOrNull()
-            store.assertSessionCurrent(session, "resyncing partition")
-            if (resp != null) {
-                latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)
-                latestRevision = maxOf(latestRevision, resp.snapshotRevision)
-                if (resp.items.isNotEmpty()) {
-                    store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+    private fun refreshRequests(seed: OfflineStore.PartitionRefresh): List<QueryRequest> {
+        val paths = seed.records.keys.toSortedSet()
+        val queries = mutableListOf<QueryRequest>()
+        val watchersSnapshot = synchronized(lock) { watchers.values.toList() }
+        for (watcher in watchersSnapshot) {
+            val q = watcher.query
+            if (q != null) {
+                if (q.pageCursor?.queryHash != 0L && store.boundaries.resolveCollectionPartition(q.path) == seed.id) {
+                    queries.add(q)
+                }
+            } else {
+                val boundary = store.boundaries.resolve(watcher.path)
+                if (boundary?.partitionId == seed.id) paths.add(boundary.boundaryPath)
+            }
+        }
+        if (paths.isEmpty() && queries.isEmpty()) {
+            // Never accept another partition's watermark for an unknown scope.
+            for (path in listOf("/orgs/${seed.id}", "/${seed.id}")) {
+                if (store.boundaries.resolveCollectionPartition(path) == seed.id) {
+                    queries.add(QueryRequest(path = path))
+                    break
                 }
             }
         }
+        return paths.map { QueryRequest(path = it, exactGet = true) } + queries
+    }
 
-        val currentWatchers = synchronized(lock) { watchers.values.toList() }
-        for (w in currentWatchers) {
-            store.assertSessionCurrent(session, "resyncing partition")
-            if (w.isCollection && w.query != null) {
-                if (w.query.pageCursor?.queryHash == 0L) {
-                    // Offline-generated cursors cannot be resumed on server; keep this watcher local-only
-                    // without calling transport or aborting reconnect() for healthy sibling watchers.
-                    continue
-                }
-                val resp = runCatching { transport.executeQuery(w.query) }.getOrNull()
+    private fun resyncPartitionSnapshot(partitionId: String, session: OfflineSessionToken): Boolean {
+        val seed = store.beginPartitionRefresh(partitionId, session.authGeneration)
+        var epoch = seed.epoch
+        var floor: Long? = null
+        val records = linkedMapOf<String, RecordEnvelope>()
+        val coverage = mutableListOf<Pair<QueryRequest, Long>>()
+        for (root in refreshRequests(seed)) {
+            var request = root
+            var pages = 0
+            var snapshot: Long? = null
+            while (true) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 store.assertSessionCurrent(session, "resyncing partition")
-                if (resp != null) {
-                    latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)
-                    latestRevision = maxOf(latestRevision, resp.snapshotRevision)
-                    if (resp.items.isNotEmpty() && w.query.projection.isEmpty()) {
-                        store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                val page = try {
+                    transport.executeQuery(request)
+                } catch (err: Exception) {
+                    store.assertSessionCurrent(session, "resyncing partition")
+                    if (err is CancellationException || err is InterruptedException) throw err
+                    if (err is ZdbException && err.status == ZdbStatus.PERMISSION_DENIED) {
+                        store.resetPartitionCache(partitionId, expectedGeneration = session.authGeneration)
+                        throw err
                     }
-                    if (resp.nextPageCursor == null) {
-                        store.markQueryCoverageComplete(
-                            req = w.query,
-                            snapshotRevision = resp.snapshotRevision,
-                            partitionIdHint = resp.items.firstOrNull()?.partitionId,
-                            expectedGeneration = session.authGeneration
-                        )
-                    }
+                    return false
                 }
-            }
-        }
-
-        if (cachedPaths.isEmpty()) {
-            store.assertSessionCurrent(session, "resyncing partition")
-            val basePart = partitionId.substringBefore('#')
-            if (basePart.isNotEmpty()) {
-                val fallbackPath = if (store.boundaries.resolve("/orgs/$basePart")?.partitionId == basePart) {
-                    "/orgs/$basePart"
-                } else {
-                    "/$basePart"
-                }
-                val resp = runCatching { transport.executeQuery(QueryRequest(path = fallbackPath)) }.getOrNull()
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 store.assertSessionCurrent(session, "resyncing partition")
-                if (resp != null) {
-                    latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)
-                    latestRevision = maxOf(latestRevision, resp.snapshotRevision)
-                    if (resp.items.isNotEmpty()) {
-                        store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                if ((epoch != 0L && page.databaseEpoch != epoch) ||
+                    (snapshot != null && snapshot != page.snapshotRevision) ||
+                    page.items.any { it.partitionId != partitionId || (root.exactGet && it.path != root.path) }
+                ) return false
+                epoch = page.databaseEpoch
+                snapshot = page.snapshotRevision
+                // Masked empty pages contribute zero to the safe replay position.
+                floor = minOf(floor ?: page.snapshotRevision, page.snapshotRevision)
+                if (root.projection.isEmpty() && !root.countOnly) {
+                    for (row in page.items) {
+                        if (row.revision >= (records[row.path]?.revision ?: 0L)) records[row.path] = row
                     }
                 }
+                val next = page.nextPageCursor
+                if (next == null) {
+                    coverage.add(root to page.snapshotRevision)
+                    break
+                }
+                pages += 1
+                if (root.exactGet || pages >= maxOf(1, maxSyncPullPages) || next == request.pageCursor ||
+                    next.queryHash == 0L || next.databaseEpoch != epoch || next.snapshotRevision != page.snapshotRevision
+                ) return false
+                request = root.copy(pageCursor = next)
             }
         }
-
-        store.assertSessionCurrent(session, "resyncing partition")
-        if (latestRevision > 0L || latestEpoch > 0L) {
-            store.setPartitionRevision(
-                partitionId,
-                latestRevision,
-                latestEpoch,
-                expectedGeneration = session.authGeneration
-            )
-        }
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        return store.commitPartitionRefresh(
+            seed, records, epoch, floor ?: return false, coverage, session.authGeneration
+        )
     }
 
     private fun isConflictStatus(status: ZdbStatus): Boolean = when (status) {

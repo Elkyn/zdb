@@ -52,6 +52,8 @@ extern service Napi {
     fn open_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
     @c_symbol("zdb_napi_close")
     fn close_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_validate_auth")
+    fn validate_auth_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
     @c_symbol("zdb_napi_mutate")
     fn mutate_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
     @c_symbol("zdb_napi_query")
@@ -437,6 +439,39 @@ pub fn zdb_napi_close(env: u64, cbinfo: u64) -> u64 {
     }
 }
 
+@c_fn("zdb_napi_validate_auth")
+pub fn zdb_napi_validate_auth(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = get_cb_args(env, cbinfo, 2u64) ?? {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"expected handle and auth context")
+        }
+        if argc != 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"expected handle and auth context")
+        }
+        let h = unwrap_open_handle(env, argv[0]) ?? {
+            return throw_err(env, c"ZDB_CLOSED", c"handle closed")
+        }
+        let auth = match read_optional_auth_arg(env, argv[1]) {
+            .Some(.Some(bytes)) => move bytes,
+            _ => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"expected auth context"),
+        }
+        let io = zdb_cabi.acquire_posix_handle(h) ?? {
+            return throw_err(env, c"ZDB_CLOSED", c"handle closed")
+        }
+        let result = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move io), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.validate_auth_frame(h, auth.view_of())
+        }
+        match move result.frame {
+            .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),
+            .None => throw_err(env, c"ZDB_INTERNAL_ERROR", c"validation failed"),
+        }
+    }
+}
+
 @c_fn("zdb_napi_mutate")
 pub fn zdb_napi_mutate(env: u64, cbinfo: u64) -> u64 {
     provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
@@ -725,12 +760,12 @@ pub fn zdb_napi_register_policy(env: u64, cbinfo: u64) -> u64 {
 @c_fn("zdb_napi_pull_changes")
 pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
     provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
-        let (argc, argv) = match get_cb_args(env, cbinfo, 5u64) {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 6u64) {
             .Some(pair) => pair,
-            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?) requires 3-5 args"),
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?, expectedEpoch?) requires 3-6 args"),
         }
-        if argc < 3u64 || argc > 5u64 {
-            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?) requires 3-5 args")
+        if argc < 3u64 || argc > 6u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?, expectedEpoch?) requires 3-6 args")
         }
         let h = match unwrap_open_handle(env, argv[0]) {
             .Some(tok) => tok,
@@ -758,6 +793,17 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
                 .Some(ord.to_u32())
             }
         } else { .None }
+        let epoch: Option<u64> = if argc > 5u64 {
+            let ty = NAPI_UNDEFINED
+            if Napi.napi_typeof(env, argv[5], mut ty) != NAPI_OK {
+                return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid expectedEpoch")
+            }
+            if ty == NAPI_UNDEFINED || ty == NAPI_NULL { .None }
+            else {
+                let expected = read_u64_arg(env, argv[5]) ?? return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"expectedEpoch must fit in uint64")
+                .Some(expected)
+            }
+        } else { .None }
         let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 4u64 {
             match read_optional_auth_arg(env, argv[3]) {
                 .Some(.Some(v)) => (true, move v),
@@ -777,7 +823,7 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
             zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
-            zdb_cabi.pull_changes_with_auth(h, pid, after_rev, auth_slice, ordinal)
+            zdb_cabi.pull_changes_with_auth(h, pid, after_rev, auth_slice, ordinal, epoch)
         }
         match move res.frame {
             .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),
@@ -912,10 +958,11 @@ pub fn zdb_napi_abi_version() -> u32 {
 @export("napi_register_module_v1")
 pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
     provide { Napi } {
-        let descs: Vec<NapiPropDesc> = Vec.with_capacity(13u64)
+        let descs: Vec<NapiPropDesc> = Vec.with_capacity(14u64)
         descs.push(NapiPropDesc { utf8name: c"abiVersion".as_ptr(), method: Napi.abi_version_sym().raw() })
         descs.push(NapiPropDesc { utf8name: c"open".as_ptr(), method: Napi.open_sym().raw() })
         descs.push(NapiPropDesc { utf8name: c"close".as_ptr(), method: Napi.close_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"validateAuth".as_ptr(), method: Napi.validate_auth_sym().raw() })
         descs.push(NapiPropDesc { utf8name: c"mutate".as_ptr(), method: Napi.mutate_sym().raw() })
         descs.push(NapiPropDesc { utf8name: c"query".as_ptr(), method: Napi.query_sym().raw() })
         descs.push(NapiPropDesc { utf8name: c"explain".as_ptr(), method: Napi.explain_sym().raw() })

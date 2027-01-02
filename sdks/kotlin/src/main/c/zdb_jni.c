@@ -136,82 +136,105 @@ JNIEXPORT void JNICALL Java_dev_zdb_ZdbNative_nativeClose(JNIEnv* env, jclass cl
     }
 }
 
-JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeMutate(
-    JNIEnv* env,
-    jclass cls,
-    jlong handle,
-    jbyteArray wire_req
+typedef struct {
+    jbyteArray source;
+    jbyte *bytes;
+    size_t len;
+} AuthBytes;
+
+static int take_auth(JNIEnv *env, jbyteArray source, AuthBytes *auth) {
+    *auth = (AuthBytes){.source = source};
+    if (!source) return 1;
+    jsize len = (*env)->GetArrayLength(env, source);
+    if (len <= 0 || len > 65536) {
+        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "auth context must contain 1 to 65536 bytes");
+        return 0;
+    }
+    auth->len = (size_t)len;
+    auth->bytes = (*env)->GetByteArrayElements(env, source, NULL);
+    return auth->bytes != NULL;
+}
+
+static void release_auth(JNIEnv *env, AuthBytes auth) {
+    if (auth.bytes) (*env)->ReleaseByteArrayElements(env, auth.source, auth.bytes, JNI_ABORT);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeValidateAuth(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray identity
 ) {
     (void)cls;
-    ZdbHandle* h = handle_from_jlong(handle);
-    if (h == NULL || wire_req == NULL) {
-        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle or wireReq");
-        return NULL;
-    }
-
-    jsize req_len = (*env)->GetArrayLength(env, wire_req);
-    jbyte* req_bytes = (*env)->GetByteArrayElements(env, wire_req, NULL);
-    if (req_bytes == NULL) {
-        return NULL;
-    }
-
+    AuthBytes auth;
+    if (!take_auth(env, identity, &auth)) return NULL;
     ZdbBuffer out = {0};
-    ZdbStatus status = normalize_status(zdb_mutate(h, (const uint8_t*)req_bytes, (size_t)req_len, &out));
-    (*env)->ReleaseByteArrayElements(env, wire_req, req_bytes, JNI_ABORT);
+    ZdbStatus status = normalize_status(zdb_validate_auth(
+        handle_from_jlong(handle), (const uint8_t*)auth.bytes, auth.len, &out));
+    release_auth(env, auth);
+    return handle_wire_buffer_result(env, status, &out, "auth validation failed");
+}
 
-    return handle_wire_buffer_result(env, status, &out, "zdb_mutate failed");
+typedef ZdbStatus (*WireCall)(ZdbHandle*, const uint8_t*, size_t, const uint8_t*, size_t, ZdbBuffer*);
+
+static jbyteArray execute_wire(
+    JNIEnv *env, jlong handle, jbyteArray request, jbyteArray identity, WireCall call
+) {
+    ZdbHandle *h = handle_from_jlong(handle);
+    if (!h || !request || (*env)->GetArrayLength(env, request) > 16777216) {
+        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle or wire request");
+        return NULL;
+    }
+    AuthBytes auth;
+    if (!take_auth(env, identity, &auth)) return NULL;
+    jsize len = (*env)->GetArrayLength(env, request);
+    jbyte *bytes = (*env)->GetByteArrayElements(env, request, NULL);
+    if (!bytes) {
+        release_auth(env, auth);
+        return NULL;
+    }
+    ZdbBuffer out = {0};
+    ZdbStatus status = normalize_status(call(h, (const uint8_t*)bytes, (size_t)len,
+                                             (const uint8_t*)auth.bytes, auth.len, &out));
+    (*env)->ReleaseByteArrayElements(env, request, bytes, JNI_ABORT);
+    release_auth(env, auth);
+    return handle_wire_buffer_result(env, status, &out, "embedded request failed");
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeMutateAuth(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray request, jbyteArray identity
+) {
+    (void)cls;
+    return execute_wire(env, handle, request, identity, zdb_mutate_auth);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeMutate(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray request
+) {
+    return Java_dev_zdb_ZdbNative_nativeMutateAuth(env, cls, handle, request, NULL);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeQueryAuth(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray request, jbyteArray identity
+) {
+    (void)cls;
+    return execute_wire(env, handle, request, identity, zdb_query_auth);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeQuery(
-    JNIEnv* env,
-    jclass cls,
-    jlong handle,
-    jbyteArray wire_req
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray request
+) {
+    return Java_dev_zdb_ZdbNative_nativeQueryAuth(env, cls, handle, request, NULL);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeExplainAuth(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray request, jbyteArray identity
 ) {
     (void)cls;
-    ZdbHandle* h = handle_from_jlong(handle);
-    if (h == NULL || wire_req == NULL) {
-        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle or wireReq");
-        return NULL;
-    }
-
-    jsize req_len = (*env)->GetArrayLength(env, wire_req);
-    jbyte* req_bytes = (*env)->GetByteArrayElements(env, wire_req, NULL);
-    if (req_bytes == NULL) {
-        return NULL;
-    }
-
-    ZdbBuffer out = {0};
-    ZdbStatus status = normalize_status(zdb_query(h, (const uint8_t*)req_bytes, (size_t)req_len, &out));
-    (*env)->ReleaseByteArrayElements(env, wire_req, req_bytes, JNI_ABORT);
-
-    return handle_wire_buffer_result(env, status, &out, "zdb_query failed");
+    return execute_wire(env, handle, request, identity, zdb_explain_auth);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeExplain(
-    JNIEnv* env,
-    jclass cls,
-    jlong handle,
-    jbyteArray wire_req
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray request
 ) {
-    (void)cls;
-    ZdbHandle* h = handle_from_jlong(handle);
-    if (h == NULL || wire_req == NULL) {
-        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle or wireReq");
-        return NULL;
-    }
-
-    jsize req_len = (*env)->GetArrayLength(env, wire_req);
-    jbyte* req_bytes = (*env)->GetByteArrayElements(env, wire_req, NULL);
-    if (req_bytes == NULL) {
-        return NULL;
-    }
-
-    ZdbBuffer out = {0};
-    ZdbStatus status = normalize_status(zdb_explain(h, (const uint8_t*)req_bytes, (size_t)req_len, &out));
-    (*env)->ReleaseByteArrayElements(env, wire_req, req_bytes, JNI_ABORT);
-
-    return handle_wire_buffer_result(env, status, &out, "zdb_explain failed");
+    return Java_dev_zdb_ZdbNative_nativeExplainAuth(env, cls, handle, request, NULL);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeGet(
@@ -233,31 +256,14 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeGet(
         return NULL;
     }
 
-    jbyte* auth_bytes = NULL;
-    jsize auth_len = 0;
-    if (auth_ctx_or_null != NULL) {
-        auth_len = (*env)->GetArrayLength(env, auth_ctx_or_null);
-        if (auth_len > 0) {
-            auth_bytes = (*env)->GetByteArrayElements(env, auth_ctx_or_null, NULL);
-            if (auth_bytes == NULL) {
-                (*env)->ReleaseStringUTFChars(env, path, path_utf);
-                return NULL;
-            }
-        }
+    AuthBytes auth;
+    if (!take_auth(env, auth_ctx_or_null, &auth)) {
+        (*env)->ReleaseStringUTFChars(env, path, path_utf);
+        return NULL;
     }
-
     ZdbBuffer out = {0};
-    ZdbStatus status = normalize_status(zdb_get(
-        h,
-        path_utf,
-        auth_bytes != NULL ? (const uint8_t*)auth_bytes : NULL,
-        (size_t)auth_len,
-        &out
-    ));
-
-    if (auth_bytes != NULL) {
-        (*env)->ReleaseByteArrayElements(env, auth_ctx_or_null, auth_bytes, JNI_ABORT);
-    }
+    ZdbStatus status = normalize_status(zdb_get(h, path_utf, (const uint8_t*)auth.bytes, auth.len, &out));
+    release_auth(env, auth);
     (*env)->ReleaseStringUTFChars(env, path, path_utf);
 
     if (status != ZDB_STATUS_OK) {
@@ -322,13 +328,16 @@ JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeRegisterPolicy(
     return (jint)status;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesCursor(
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesChecked(
     JNIEnv* env,
     jclass cls,
     jlong handle,
     jstring partition_id,
     jlong after_rev,
-    jlong ordinal
+    jlong ordinal,
+    jboolean has_epoch,
+    jlong epoch,
+    jbyteArray identity
 ) {
     (void)cls;
     ZdbHandle* h = handle_from_jlong(handle);
@@ -342,11 +351,27 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesCursor(
         return NULL;
     }
 
+    AuthBytes auth;
+    if (!take_auth(env, identity, &auth)) {
+        (*env)->ReleaseStringUTFChars(env, partition_id, pid_utf);
+        return NULL;
+    }
+    uint64_t expected = (uint64_t)epoch;
     ZdbBuffer out = {0};
-    ZdbStatus status = normalize_status(zdb_pull_changes_cursor(h, pid_utf, (uint64_t)after_rev, (uint32_t)ordinal, NULL, 0, &out));
+    ZdbStatus status = normalize_status(zdb_pull_changes_checked(
+        h, pid_utf, (uint64_t)after_rev, (uint32_t)ordinal, has_epoch ? &expected : NULL,
+        (const uint8_t*)auth.bytes, auth.len, &out));
+    release_auth(env, auth);
     (*env)->ReleaseStringUTFChars(env, partition_id, pid_utf);
 
     return handle_wire_buffer_result(env, status, &out, "zdb_pull_changes failed");
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesCursor(
+    JNIEnv *env, jclass cls, jlong handle, jstring partition_id, jlong after_rev, jlong ordinal
+) {
+    return Java_dev_zdb_ZdbNative_nativePullChangesChecked(
+        env, cls, handle, partition_id, after_rev, ordinal, JNI_FALSE, 0, NULL);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChanges(

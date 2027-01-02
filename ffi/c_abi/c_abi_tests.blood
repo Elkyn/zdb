@@ -428,6 +428,21 @@ test "C-ABI persists RLS policies, memberships, and security_version across clos
             .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
         let visible = read_zdb_buffer_vec(out_buf)
         zdb_buffer_free(.Some(out_buf))
+        let db_epoch = std.bytes.load_u64_le(visible.view_of(), zdb_core.codec.wire_codec.header_size)
+        let epoch_mem = LibcMem.malloc(std.ffi.CSize.from_u64(8u64)) ?? std.ffi.MutPtr.null<u8>()
+        assert !epoch_mem.is_null()
+        defer LibcMem.free(.Some(epoch_mem))
+        let epoch_ptr = std.ffi.MutPtr.from_raw<u64>(epoch_mem.raw())
+        epoch_ptr.write(db_epoch)
+        assert zdb_pull_changes_checked(.Some(h2), .Some(c"orgs"), std.u64.MAX, 23u32, .Some(std.ffi.Ptr.as_const(epoch_ptr)),
+            .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let from_start = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        assert from_start.view_of() == visible.view_of()
+        epoch_ptr.write(db_epoch + 1u64)
+        assert zdb_pull_changes_checked(.Some(h2), .Some(c"orgs"), 0u64, std.u32.MAX, .Some(std.ffi.Ptr.as_const(epoch_ptr)),
+            .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.ForceResync)
+        zdb_buffer_free(.Some(out_buf))
         let count_pos = zdb_core.codec.wire_codec.header_size + 32u64
         assert zdb_core.codec.wire_codec.read_u32_le(visible.view_of(), mut count_pos)? == 1u32
         assert visible[visible.len() - 5u64] == 0u8
@@ -467,6 +482,13 @@ test "C-ABI JWT secret blocks unsigned JSON auth bypass and zdb_pull_changes enf
 
         let out_buf = alloc_zdb_buffer()
         defer free_zdb_buffer_slot(out_buf)
+
+        assert zdb_validate_auth(.Some(h), .Some(std.ffi.Ptr.as_const(fp)),
+            std.ffi.CSize.from_u64(forged.len()), .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
+        assert zdb_pull_changes_checked(.Some(h), .Some(c"acme"), 0u64, std.u32.MAX, .None,
+            .Some(std.ffi.Ptr.as_const(fp)), std.ffi.CSize.from_u64(forged.len()), .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
 
         assert zdb_get(.Some(h), .Some(c"/orgs/acme/posts/p1"), .Some(std.ffi.Ptr.as_const(fp)), std.ffi.CSize.from_u64(forged.len()), .Some(out_buf)) == status_int(.PermissionDenied)
         zdb_buffer_free(.Some(out_buf))

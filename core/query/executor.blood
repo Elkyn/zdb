@@ -567,8 +567,21 @@ priv fn record_after_cursor(
     }
 }
 
+@derive(Copy)
+priv struct CursorVersions {
+    epoch: u64,
+    security: u64,
+}
+
+// A continuation must carry the versions used for validation, even when
+// the caller invokes the core executor without a server read lease.
+priv fn cursor_versions(pe: zdb_core.partition.partition_engine.PartitionEngine) -> CursorVersions {
+    CursorVersions { epoch: pe.database_epoch(), security: pe.cursor_security_version() }
+}
+
 priv fn validate_page_cursor(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
     plan: zdb_core.query.planner.PhysicalPlan,
     snap_seq: Option<u64>,
     multi_part: bool,
@@ -582,7 +595,7 @@ priv fn validate_page_cursor(
         (plan.hybrid is .Some(_) || plan.fulltext is .Some(_) || plan.fulltext_score ||
          plan.vector is .Some(_) ||
          match plan.geo { .Some(g) => g.kind == .Near, .None => false })
-    validate_cursor_fields(pe, pc, plan.query_hash, plan.order_by.len(), allows_score_tuple, plan.geo is .Some(_))?
+    validate_cursor_fields(stamp, pc, plan.query_hash, plan.order_by.len(), allows_score_tuple, plan.geo is .Some(_))?
     // Revisions are local to a partition. A merged cursor carries the
     // watermark of its last visible row, never a maximum across shards.
     let owns_cursor = if target_hash is .Some(tag) {
@@ -608,17 +621,17 @@ priv fn validate_page_cursor(
 }
 
 priv fn validate_cursor_fields(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
     pc: zdb_core.codec.wire_codec.PageCursor,
     query_hash: u64,
     order_len: u64,
     allows_score_tuple: bool,
     geo: bool,
 ) fails { QueryError } {
-    if pc.database_epoch != pe.database_epoch() {
+    if pc.database_epoch != stamp.epoch {
         fail QueryError.StaleCursorEpoch
     }
-    if pc.security_version != pe.cursor_security_version() {
+    if pc.security_version != stamp.security {
         fail QueryError.StaleCursorSecurity
     }
     if pc.query_hash != query_hash {
@@ -926,6 +939,23 @@ priv fn make_base_explain(
         database_epoch: pe.database_epoch(),
         explain_only: plan.explain_only,
     }
+}
+
+priv fn scanned_explain(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    plan: zdb_core.query.planner.PhysicalPlan,
+    revision: u64,
+    cb: zdb_core.query.budgets.CostBudget,
+) -> zdb_core.query.explain.ExplainReport {
+    let rep = make_base_explain(pe, plan, revision)
+    rep.records_scanned = cb.records_scanned
+    rep.authorized_scanned = cb.authorized_scanned
+    rep.index_entries_scanned = cb.index_entries_scanned
+    rep.bytes_scanned = cb.bytes_scanned
+    rep.rls_filtered = cb.rls_filtered
+    rep.skipped_hidden = cb.skipped_hidden
+    rep.duplicates = cb.duplicates
+    rep
 }
 
 priv linear struct ScanContext {
@@ -1403,8 +1433,8 @@ priv fn scan_candidate(
         cache.charge(.Denied)?; branch.deny(mut cost)?
         return .None
     }
-    cache.charge(.Authorized)?
     record_authorized_with_threshold(plan, mut cost, allow_lookahead)?
+    cache.charge(.Authorized)?
     .Some(move rec)
 }
 
@@ -1439,8 +1469,8 @@ priv fn ranked_candidate(
         branch.deny(mut cost)?
         return .None
     }
-    cache.charge(.Authorized)?
     record_authorized_with_threshold(plan, mut cost, false)?
+    cache.charge(.Authorized)?
     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) {
         return .None
     }
@@ -1498,7 +1528,7 @@ priv fn finalize_projection_and_refs(
 }
 
 priv fn build_result_page_cursor(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
     plan: zdb_core.query.planner.PhysicalPlan,
     rev: u64,
     has_more: bool,
@@ -1510,9 +1540,9 @@ priv fn build_result_page_cursor(
     let last_idx = records.len() - 1u64
     let tuple = extract_sort_tuple(records[last_idx], plan.order_by.view_of())
     .Some(zdb_core.codec.wire_codec.PageCursor {
-        database_epoch: pe.database_epoch(),
+        database_epoch: stamp.epoch,
         query_hash: plan.query_hash,
-        security_version: pe.cursor_security_version(),
+        security_version: stamp.security,
         snapshot_revision: rev,
         last_sort_tuple: move tuple,
         last_path: records[last_idx].path.clone(),
@@ -1520,7 +1550,7 @@ priv fn build_result_page_cursor(
 }
 
 priv fn build_score_page_cursor(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
     plan: zdb_core.query.planner.PhysicalPlan,
     rev: u64,
     has_more: bool,
@@ -1531,9 +1561,9 @@ priv fn build_score_page_cursor(
         return .None
     }
     .Some(zdb_core.codec.wire_codec.PageCursor {
-        database_epoch: pe.database_epoch(),
+        database_epoch: stamp.epoch,
         query_hash: plan.query_hash,
-        security_version: pe.cursor_security_version(),
+        security_version: stamp.security,
         snapshot_revision: rev,
         last_sort_tuple: [zdb_core.model.value.Value.Float64(score_val)].to_vec(),
         last_path: last_path.clone(),
@@ -1615,19 +1645,26 @@ priv struct RankedRow {
     distance: f32,
 }
 
+priv fn accepted_distance(vq: zdb_core.codec.wire_payloads.VectorQuery, distance: f32) -> Option<f32> {
+    if !std.f32.is_finite(distance) { return .None }
+    if vq.max_distance is .Some(limit) { if distance > limit { return .None } }
+    .Some(distance)
+}
+
+priv fn prepare_scan_query(vq: zdb_core.codec.wire_payloads.VectorQuery) -> Vec<f32> fails { QueryError } {
+    try {
+        zdb_core.partition.vector_index.prepare_vector(vq.metric, vq.values.len().to_u32(), vq.values.view_of())?
+    } catch { _ => fail QueryError.InvalidQueryAst }
+}
+
 priv fn candidate_distance(
     payload: zdb_core.model.value.Value,
     vq: zdb_core.codec.wire_payloads.VectorQuery,
+    query: [f32],
 ) -> Option<f32> {
-    let .Some(raw) = zdb_core.partition.vector_index.extract_vector_from_value(payload, vq.field, vq.values.len().to_u32()) else { return .None }
-    if vq.metric == .Cosine {
-        let magnitude = zdb_core.partition.vector_index.dot_simd(raw.view_of(), raw.view_of())
-        if magnitude <= 0.0f32 || !std.f32.is_finite(magnitude) { return .None }
-    }
-    let d = zdb_core.partition.vector_index.compute_raw_distance(vq.metric, vq.values.view_of(), raw.view_of())
-    if !std.f32.is_finite(d) { return .None }
-    if vq.max_distance is .Some(limit) { if d > limit { return .None } }
-    .Some(d)
+    let .Some(raw) = zdb_core.partition.vector_index.extract_vector_from_value(payload, vq.field, query.len.to_u32()) else { return .None }
+    if vq.metric == .Cosine && !zdb_core.partition.vector_index.normalize_owned(mut raw) { return .None }
+    accepted_distance(vq, zdb_core.partition.vector_index.compute_prepared_distance(vq.metric, query, raw.view_of()))
 }
 
 priv fn ranking_row(
@@ -1666,14 +1703,13 @@ priv fn ranked_before(
 
 priv fn vector_rank(
     rec: zdb_core.model.record.RecordEnvelope,
-    vq: zdb_core.codec.wire_payloads.VectorQuery,
+    dist: f32,
     plan: zdb_core.query.planner.PhysicalPlan,
-) -> Option<RankedRow> {
-    let .Some(dist) = candidate_distance(rec.payload, vq) else { return .None }
-    .Some(RankedRow {
+) -> RankedRow {
+    RankedRow {
         path: rec.path.clone(), tuple: extract_sort_tuple(rec, plan.order_by.view_of()),
         score: -dist.to_f64(), distance: dist,
-    })
+    }
 }
 
 // Grow to the hard ceiling even for a one-row page. Returning fewer
@@ -1734,6 +1770,7 @@ priv fn fuse_ranks(
 
 priv fn finish_ranked_page(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
     plan: zdb_core.query.planner.PhysicalPlan,
     auth: Option<zdb_core.security.jwt.AuthContext>,
     snap_seq: Option<u64>, rev: u64,
@@ -1759,14 +1796,7 @@ priv fn finish_ranked_page(
             offer_candidate(mut top, move candidate, limit + 1u64) { a, b => ranked_before(a, b, order) }
         }
     }
-    let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, count))
-    rep.records_scanned = cb.records_scanned
-    rep.authorized_scanned = cb.authorized_scanned
-    rep.index_entries_scanned = cb.index_entries_scanned
-    rep.bytes_scanned = cb.bytes_scanned
-    rep.rls_filtered = cb.rls_filtered
-    rep.skipped_hidden = cb.skipped_hidden
-    rep.duplicates = cb.duplicates
+    let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, count), cb)
     if plan.count_only { return QueryResult { count, explain: move rep } }
 
     top.sort_by { (a: RankedRow, b: RankedRow) -> Ordering => ranked_before(a, b, order) }
@@ -1796,9 +1826,9 @@ priv fn finish_ranked_page(
         }
     }
     let cursor = if order.len == 0u64 && has_more && out.len() > 0u64 {
-        build_score_page_cursor(pe, plan, rev, true, last_score, out[out.len() - 1u64].path)
+        build_score_page_cursor(stamp, plan, rev, true, last_score, out[out.len() - 1u64].path)
     } else {
-        build_result_page_cursor(pe, plan, rev, has_more, out.view_of())
+        build_result_page_cursor(stamp, plan, rev, has_more, out.view_of())
     }
     let (rows, refs) = finalize_projection_and_refs(pe, plan, auth, snap_seq, move out)?
     rep.results_returned = rows.len()
@@ -1902,6 +1932,7 @@ priv fn execute_cg_on_pe(
         .Some(c) => c,
         .None => fail QueryError.InvalidQueryAst,
     }
+    let stamp = cursor_versions(pe)
     let boundaries = pe.boundaries_snapshot()
     if auth is .Some(ctx) {
         if !pe.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx) {
@@ -1911,7 +1942,7 @@ priv fn execute_cg_on_pe(
                 let scored = ast.order_by.len() == 0u64 &&
                     (ast.hybrid is .Some(_) || ast.fulltext is .Some(_) || ast.fulltext_score ||
                      ast.vector is .Some(_) || (ast.geo is .Some(g) && g.kind == .Near))
-                validate_cursor_fields(pe, pc, zdb_core.query.ast.query_hash(ast),
+                validate_cursor_fields(stamp, pc, zdb_core.query.ast.query_hash(ast),
                     ast.order_by.len(), scored, ast.geo is .Some(_))?
             }
             let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
@@ -1930,7 +1961,7 @@ priv fn execute_cg_on_pe(
                     kind: .ShortCircuitDenied,
                     partitions_scanned: 0u32,
                     snapshot_revision: 0u64,
-                    database_epoch: pe.database_epoch(),
+                    database_epoch: stamp.epoch,
                     explain_only: budget.explain_only,
                 },
                 aggregate: move agg_res,
@@ -1974,7 +2005,7 @@ priv fn execute_cg_on_pe(
             .Err(_) => fail QueryError.InvalidQueryAst,
             .Ok(.Rejected(fi)) => QueryOutcome.Rejected(move fi),
             .Ok(.Ok(pl)) => try {
-                QueryOutcome.Ok(execute_plan_at_snapshot(pe, pl, auth, .None, snap_seq)?)
+                QueryOutcome.Ok(execute_plan_at_snapshot(pe, stamp, pl, auth, .None, snap_seq)?)
             } catch {
                 QueryError.UnindexedScanExceeded => unindexed_rejection(pl),
                 e => fail e,
@@ -2074,7 +2105,7 @@ priv fn execute_cg_on_pe(
                 results_returned: agg_res.groups.len(),
                 used_fallback: any_fallback,
                 snapshot_revision: mask_rls_empty_revision(max_rev, auth, total_rows),
-                database_epoch: pe.database_epoch(),
+                database_epoch: stamp.epoch,
                 explain_only: budget.explain_only,
             },
             aggregate: .Some(move agg_res),
@@ -2140,7 +2171,7 @@ priv fn execute_cg_on_pe(
             .Ok(.Ok(p)) => p,
         }
         pl.query_hash = orig_qhash
-        let qres = try { execute_plan_at_snapshot(pe, pl, auth, .Some(remaining), snap_seq, .None, multi_part)? } catch {
+        let qres = try { execute_plan_at_snapshot(pe, stamp, pl, auth, .Some(remaining), snap_seq, .None, multi_part)? } catch {
             QueryError.UnindexedScanExceeded => return unindexed_rejection(pl),
             e => fail e,
         }
@@ -2203,7 +2234,7 @@ priv fn execute_cg_on_pe(
                 duplicates: total_duplicates,
                 used_fallback: any_fallback,
                 snapshot_revision: mask_rls_empty_revision(max_rev, auth, total_count),
-                database_epoch: pe.database_epoch(),
+                database_epoch: stamp.epoch,
                 explain_only: budget.explain_only,
             },
         })
@@ -2242,9 +2273,9 @@ priv fn execute_cg_on_pe(
             extract_sort_tuple(page_recs[last_idx], ast.order_by.view_of())
         }
         .Some(zdb_core.codec.wire_codec.PageCursor {
-            database_epoch: pe.database_epoch(),
+            database_epoch: stamp.epoch,
             query_hash: orig_qhash,
-            security_version: pe.cursor_security_version(),
+            security_version: stamp.security,
             snapshot_revision: run_revisions[run_for_row(run_ends.view_of(), ord[last_idx])?],
             last_sort_tuple: move tup,
             last_path: page_recs[last_idx].path.clone(),
@@ -2304,7 +2335,7 @@ priv fn execute_cg_on_pe(
             results_returned: take,
             used_fallback: any_fallback,
             snapshot_revision: mask_rls_empty_revision(max_rev, auth, take),
-            database_epoch: pe.database_epoch(),
+            database_epoch: stamp.epoch,
             explain_only: budget.explain_only,
         },
         geo_distances_f64: move page_geo,
@@ -2336,7 +2367,9 @@ pub fn Executor.execute(
             break
         }
     }
+    let stamp = CursorVersions { epoch: pe.database_epoch(), security: 0u64 }
     let plan_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
+        stamp.security = rls.cursor_security_version(pe.current_security_version())
         match pe.membership {
             .Some(ms) => {
                 let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
@@ -2377,7 +2410,9 @@ pub fn Executor.execute(
             }
             .Ok(plan) => {
                 try {
-                    QueryOutcome.Ok(Executor.execute_plan(pe, plan, auth)?)
+                    let snap = pe.lsm.open_snapshot()
+                    defer pe.lsm.release_snapshot(snap)
+                    QueryOutcome.Ok(execute_plan_at_snapshot(pe, stamp, plan, auth, .None, .Some(snap.seq))?)
                 } catch {
                     QueryError.UnindexedScanExceeded => unindexed_rejection(plan),
                     other => fail other,
@@ -2405,12 +2440,13 @@ pub fn Executor.execute_plan(
     pinned: Option<zdb_core.storage.mvcc.Snapshot> = .None,
     target_hash: Option<u64> = .None,
 ) -> QueryResult needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
+    let stamp = cursor_versions(pe)
     if pinned is .Some(snap) {
-        return execute_plan_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
+        return execute_plan_at_snapshot(pe, stamp, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
     }
     let snap = pe.lsm.open_snapshot()
     defer pe.lsm.release_snapshot(snap)
-    execute_plan_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
+    execute_plan_at_snapshot(pe, stamp, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
 }
 
 // Filtering and authorization can discard an entire first page of hits.
@@ -2630,6 +2666,7 @@ priv fn collect_special_aggregate(
 
 priv fn execute_plan_at_snapshot(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
     plan: zdb_core.query.planner.PhysicalPlan,
     auth: Option<zdb_core.security.jwt.AuthContext>,
     remaining: Option<zdb_core.query.budgets.FanoutBudget>,
@@ -2638,7 +2675,7 @@ priv fn execute_plan_at_snapshot(
     multi_part: bool = false,
     target_hash: Option<u64> = .None,
 ) -> QueryResult needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
-    validate_page_cursor(pe, plan, snap_seq, multi_part, target_hash)?
+    validate_page_cursor(pe, stamp, plan, snap_seq, multi_part, target_hash)?
 
     let rev = if plan.kind == .ShortCircuitDenied {
         0u64
@@ -2853,14 +2890,7 @@ priv fn execute_plan_at_snapshot(
                 } else {
                     mask_rls_empty_revision(rev, auth, sorted_res.groups.len())
                 }
-                let rep = make_base_explain(pe, plan, snap_rev)
-                rep.records_scanned = cb.records_scanned
-                rep.authorized_scanned = cb.authorized_scanned
-                rep.index_entries_scanned = cb.index_entries_scanned
-                rep.bytes_scanned = cb.bytes_scanned
-                rep.rls_filtered = cb.rls_filtered
-                rep.skipped_hidden = cb.skipped_hidden
-                rep.duplicates = cb.duplicates
+                let rep = scanned_explain(pe, plan, snap_rev, cb)
                 rep.results_returned = sorted_res.groups.len()
                 return QueryResult {
                     count: authorized_rows,
@@ -2909,14 +2939,7 @@ priv fn execute_plan_at_snapshot(
         } else {
             mask_rls_empty_revision(rev, auth, agg_res.groups.len())
         }
-        let rep = make_base_explain(pe, plan, snap_rev)
-        rep.records_scanned = cb.records_scanned
-        rep.authorized_scanned = cb.authorized_scanned
-        rep.index_entries_scanned = cb.index_entries_scanned
-        rep.bytes_scanned = cb.bytes_scanned
-        rep.rls_filtered = cb.rls_filtered
-        rep.skipped_hidden = cb.skipped_hidden
-        rep.duplicates = cb.duplicates
+        let rep = scanned_explain(pe, plan, snap_rev, cb)
         rep.results_returned = agg_res.groups.len()
         return QueryResult {
             count: authorized_rows,
@@ -2960,6 +2983,10 @@ priv fn execute_plan_at_snapshot(
         let flds: Vec<str> = match ftq.field { .Some(f) => [f.clone()].to_vec(), .None => Vec.new() }
 
         if plan.used_fallback {
+            let prepared: Vec<f32> = match plan.vector {
+                .Some(vq) => prepare_scan_query(vq)?,
+                .None => Vec.new(),
+            }
             // Visit a primary record once even when both legs need it.
             let .Some(pr) = plan.primary_range else { fail QueryError.InvalidQueryAst }
             let seen: Map<str, bool> = Map.new()
@@ -2978,7 +3005,8 @@ priv fn execute_plan_at_snapshot(
                 )? else { continue }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
                 if want_vectors && plan.vector is .Some(vq) {
-                    if vector_rank(rec, vq, plan) is .Some(row) {
+                    if candidate_distance(rec.payload, vq, prepared.view_of()) is .Some(dist) {
+                        let row = vector_rank(rec, dist, plan)
                         offer_candidate(mut vec_docs, move row, vec_k) { a, b => ranked_before(a, b, []) }
                     }
                 }
@@ -3016,13 +3044,22 @@ priv fn execute_plan_at_snapshot(
                         vi.search(meta.id, vq.values.view_of(), window, ef, .Some(rev))?
                     } catch { _ => fail QueryError.IndexError }
                     for hit in nearest.view_of() {
-                        if vec_docs.len() == vec_k || checked.len() == ceiling { break }
+                        if checked.len() == ceiling { break }
+                        // Wider approximate beams may include a better hit
+                        // than a previous window. Stop only when the sorted
+                        // suffix cannot displace the current worst winner.
+                        if vec_docs.len() == vec_k &&
+                            compare_rank(vec_docs[0], hit.path, [], -hit.distance.to_f64(), []) != .Greater {
+                            break
+                        }
                         if checked.get_view_str(hit.path.bytes) is .Some(_) { continue }
                         checked.insert(hit.path.bytes.clone(), true)
                         let .Some(rec) = ranked_candidate(
                             pe, plan, boundaries, hit.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
                         )? else { continue }
-                        if vector_rank(rec, vq, plan) is .Some(row) { vec_docs.push(move row) }
+                        if accepted_distance(vq, hit.distance) is .Some(dist) {
+                            offer_candidate(mut vec_docs, vector_rank(rec, dist, plan), vec_k) { a, b => ranked_before(a, b, []) }
+                        }
                         if by_path.get_view_str(hit.path.bytes) is .Some(i) {
                             let (ok, stats) = match_fulltext(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                             if !ok { continue }
@@ -3057,7 +3094,7 @@ priv fn execute_plan_at_snapshot(
         let fused = fuse_ranks(
             rank_leg(move bm25_docs, bm25_k), rank_leg(move vec_docs, vec_k), hyb,
         )
-        return finish_ranked_page(pe, plan, auth, snap_seq, rev, mut rls_cache, cb, move fused)?
+        return finish_ranked_page(pe, stamp, plan, auth, snap_seq, rev, mut rls_cache, cb, move fused)?
     }
 
     // 3. Geo Path
@@ -3137,14 +3174,7 @@ priv fn execute_plan_at_snapshot(
         }
 
         if plan.count_only {
-            let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, total))
-            rep.records_scanned = cb.records_scanned
-            rep.authorized_scanned = cb.authorized_scanned
-            rep.index_entries_scanned = cb.index_entries_scanned
-            rep.bytes_scanned = cb.bytes_scanned
-            rep.rls_filtered = cb.rls_filtered
-            rep.skipped_hidden = cb.skipped_hidden
-            rep.duplicates = cb.duplicates
+            let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, total), cb)
             return QueryResult { count: total, explain: move rep }
         }
 
@@ -3156,19 +3186,12 @@ priv fn execute_plan_at_snapshot(
             out_recs.push(move item.record)
         }
         let pc_out = if plan.order_by.len() == 0u64 && gq.kind == .Near && has_more && out_recs.len() > 0u64 {
-            build_score_page_cursor(pe, plan, rev, has_more, out_dists[out_dists.len() - 1u64], out_recs[out_recs.len() - 1u64].path)
+            build_score_page_cursor(stamp, plan, rev, has_more, out_dists[out_dists.len() - 1u64], out_recs[out_recs.len() - 1u64].path)
         } else {
-            build_result_page_cursor(pe, plan, rev, has_more, out_recs.view_of())
+            build_result_page_cursor(stamp, plan, rev, has_more, out_recs.view_of())
         }
         let (final_recs, refs) = finalize_projection_and_refs(pe, plan, auth, snap_seq, move out_recs)?
-        let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()))
-        rep.records_scanned = cb.records_scanned
-        rep.authorized_scanned = cb.authorized_scanned
-        rep.index_entries_scanned = cb.index_entries_scanned
-        rep.bytes_scanned = cb.bytes_scanned
-        rep.rls_filtered = cb.rls_filtered
-        rep.skipped_hidden = cb.skipped_hidden
-        rep.duplicates = cb.duplicates
+        let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()), cb)
         rep.results_returned = final_recs.len()
         return QueryResult {
             records: move final_recs,
@@ -3244,7 +3267,10 @@ priv fn execute_plan_at_snapshot(
                     let .Some(rec) = ranked_candidate(
                         pe, plan, boundaries, h.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
                     )? else { continue }
-                    let .Some(dist) = candidate_distance(rec.payload, vq) else { continue }
+                    // Search checked the graph revision under its mutex.
+                    // Reuse its score so the page boundary has exactly the
+                    // same order as the returned window.
+                    let .Some(dist) = accepted_distance(vq, h.distance) else { continue }
                     if plan.fulltext is .Some(_) {
                         let (ft_ok, _) = match_fulltext(rec.payload, vec_ft_flds.view_of(), vec_ft_terms.view_of(), vec_ft_mode)
                         if !ft_ok { continue }
@@ -3261,6 +3287,7 @@ priv fn execute_plan_at_snapshot(
                 .Some(r) => r.duplicate(),
                 .None => zdb_core.query.planner.ScanRange { start_key: [], end_key: [] },
             }
+            let prepared = prepare_scan_query(vq)?
             let seen_vp: Map<str, bool> = Map.new()
             let it = try {
                 pe.lsm.iterator(pr.start_key.view_of(), pr.end_key.view_of(), snap_seq)?
@@ -3286,7 +3313,7 @@ priv fn execute_plan_at_snapshot(
                     .Some(r) => move r,
                     .None => continue,
                 }
-                let .Some(dist) = candidate_distance(rec.payload, vq) else { continue }
+                let .Some(dist) = candidate_distance(rec.payload, vq, prepared.view_of()) else { continue }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
                 if plan.fulltext is .Some(_) {
                     let (ft_ok, _) = match_fulltext(rec.payload, vec_ft_flds.view_of(), vec_ft_terms.view_of(), vec_ft_mode)
@@ -3302,14 +3329,7 @@ priv fn execute_plan_at_snapshot(
         }
 
         if plan.count_only {
-            let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, total))
-            rep.records_scanned = cb.records_scanned
-            rep.authorized_scanned = cb.authorized_scanned
-            rep.index_entries_scanned = cb.index_entries_scanned
-            rep.bytes_scanned = cb.bytes_scanned
-            rep.rls_filtered = cb.rls_filtered
-            rep.skipped_hidden = cb.skipped_hidden
-            rep.duplicates = cb.duplicates
+            let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, total), cb)
             return QueryResult { count: total, explain: move rep }
         }
 
@@ -3321,19 +3341,12 @@ priv fn execute_plan_at_snapshot(
             out_recs.push(move item.record)
         }
         let pc_out = if plan.order_by.len() == 0u64 && has_more && out_recs.len() > 0u64 {
-            build_score_page_cursor(pe, plan, rev, has_more, out_dists[out_dists.len() - 1u64].to_f64(), out_recs[out_recs.len() - 1u64].path)
+            build_score_page_cursor(stamp, plan, rev, has_more, out_dists[out_dists.len() - 1u64].to_f64(), out_recs[out_recs.len() - 1u64].path)
         } else {
-            build_result_page_cursor(pe, plan, rev, has_more, out_recs.view_of())
+            build_result_page_cursor(stamp, plan, rev, has_more, out_recs.view_of())
         }
         let (final_recs, refs) = finalize_projection_and_refs(pe, plan, auth, snap_seq, move out_recs)?
-        let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()))
-        rep.records_scanned = cb.records_scanned
-        rep.authorized_scanned = cb.authorized_scanned
-        rep.index_entries_scanned = cb.index_entries_scanned
-        rep.bytes_scanned = cb.bytes_scanned
-        rep.rls_filtered = cb.rls_filtered
-        rep.skipped_hidden = cb.skipped_hidden
-        rep.duplicates = cb.duplicates
+        let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()), cb)
         rep.results_returned = final_recs.len()
         return QueryResult {
             records: move final_recs,
@@ -3424,18 +3437,11 @@ priv fn execute_plan_at_snapshot(
         }
 
         if plan.count_only {
-            let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, total))
-            rep.records_scanned = cb.records_scanned
-            rep.authorized_scanned = cb.authorized_scanned
-            rep.index_entries_scanned = cb.index_entries_scanned
-            rep.bytes_scanned = cb.bytes_scanned
-            rep.rls_filtered = cb.rls_filtered
-            rep.skipped_hidden = cb.skipped_hidden
-            rep.duplicates = cb.duplicates
+            let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, total), cb)
             return QueryResult { count: total, explain: move rep }
         }
 
-        return finish_ranked_page(pe, plan, auth, snap_seq, rev, mut rls_cache, cb, move ft_recs)?
+        return finish_ranked_page(pe, stamp, plan, auth, snap_seq, rev, mut rls_cache, cb, move ft_recs)?
     }
 
     // 6. Standard Scan Paths (PrimaryScan / IndexEq / IndexRange / CompositeScan / OrUnion / FallbackScan)
@@ -3495,14 +3501,7 @@ priv fn execute_plan_at_snapshot(
         }
 
         if plan.count_only {
-            let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, count_matched))
-            rep.records_scanned = cb.records_scanned
-            rep.authorized_scanned = cb.authorized_scanned
-            rep.index_entries_scanned = cb.index_entries_scanned
-            rep.bytes_scanned = cb.bytes_scanned
-            rep.rls_filtered = cb.rls_filtered
-            rep.skipped_hidden = cb.skipped_hidden
-            rep.duplicates = cb.duplicates
+            let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, count_matched), cb)
             return QueryResult { count: count_matched, explain: move rep }
         }
 
@@ -3511,16 +3510,9 @@ priv fn execute_plan_at_snapshot(
         if has_more {
             try { let _ = top_k.pop()? } catch { std.NotFound { .. } => fail QueryError.CorruptData }
         }
-        let pc_out = build_result_page_cursor(pe, plan, rev, has_more, top_k.view_of())
+        let pc_out = build_result_page_cursor(stamp, plan, rev, has_more, top_k.view_of())
         let (final_recs, refs) = finalize_projection_and_refs(pe, plan, auth, snap_seq, move top_k)?
-        let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()))
-        rep.records_scanned = cb.records_scanned
-        rep.authorized_scanned = cb.authorized_scanned
-        rep.index_entries_scanned = cb.index_entries_scanned
-        rep.bytes_scanned = cb.bytes_scanned
-        rep.rls_filtered = cb.rls_filtered
-        rep.skipped_hidden = cb.skipped_hidden
-        rep.duplicates = cb.duplicates
+        let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()), cb)
         rep.results_returned = final_recs.len()
         return QueryResult {
             records: move final_recs,
@@ -3610,14 +3602,7 @@ priv fn execute_plan_at_snapshot(
     }
 
     if plan.count_only {
-        let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, count_matched))
-        rep.records_scanned = cb.records_scanned
-        rep.authorized_scanned = cb.authorized_scanned
-        rep.index_entries_scanned = cb.index_entries_scanned
-        rep.bytes_scanned = cb.bytes_scanned
-        rep.rls_filtered = cb.rls_filtered
-        rep.skipped_hidden = cb.skipped_hidden
-        rep.duplicates = cb.duplicates
+        let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, count_matched), cb)
         return QueryResult { count: count_matched, explain: move rep }
     }
 
@@ -3626,16 +3611,9 @@ priv fn execute_plan_at_snapshot(
     if has_more {
         try { let _ = out_recs.pop()? } catch { std.NotFound { .. } => fail QueryError.CorruptData }
     }
-    let pc_out = build_result_page_cursor(pe, plan, rev, has_more, out_recs.view_of())
+    let pc_out = build_result_page_cursor(stamp, plan, rev, has_more, out_recs.view_of())
     let (final_recs, refs) = finalize_projection_and_refs(pe, plan, auth, snap_seq, move out_recs)?
-    let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()))
-    rep.records_scanned = cb.records_scanned
-    rep.authorized_scanned = cb.authorized_scanned
-    rep.index_entries_scanned = cb.index_entries_scanned
-    rep.bytes_scanned = cb.bytes_scanned
-    rep.rls_filtered = cb.rls_filtered
-    rep.skipped_hidden = cb.skipped_hidden
-    rep.duplicates = cb.duplicates
+    let rep = scanned_explain(pe, plan, mask_rls_empty_revision(rev, auth, final_recs.len()), cb)
     rep.results_returned = final_recs.len()
     QueryResult {
         records: move final_recs,
@@ -3752,14 +3730,7 @@ priv fn execute_plan_aggregate_partials_at_snapshot(
     } else {
         mask_rls_empty_revision(rev, auth, partials.len())
     }
-    let rep = make_base_explain(pe, plan, snap_rev)
-    rep.records_scanned = cb.records_scanned
-    rep.authorized_scanned = cb.authorized_scanned
-    rep.index_entries_scanned = cb.index_entries_scanned
-    rep.bytes_scanned = cb.bytes_scanned
-    rep.rls_filtered = cb.rls_filtered
-    rep.skipped_hidden = cb.skipped_hidden
-    rep.duplicates = cb.duplicates
+    let rep = scanned_explain(pe, plan, snap_rev, cb)
     AggPartialResult {
         partials: move partials,
         count: authorized_rows,

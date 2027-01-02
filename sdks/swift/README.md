@@ -19,7 +19,7 @@ SwiftPM links `build/lib/libzdb.a` and uses `ffi/include`. The package uses `uns
 ```swift
 // Package.swift
 dependencies: [
-    .package(path: "../zdb/sdks/swift"),
+    .package(path: "../hemefox/sdks/swift"),
 ],
 targets: [
     .target(
@@ -35,7 +35,7 @@ targets: [
 
 ## Quickstart
 
-### Embedded Local Engine (`libzdb` via C-ABI)
+### Open a local database
 
 ```swift
 import Foundation
@@ -66,7 +66,13 @@ _ = try await db.at("/tasks/t1/done").set(.bool(true))
 let allTasks = try await db.at("/tasks").list()
 ```
 
-### Remote Real-Time WebSocket Client
+### Embedded authentication
+
+For signed identities, set `allowAnonymous` to `false` and configure `jwtHs256Secret`, `jwtIssuer` and `jwtAudience` when opening the database. Keep the signing key on a trusted host. Use the remote client on untrusted devices.
+
+`ZdbEmbeddedEngine.authenticate` validates the token before returning the subject. The engine checks the token on every subsequent operation. After a failed authentication, reads and writes stay blocked until authentication succeeds. Local code can pass `authContext` directly to a single operation. Without a signing key, the engine accepts JSON identities from the calling process. Reserve that mode for trusted callers.
+
+### Connect over WebSocket
 
 ```swift
 import Foundation
@@ -91,42 +97,17 @@ for try await event in remote.watch(path: "/tasks", kind: .directCollection) {
 
 ## Offline storage
 
-Reconnect saves the revision and ordinal together. An empty authenticated pull can mean that changes are outside the reader’s scope. When the server requests a snapshot, the SDK refreshes the authorized view before resuming. See [change pulls](../../docs/STORAGE.md#resuming-a-change-pull).
+`OfflineStore` uses automatic boundaries by default. The path `/tasks/t1` identifies a record in partition `tasks`. The path `/tasks/t1/title` identifies one of its fields. Configure `boundaries.addRule` for custom partitions before caching data.
 
-`OfflineStore` is enabled automatically by `ZdbClient` and defaults to `BoundaryRegistry.autoRegistry()`.
+With a storage directory, the SDK persists cached records, pending writes and checkpoints in `zdb_offline_state.json`. Pending changes are visible immediately in local reads. When the user, tenant or endpoint changes, the client isolates the previous outbox and clears the corresponding cached data. A store bound to an identity stays locked on reopen until the caller supplies that identity.
 
-- Even-depth paths are document records (`/tasks/t1`, `/orgs/acme/tasks/t1`) partitioned by root segment (`"tasks"`, `"orgs"`).
-- Odd-depth paths `>= 3` segments address document field subpaths (`/orgs/acme/tasks/t1/title` -> document `/orgs/acme/tasks/t1`, subpath `"title"`).
-- Opt-in custom rules (e.g., per-org sharding or FNV-1a bucketing) can be added via `boundaries.addRule(...)`.
+### Recover a disconnected client
 
-Key offline guarantees:
+Call `reconnect` after restoring connectivity. The client flushes queued writes and resumes each partition from its last saved revision and ordinal. Check `report.incomplete` before treating the local view as current. Call `reconnect` again after a transient failure or when the page limit leaves work pending.
 
-- **Pending writes**: writes while offline (`client.setOnline(false)`) persist to `zdb_offline_state.json` and immediately overlay local reads (`ResultSource.cache`, `pendingWrites == true`).
-- **Identity isolation**: switching authenticated users, tenants, or endpoints automatically locks unauthenticated reopens, wipes cached data, and quarantines prior outbox entries (`store.quarantinedOutbox()`).
-- **Mid-revision crash-resume & conflict resolution**: `client.reconnect(...)` checkpoints `(revision, ordinal)` per page and invokes your `onConflict` resolver (`.retryWith(...)` / `.discard`) or durably retains unresolved conflicts in `client.pendingConflicts()`.
+An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client reads cached paths and follows the pages of watched queries in that partition. It publishes the records and checkpoint together. The checkpoint uses the earliest snapshot revision, including zero when a read is masked. A failed fetch keeps the previous view for retry. An explicit permission denial clears the affected partition and returns an error.
 
-```swift
-let store = try OfflineStore(
-    storageDir: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("zdb_offline")
-)
-
-let client = try ZdbClient(
-    transport: remote,
-    store: store,
-    endpoint: "ws://127.0.0.1:7654/ws",
-    onConflict: { ctx in
-        if ctx.code == .receiptExpired {
-            return .retryWith(ctx.localValue)
-        }
-        return .discard
-    }
-)
-
-let report = try await client.reconnect(partitions: ["tasks"])
-```
-
----
+Inspect `pendingConflicts()` before retrying a rejected write. A receipt can expire after the original write committed. Repeating an increment with a new mutation ID can apply it twice.
 
 ## Testing
 

@@ -1,151 +1,101 @@
-# `@zdb/sdk`
+# Hemefox for TypeScript
 
-TypeScript SDK for [ZDB](https://elkyn.github.io/zdb/) — zero-dependency binary WebSocket client, immutable typed query handles, offline-first local sync engine (IndexedDB / OPFS + WebAssembly overlay), and Node.js N-API embedded client.
+Use `HemefoxClient` to read and write records over WebSocket. `OfflineZdbClient` adds a cache and a queue of pending mutations. On Node.js, `ZdbEmbeddedClient` can open a local data directory in the same process.
 
-- **Documentation**: https://elkyn.github.io/zdb/
-- **Repository**: https://github.com/Elkyn/zdb
-- **Runtime**: Node.js `>= 22.0.0` or modern browsers (ESM)
+## Build from source
 
-## Install
+Use Node.js 22.18 or newer and Blood 0.0.28. Run these commands from the repository root. The native compiler and C toolchain are only required for the local engine and integration tests.
 
-```bash
-npm install @zdb/sdk
+```sh
+scripts/build.sh server
+scripts/build.sh bindings
+cd sdks/typescript
+npm install --no-package-lock
+npm run build -- --require-dts
+npm test
 ```
 
-## Quickstart (Immutable Collection & Document Handles)
+The examples import the JavaScript generated under `sdks/typescript/dist`. Run them from `sdks/typescript`.
 
-`db.collection<T>(path)` returns an immutable handle — every `.where()`, `.orderBy()`, and `.limit()` returns a new handle without mutating the base collection reference, making query branching safe by default.
+## Read and write a record
 
-```ts
-import { ZdbClient } from "@zdb/sdk";
+Start a server using the [quickstart](../../README.md). A protected database needs a token with permission to create and read the task. Use `wss://` for a remote server.
 
-interface Task {
-  title: string;
-  status: "todo" | "done";
-  priority: number;
-}
+```js
+import { HemefoxClient } from "./dist/client.js";
 
-const db = new ZdbClient({
-  url: "ws://127.0.0.1:7654/ws",
-  token: process.env.ZDB_TOKEN,
+const db = new HemefoxClient({
+  url: process.env.HEMEFOX_URL ?? "ws://127.0.0.1:7654/ws",
+  token: process.env.HEMEFOX_TOKEN,
 });
 await db.connect();
-
-const tasks = db.collection<Task>("/tasks");
-
-// Write documents
-await tasks.doc("t1").set({ title: "Ship v0.1", status: "todo", priority: 1 });
-await tasks.doc("t1").patch({ status: "done" });
-
-// Immutable query branching
-const openTasks = tasks.where("status", "==", "todo");
-const urgentOpen = openTasks.where("priority", "<=", 2).orderBy("priority", "asc").limit(20);
-
-const page = await urgentOpen.list();
-console.log(page.data);
-
-// Live filtered subscription
-const unwatch = await openTasks.orderBy("priority", "asc").watch((event) => {
-  if (event.type === "snapshot" && event.snapshot) {
-    console.log("Initial snapshot:", event.snapshot.length);
-  } else if (event.type === "delta") {
-    console.log("Live delta:", event.deltas);
-  }
-});
-
-// Cleanup
-await unwatch();
-await db.close();
+try {
+  const task = db.collection("/tasks").doc("t1");
+  await task.set({ title: "Check the backup", done: false });
+  const result = await task.get();
+  console.log(result);
+} finally {
+  await db.close();
+}
 ```
 
-## Offline-First Usage
+## Subscribe to changes
 
-`OfflineZdbClient` combines a normalized persistent cache, FIFO outbox, and 0 ms optimistic RAM overlay. It uses uniform Firestore-style auto-boundaries by default (even path depth = document record, odd depth `>= 3` = field subpath, partitioned by root segment), matching `zdb-server`.
+With the same connected client, call `watch` and retain the unsubscribe function. Query methods return new handles, so a filter on `open` leaves `tasks` unchanged. Configure an index for `done` if the server requires one.
 
-```ts
-import { OfflineZdbClient } from "@zdb/sdk/offline";
-
-const offline = new OfflineZdbClient({
-  url: "ws://127.0.0.1:7654/ws",
-  token: process.env.ZDB_TOKEN,
-  onConflict: (ctx) => ctx.retryWith({ ...(ctx.serverValue as object), ...(ctx.localValue as object) }),
+```js
+const tasks = db.collection("/tasks");
+const open = tasks.where("done", "==", false);
+const stop = await open.watch((event) => {
+  if (event.type === "snapshot") console.log(event.snapshot);
+  if (event.type === "delta") console.log(event.deltas);
 });
 
-await offline.init();
-
-const tasks = offline.collection<{ title: string; status: string }>("/tasks");
-
-// Works immediately even while offline (queued in durable outbox + applied to local overlay)
-await tasks.doc("t2").set({ title: "Draft release notes", status: "todo" });
-
-// 0 ms synchronous read from the local optimistic overlay
-const local = tasks.where("status", "==", "todo").listSync();
-console.log(local.data);
-
-// Watch local + server state with honest freshness metadata
-const stop = await tasks.watch((env) => {
-  console.log({ source: env.source, pendingWrites: env.pendingWrites, items: env.data });
-});
-
-// Reconnect drains the outbox idempotently and pulls missed partition journal deltas
-const report = await offline.reconnect();
-console.log("Synced events:", report.pulledEventsCount);
-
+// When the view closes
 await stop();
-await offline.close();
 ```
 
-Custom per-tenant sharding or bucketing rules can be passed opt-in via `boundaries`:
+## Resume offline work
 
-```ts
-const offline = new OfflineZdbClient({
-  url: "ws://127.0.0.1:7654/ws",
-  boundaries: [
-    { pattern: "/orgs/$orgId/messages/$messageId", partitionSource: "orgId", bucketVar: "messageId", bucketCount: 8 },
-  ],
+```js
+import { OfflineZdbClient } from "./dist/offline/index.js";
+
+const client = new OfflineZdbClient({
+  url: process.env.HEMEFOX_URL ?? "ws://127.0.0.1:7654/ws",
+  token: process.env.HEMEFOX_TOKEN,
+  maxSyncPullPages: 100,
 });
+await client.init();
+const report = await client.reconnect();
+if (report.incomplete) console.warn("Sync pending", report.failedPaths);
+console.log(client.collection("/tasks").listSync().data);
+await client.close();
 ```
 
-## Node.js Embedded Client (N-API)
+Use a persistent storage adapter if queued writes must survive process exit. The memory adapter lasts for the lifetime of its instance. `listSync()` reads the local view, including pending changes. Check `pendingWrites` and `complete` before treating a result as current.
 
-For zero-network in-process Node.js workloads (CLI tools, local services, tests), use `@zdb/sdk/node-napi` backed by the native Zig `zdb_napi.node` addon (`zig build napi` from the repository root):
+A reconnect resumes from each partition’s saved revision and ordinal. When a page cap or a stalled cursor leaves a backlog, `incomplete` is true and `pulledPartitions` excludes the unfinished partition. Reconnect again to continue.
 
-```ts
-import { ZdbEmbeddedClient } from "@zdb/sdk/node-napi";
+An empty authenticated pull can request a fresh snapshot. The client stages the affected partition’s queries and exact reads before writing them. This emits `onResync` with reason `snapshot_required` and leaves the journal cursor in place. Other partitions continue normally. An epoch change requires rebuilding the whole view. See [change pulls](../../docs/STORAGE.md#resuming-a-change-pull) for the wire contract.
 
-const db = ZdbEmbeddedClient.open("./zdb_data", { allowAnonymous: true });
-await db.doc("/tasks/t1").set({ title: "Embedded task", done: false });
-const rec = db.getDirect("/tasks/t1");
-console.log(rec);
-db.close();
+## Open a local database
+
+```js
+import { ZdbEmbeddedClient } from "./dist/node_napi.js";
+
+const db = ZdbEmbeddedClient.open("./tasks-data");
+try {
+  await db.at("/tasks/t1").set({ title: "Check the backup", done: false });
+  console.log(db.getDirect("/tasks/t1"));
+} finally {
+  db.close();
+}
 ```
 
-## Package Subpaths
+The example uses the default trusted local configuration. For a signed identity, set `allowAnonymous: false`, `jwtHs256Secret`, `jwtIssuer` and `jwtAudience` when opening the database. Call `await db.authenticate(token)` before reading or writing. The client supplies the validated token on each operation. A failed authentication blocks data access until a subsequent authentication succeeds. Keep signing keys on a trusted host.
 
-| Subpath | Description |
-| :--- | :--- |
-| `@zdb/sdk` | `ZdbClient`, query builder/refs, wire helpers, and core types |
-| `@zdb/sdk/types` | Shared types, error codes, tagged values (`zdbRef`, `zdbTimestamp`, `zdbInt64`, `zdbFloat64`) |
-| `@zdb/sdk/wire` | Binary frame & value codec (`encodeValue`, `decodeValue`, `compareValues`, `bucketFnv1a`) |
-| `@zdb/sdk/builder` | Immutable `ZdbCollectionRef` / `ZdbDocRef` and `ZdbBuilder` |
-| `@zdb/sdk/offline` | `OfflineZdbClient`, `BoundaryRegistryTs`, storage adapters, outbox, overlay, WASM bridge |
-| `@zdb/sdk/node-napi` | `ZdbEmbeddedClient` for the native Node-API addon |
-
-## Build & Test
-
-From the repository root (after `zig build server napi wasm`):
-
-```bash
-# Build ESM + declarations into dist/
-npm --prefix sdks/typescript run build
-
-# Run the TypeScript SDK test suite
-node --test sdks/typescript/test/*.test.ts
-
-# Or inside sdks/typescript/
-cd sdks/typescript && npm test
-```
+`pullChanges(partitionId, afterRevision, expectedEpoch?, afterOrdinal?, authCtx?)` returns a bounded page. Use `bigint` for 64-bit positions. Pass the last ordinal alongside the revision if a transaction spans pages. A `snapshotRequired` response needs a fresh authorized view.
 
 ## License
 
-Apache-2.0 — see [LICENSE](./LICENSE).
+[Apache-2.0](../../LICENSE)

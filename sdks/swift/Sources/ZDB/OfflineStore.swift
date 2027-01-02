@@ -989,6 +989,76 @@ public final class OfflineStore: @unchecked Sendable {
         return clearedPaths.sorted()
     }
 
+    // The network phase holds no store lock. Compare this partition again at
+    // publication so a concurrent pull, local read or auth change wins the race.
+    internal struct PartitionRefresh: Sendable {
+        let partitionId: String
+        let epoch: UInt64
+        let securityVersion: UInt64
+        let revision: UInt64?
+        let checkpoint: PartitionJournalCheckpoint?
+        let records: [String: RecordEnvelope]
+    }
+
+    internal func beginPartitionRefresh(_ id: String, expectedGeneration: UInt64) throws -> PartitionRefresh {
+        lock.lock()
+        defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
+        return PartitionRefresh(
+            partitionId: id, epoch: meta.databaseEpoch, securityVersion: meta.securityVersion,
+            revision: meta.partitionRevisions[id], checkpoint: meta.partitionCheckpoints[id],
+            records: records.filter { $0.value.partitionId == id }
+        )
+    }
+
+    internal func commitPartitionRefresh(
+        _ seed: PartitionRefresh,
+        replacements: [String: RecordEnvelope],
+        epoch: UInt64,
+        revision: UInt64,
+        coverage: [(QueryRequest, UInt64)],
+        expectedGeneration: UInt64
+    ) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
+        let id = seed.partitionId
+        guard meta.databaseEpoch == seed.epoch, seed.epoch == 0 || epoch == seed.epoch,
+              meta.securityVersion == seed.securityVersion,
+              meta.partitionRevisions[id] == seed.revision,
+              meta.partitionCheckpoints[id] == seed.checkpoint,
+              records.filter({ $0.value.partitionId == id }) == seed.records,
+              replacements.allSatisfy({ row in
+                  row.value.partitionId == id && row.key == row.value.path &&
+                      (records[row.key] == nil || seed.records[row.key] != nil)
+              }) else {
+            return false
+        }
+
+        let previousRecords = records
+        let previousMeta = meta
+        for path in seed.records.keys { records.removeValue(forKey: path) }
+        meta.databaseEpoch = epoch
+        meta.partitionRevisions[id] = revision
+        meta.partitionCheckpoints[id] = PartitionJournalCheckpoint(revision: revision, ordinal: nil)
+        for record in replacements.values { putEnvelopeLocked(record) }
+        do {
+            try persistLocked()
+        } catch {
+            records = previousRecords
+            meta = previousMeta
+            throw error
+        }
+
+        // Coverage is memory-only. Publish it only after the atomic disk write.
+        completedCoverageKeys = completedCoverageKeys.filter { !$0.value.partitionId.isEmpty && $0.value.partitionId != id }
+        completedCoverageOrder.removeAll { completedCoverageKeys[$0] == nil }
+        for (request, snapshot) in coverage {
+            markCoverageLocked(req: request, snapshotRevision: snapshot, partitionIdHint: id)
+        }
+        return true
+    }
+
     public func setPartitionRevision(
         _ partitionId: String,
         revision: UInt64,
@@ -1350,6 +1420,8 @@ public final class OfflineStore: @unchecked Sendable {
 
     private func applyChangeEventLocked(_ ev: ChangeEvent) {
         let existing = records[ev.recordPath]
+        // A multi-read snapshot resumes at the earliest observation.
+        if let existing, existing.revision > ev.revision { return }
         switch ev.op {
         case .delete:
             let keptGen = max(existing?.generation ?? 1, 1)
@@ -1364,9 +1436,6 @@ public final class OfflineStore: @unchecked Sendable {
         case .viewExit:
             // Record exited a filtered view only; NEVER tombstone/delete in shared offline cache.
             if !ev.afterOrDelta.isAbsent {
-                if let ex = existing, ev.revision < ex.revision {
-                    return
-                }
                 records[ev.recordPath] = RecordEnvelope(
                     partitionId: ev.partitionId,
                     path: ev.recordPath,
@@ -1590,6 +1659,10 @@ public final class OfflineStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try assertGenerationLocked(expectedGeneration)
+        markCoverageLocked(req: req, snapshotRevision: snapshotRevision, partitionIdHint: partitionIdHint)
+    }
+
+    private func markCoverageLocked(req: QueryRequest, snapshotRevision: UInt64, partitionIdHint: String?) {
         guard !req.countOnly && req.limit == nil && req.projection.isEmpty else { return }
         guard let key = canonicalCoverageKey(req) else { return }
         let pid = boundaries.resolveCollectionPartition(req.path) ?? partitionIdHint ?? ""

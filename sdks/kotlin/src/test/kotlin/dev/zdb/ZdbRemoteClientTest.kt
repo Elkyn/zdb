@@ -286,6 +286,11 @@ class ZdbRemoteClientTest {
             assertTrue(pull.hasMore)
             assertEquals(4L, pull.lastOrdinal)
 
+            val blocking: ZdbTransport = client
+            blocking.pullChanges("acme", 1L, expectedEpoch = 72L, afterOrdinal = 6L)
+            assertEquals(72L, server.lastSyncPullReq.get()?.expectedEpoch)
+            assertEquals(6L, server.lastSyncPullReq.get()?.afterOrdinal)
+
             // Typed collection + kotlinx.serialization round-trip
             val posts = client.collection("/orgs/acme/typed_posts", PostModel.serializer())
             val model = PostModel(

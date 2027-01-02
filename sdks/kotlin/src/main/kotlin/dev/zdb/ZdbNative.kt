@@ -15,6 +15,24 @@ object ZdbNative {
     external fun nativeClose(handle: Long)
 
     @JvmStatic
+    external fun nativeValidateAuth(handle: Long, identity: ByteArray): ByteArray
+
+    @JvmStatic
+    external fun nativeMutateAuth(handle: Long, request: ByteArray, identity: ByteArray?): ByteArray
+
+    @JvmStatic
+    external fun nativeQueryAuth(handle: Long, request: ByteArray, identity: ByteArray?): ByteArray
+
+    @JvmStatic
+    external fun nativeExplainAuth(handle: Long, request: ByteArray, identity: ByteArray?): ByteArray
+
+    @JvmStatic
+    external fun nativePullChangesChecked(
+        handle: Long, partitionId: String, afterRev: Long, ordinal: Long,
+        hasEpoch: Boolean, epoch: Long, identity: ByteArray?
+    ): ByteArray
+
+    @JvmStatic
     external fun nativeMutate(handle: Long, wireReq: ByteArray): ByteArray
 
     @JvmStatic

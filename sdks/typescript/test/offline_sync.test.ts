@@ -1701,3 +1701,38 @@ test("LocalCache.applyQueryResponse handles empty exact-read for missing, delete
 
   await reopened.close();
 });
+
+test("Embedded auth validates locally, scopes each query, and locks after a failed switch", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hemefox-identity-"));
+  const engine = ZdbEmbeddedClient.open(dir, { allowAnonymous: false });
+  const alice = JSON.stringify({ uid: "alice", authenticated: true });
+  const bob = JSON.stringify({ uid: "bob", authenticated: true });
+  try {
+    engine.registerIndex({
+      id: 1, name: "notes_by_owner", collectionPattern: "/notes/$id", kind: IndexKind.SCALAR,
+      state: IndexState.READY, fields: [{ name: "owner", direction: "asc" }],
+    });
+    engine.registerPolicy("/notes/$id", {
+      canGet: "record.owner == auth.uid", canList: "record.owner == auth.uid",
+      canCreate: "auth != null && newRecord.owner == auth.uid",
+    });
+    assert.equal((await engine.authenticate(alice)).subject, "alice");
+    await engine.at("/notes/a").set({ owner: "alice" });
+    const list = { path: "/notes" };
+    assert.equal((await engine.executeQuery(list)).items.length, 1);
+    assert.equal((await engine.executeQuery(list, bob)).items.length, 0);
+    const first = engine.pullChanges("notes", (1n << 64n) - 1n);
+    assert.equal(first.events.length, 1);
+    assert.throws(() => engine.pullChanges("notes", 0, first.databaseEpoch + 1n),
+      (e) => e instanceof ZdbError && e.code === ErrorCode.FORCE_RESYNC);
+    await assert.rejects(engine.authenticate("invalid"),
+      (e) => e instanceof ZdbError && e.code === ErrorCode.PERMISSION_DENIED);
+    await assert.rejects(engine.executeQuery(list), (e) => e instanceof ZdbError && e.code === ErrorCode.PERMISSION_DENIED);
+    assert.equal((await engine.authenticate(bob)).subject, "bob");
+    assert.equal((await engine.executeQuery(list)).items.length, 0);
+    assert.equal(engine.pullChanges("notes", 0).snapshotRequired, true);
+  } finally {
+    engine.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

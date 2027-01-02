@@ -1002,6 +1002,65 @@ class OfflineStore(
         cleared
     }
 
+    // Stage network reads outside the lock. Recheck the exact partition at
+    // publication so a concurrent pull, local read or auth change takes priority.
+    internal data class PartitionRefresh(
+        val id: String,
+        val epoch: Long,
+        val securityVersion: Long,
+        val revision: Long?,
+        val checkpoint: PartitionJournalCheckpoint?,
+        val records: Map<String, RecordEnvelope>
+    )
+
+    internal fun beginPartitionRefresh(id: String, expectedGeneration: Long): PartitionRefresh = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
+        PartitionRefresh(
+            id, meta.databaseEpoch, meta.securityVersion, meta.partitionRevisions[id],
+            meta.partitionCheckpoints[id], records.filterValues { it.partitionId == id }
+        )
+    }
+
+    internal fun commitPartitionRefresh(
+        seed: PartitionRefresh,
+        replacements: Map<String, RecordEnvelope>,
+        epoch: Long,
+        revision: Long,
+        coverage: List<Pair<QueryRequest, Long>>,
+        expectedGeneration: Long
+    ): Boolean = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
+        val id = seed.id
+        if (meta.databaseEpoch != seed.epoch || (seed.epoch != 0L && seed.epoch != epoch) ||
+            meta.securityVersion != seed.securityVersion ||
+            meta.partitionRevisions[id] != seed.revision || meta.partitionCheckpoints[id] != seed.checkpoint ||
+            records.filterValues { it.partitionId == id } != seed.records ||
+            replacements.any { (path, row) ->
+                row.partitionId != id || path != row.path || (path in records && path !in seed.records)
+            }
+        ) return@synchronized false
+
+        try {
+            for (path in seed.records.keys) records.remove(path)
+            meta.databaseEpoch = epoch
+            meta.partitionRevisions[id] = revision
+            meta.partitionCheckpoints[id] = PartitionJournalCheckpoint(revision, null)
+            for (row in replacements.values) putEnvelopeLocked(row)
+            saveLocked()
+        } catch (e: Exception) {
+            for (path in replacements.keys) records.remove(path)
+            records.putAll(seed.records)
+            meta.databaseEpoch = seed.epoch
+            if (seed.revision == null) meta.partitionRevisions.remove(id) else meta.partitionRevisions[id] = seed.revision
+            if (seed.checkpoint == null) meta.partitionCheckpoints.remove(id) else meta.partitionCheckpoints[id] = seed.checkpoint
+            throw e
+        }
+        // Coverage is memory-only. Publish it after the atomic disk write.
+        completedCoverageKeys.entries.removeIf { it.value.partitionId.isEmpty() || it.value.partitionId == id }
+        for ((request, snapshot) in coverage) markCoverageLocked(request, snapshot, id)
+        true
+    }
+
     fun setPartitionRevision(
         partitionId: String,
         revision: Long,
@@ -1432,8 +1491,12 @@ class OfflineStore(
         expectedGeneration: Long? = null
     ) = synchronized(lock) {
         assertGenerationLocked(expectedGeneration)
-        if (req.countOnly || req.limit != null || req.projection.isNotEmpty()) return@synchronized
-        val key = canonicalCoverageKey(req) ?: return@synchronized
+        markCoverageLocked(req, snapshotRevision, partitionIdHint)
+    }
+
+    private fun markCoverageLocked(req: QueryRequest, snapshotRevision: Long, partitionIdHint: String?) {
+        if (req.countOnly || req.limit != null || req.projection.isNotEmpty()) return
+        val key = canonicalCoverageKey(req) ?: return
         val pid = boundaries.resolveCollectionPartition(req.path) ?: partitionIdHint.orEmpty()
         if (completedCoverageKeys.containsKey(key)) {
             completedCoverageKeys.remove(key)
@@ -1690,6 +1753,8 @@ class OfflineStore(
 
     private fun applyChangeEventLocked(ev: ChangeEvent) {
         val existing = records[ev.recordPath]
+        // A multi-read snapshot resumes at the earliest observation.
+        if (existing != null && ev.revision < existing.revision) return
         when (ev.op) {
             ChangeOp.DELETE -> {
                 val keptGen = maxOf(existing?.generation ?: 1L, 1L)
@@ -1705,7 +1770,6 @@ class OfflineStore(
             ChangeOp.VIEW_EXIT -> {
                 // Record exited a filtered view only; NEVER tombstone/delete in shared offline cache.
                 if (ev.afterOrDelta !is ZdbValue.Absent) {
-                    if (existing != null && ev.revision < existing.revision) return
                     records[ev.recordPath] = RecordEnvelope(
                         ev.partitionId,
                         ev.recordPath,

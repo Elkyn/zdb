@@ -5726,6 +5726,69 @@ priv fn assert_complete_pages(
     }
 }
 
+test "query: scaled cosine duplicates keep a consistent order across one-row pages" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(51946u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = zdb_core.storage.lsm.LsmEngine.open("cosine_pages", zdb_core.storage.lsm.LsmConfig {})?
+        defer db.close()
+        let members: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let versions: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            db, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), members, versions, zdb_core.model.record.RecordConfig {},
+        )
+        if move members is .Some(m) { m.close() }
+        if move versions is .Some(t) { t.close() }
+        defer pe.close()
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32, name: "direction", collection_pattern: "/docs", kind: .Vector,
+            fields: [zdb_core.model.schema.IndexField { name: "emb", direction: .Asc }].to_vec(),
+            vector_metric: .Cosine, vector_dims: 2u32, vector_m: 8u16, vector_ef_construction: 32u16, state: .Ready,
+        })?
+        for n in [1i64, 2i64, 5i64, 9i64] {
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field {
+                    key: "emb", value: .Array([zdb_core.model.value.Value.Int64(n), .Int64(2i64 * n)].to_vec()),
+                },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "cos", mutation_id: "insert${n}", op: .Set,
+                path: zdb_core.model.path.Path.parse("/docs/v${n}")?, payload: move doc,
+            }, .None)?
+        }
+        let budget = zdb_core.query.budgets.QueryBudget {}
+        let query = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/docs")?,
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "emb", values: [1.0f32, 2.0f32].to_vec(), metric: .Cosine,
+            }),
+            limit: .Some(4u32),
+        }
+        let all = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .None, budget)?)
+        assert all.records.len() == 4u64 && !all.has_more
+        let vi = pe.vector_for("docs")
+        defer vi.close()
+        let ranked = vi.search(1u32, [1.0f32, 2.0f32], 4u64, .None, .Some(4u64))?
+        assert ranked.len() == 4u64
+        query.limit = .Some(1u32)
+        for i in 0u64..4u64 {
+            let page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .None, budget)?)
+            assert page.records.len() == 1u64 && page.vector_distances.len() == 1u64
+            assert page.records[0].path.bytes == all.records[i].path.bytes
+            assert page.records[0].path.bytes == ranked[i].path.bytes
+            assert page.vector_distances[0] == ranked[i].distance
+            assert page.has_more == (i < 3u64)
+            query.page_cursor = move page.page_cursor
+        }
+    }
+}
+
 test "query: exact vector counts and field order beyond the neighbor window, hybrid overlap and budgets" {
     let sim = zdb_core.io.sim_io.SimStorageIo.new(51943u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim.close()

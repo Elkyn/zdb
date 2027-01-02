@@ -808,6 +808,8 @@ export function cloneRecordEnvelope(rec: RecordEnvelope): RecordEnvelope {
 
 export interface QueryCoverageEntry {
   queryKey: string;
+  /** The complete scope to replay after an authorized empty pull. */
+  request?: QueryRequest;
   path: string;
   partitionId: string;
   revision: bigint;
@@ -959,6 +961,19 @@ export function canonicalQueryKey(req: QueryRequest): string {
     countOnly: Boolean(req.countOnly),
   };
   return JSON.stringify(keyObj);
+}
+
+// Bounded scalar query scopes remain replayable across a restart. Ranked
+// results and cross-partition views are refreshed by their live owners.
+function refreshScope(req: QueryRequest): QueryRequest | undefined {
+  if (req.exactGet || req.collectionGroup || req.vector || req.hybrid || req.aggregate || req.geo) return;
+  return { ...req, pageCursor: undefined, includeRefs: undefined };
+}
+
+export interface RefreshedScope {
+  request: QueryRequest;
+  revision: bigint;
+  paths: string[];
 }
 
 export class NormalizedRecordCache {
@@ -1610,6 +1625,7 @@ export class NormalizedRecordCache {
       const qKey = canonicalQueryKey(req);
       const cov: QueryCoverageEntry = {
         queryKey: qKey,
+        request: refreshScope(req),
         path: req.path,
         partitionId: pid,
         revision: resp.snapshotRevision,
@@ -1889,6 +1905,7 @@ export class NormalizedRecordCache {
     const qKey = canonicalQueryKey({ ...req, pageCursor: undefined });
     const cov: QueryCoverageEntry = {
       queryKey: qKey,
+      request: refreshScope(req),
       path: req.path,
       partitionId: pid,
       revision,
@@ -1927,6 +1944,99 @@ export class NormalizedRecordCache {
 
   listCoveredQueries(): QueryCoverageEntry[] {
     return Array.from(this.coverage.values());
+  }
+
+  /**
+   * Stage reads without mutating the cache. The storage adapter has no
+   * cross-key transaction, so keep the journal checkpoint untouched even
+   * after success. A failed write can always be retried from that checkpoint.
+   */
+  preparePartitionRefresh(id: string, gen: number) {
+    this.assertGeneration(gen);
+    const epoch = this.databaseEpoch;
+    const version = this.securityVersion;
+    const checkpoint = this.partitionCheckpoints.get(id);
+    const existing = new Map<string, RecordEnvelope>();
+    for (const row of this.records.values()) {
+      if (row.partitionId === id) existing.set(row.path, row);
+    }
+    const coverage = this.listCoveredQueries().filter((entry) => entry.partitionId === id);
+    const current = () => {
+      this.assertGeneration(gen);
+      if (this.databaseEpoch !== epoch || this.securityVersion !== version ||
+          this.partitionCheckpoints.get(id) !== checkpoint) return false;
+      let count = 0;
+      for (const row of this.records.values()) {
+        if (row.partitionId !== id) continue;
+        if (existing.get(row.path) !== row) return false;
+        count++;
+      }
+      return count === existing.size && coverage.every((c) => this.coverage.get(c.queryKey) === c);
+    };
+    const publish = async (
+      replacements: ReadonlyMap<string, RecordEnvelope>,
+      scopes: readonly RefreshedScope[],
+      snapshotEpoch: bigint,
+    ): Promise<boolean> => {
+      await this.assertStorageOwnership(gen);
+      if (!current() || (epoch !== 0n && epoch !== snapshotEpoch)) return false;
+      const rows = new Map<string, RecordEnvelope>();
+      for (const [path, row] of replacements) {
+        if (row.partitionId !== id || path !== row.path ||
+            (this.records.has(path) && !existing.has(path))) return false;
+        rows.set(path, stripQueryMetadata(row));
+      }
+      for (const [path, old] of existing) {
+        if (!rows.has(path) && !old.deleted) {
+          // An authorized empty get can be masked to revision zero. Never
+          // leave a previously visible row in the cache on that basis.
+          rows.set(path, { ...old, payload: {}, deleted: true });
+        }
+      }
+      const updated = new Map<string, QueryCoverageEntry>();
+      for (const { request, revision, paths } of scopes) {
+        const key = canonicalQueryKey(request);
+        if (!this.coverage.has(key)) continue;
+        updated.set(key, {
+          queryKey: key, request: refreshScope(request), path: request.path, partitionId: id,
+          revision, databaseEpoch: snapshotEpoch, securityVersion: version, complete: true,
+          exactGet: Boolean(request.exactGet), shallow: Boolean(request.shallow), depth: request.depth,
+          recordPaths: paths, updatedAtMs: Date.now(),
+        });
+      }
+
+      // Persist records before any complete coverage claim. Recheck auth
+      // ownership at every await, then swap in the in-memory view together.
+      for (const [path, row] of rows) {
+        if (this.records.get(path) !== existing.get(path)) return false;
+        await this.persistRecord(row, gen);
+      }
+      if (!current()) return false;
+      for (const old of coverage) {
+        const replacement = updated.get(old.queryKey);
+        if (replacement) {
+          await this.persistCoverage(replacement, gen);
+        } else {
+          await this.assertStorageOwnership(gen);
+          await this.storage.delete("queryCoverage", old.queryKey);
+        }
+      }
+      await this.assertStorageOwnership(gen);
+      if (!current()) return false;
+      for (const row of rows.values()) this.records.set(row.path, row);
+      for (const old of coverage) this.coverage.delete(old.queryKey);
+      for (const [key, value] of updated) this.coverage.set(key, value);
+      if (epoch === 0n && snapshotEpoch !== 0n) {
+        this.databaseEpoch = snapshotEpoch;
+        await this.persistMeta(gen);
+      }
+      return true;
+    };
+    return {
+      paths: Array.from(existing.keys()),
+      coverage,
+      publish,
+    };
   }
 
   async resetForEpochChange(newEpoch: bigint, expectedGeneration?: number): Promise<void> {

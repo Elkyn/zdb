@@ -835,6 +835,39 @@ priv fn oversized_frame() -> FrameOutcome {
     }
 }
 
+/// Verify one identity without installing global authentication state.
+/// Operations validate the supplied bytes again, including token expiry.
+pub fn validate_auth_frame(handle: u64, raw: [u8]) -> FrameOutcome needs {
+    std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock
+} {
+    if raw.len() == 0u64 || raw.len() > max_option_bytes { return oversized_frame() }
+    let sh = try { acquire_engine(handle)? } catch {
+        _ => return FrameOutcome {
+            status: .InvalidArgument,
+            frame: encode_err_frame(0u32, .InvalidArgument, "invalid handle", ""),
+        }
+    }
+    defer release_engine(move sh)
+    let parsed: Result<zdb_core.security.jwt.AuthContext, zdb_core.model.record.ErrorCode> =
+        std.sync.Shared.with_mutex(sh) { eng => try { parse_auth_bytes(eng, raw)? } }
+    if move parsed is .Ok(ctx) {
+        if ctx.authenticated && ctx.uid.len() > 0u64 {
+            let payload: Vec<u8> = Vec.new()
+            payload.push(1u8)
+            zdb_core.codec.wire_codec.write_bytes(mut payload, ctx.uid)
+            zdb_core.codec.wire_codec.write_u64_le(mut payload, ctx.security_version)
+            return FrameOutcome {
+                status: .Ok,
+                frame: .Some(zdb_core.codec.wire_codec.encode_frame(.AuthResp, 0u16, 0u32, payload.view_of())),
+            }
+        }
+    }
+    FrameOutcome {
+        status: .PermissionDenied,
+        frame: encode_err_frame(0u32, .PermissionDenied, "authentication failed", ""),
+    }
+}
+
 pub fn execute_mutate_with_auth(
     handle_raw: u64,
     wire_req: [u8],
@@ -2019,6 +2052,7 @@ pub fn pull_changes_with_auth(
     after_rev: u64,
     auth_raw: Option<[u8]>,
     after_ordinal: Option<u32> = .None,
+    expected_epoch: Option<u64> = .None,
 ) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     if partition_id.len() == 0u64 {
         return FrameOutcome {
@@ -2047,6 +2081,16 @@ pub fn pull_changes_with_auth(
     defer eng.close()
     let auth_opt = eng.auth
 
+    // Authenticate before comparing the epoch. Check the epoch before
+    // retention so an old database cursor cannot mask a restore.
+    if expected_epoch is .Some(epoch) {
+        if eng.pe.database_epoch() != epoch {
+            return FrameOutcome {
+                status: .ForceResync,
+                frame: encode_err_frame(0u32, .ForceResync, "database_epoch changed", ""),
+            }
+        }
+    }
     let response: Result<zdb_core.partition.change_journal.PullPage, zdb_core.partition.change_journal.JournalError> = try {
         zdb_core.partition.change_journal.ChangeJournal.pull_page(
             eng.pe, partition_id, after_rev, after_ordinal, auth_opt,
@@ -2241,6 +2285,36 @@ pub fn zdb_close(handle: Option<std.ffi.MutPtr<u8>>) {
     provide { std.sys.SystemFs, zdb_core_posix.posix_io.PosixStorageLayer(move io), zdb_core_posix.checksum.Intrinsics,
         zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums } {
         release_engine(move inner)
+    }
+}
+
+@export("zdb_validate_auth")
+pub fn zdb_validate_auth(
+    handle: Option<std.ffi.MutPtr<u8>>,
+    auth_ctx: Option<std.ffi.Ptr<u8>>,
+    auth_len: std.ffi.CSize,
+    out: Option<std.ffi.MutPtr<ZdbBuffer>>,
+) -> i32 {
+    let dest = out ?? { return status_int(.InvalidArgument) }
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
+        dest.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        let h = handle ?? { return status_int(.InvalidArgument) }
+        let ptr = auth_ctx ?? { return status_int(.InvalidArgument) }
+        let len = auth_len.to_u64()
+        if len == 0u64 || len > max_option_bytes { return status_int(.InvalidArgument) }
+        let raw = read_ptr_bytes(ptr, len)
+        let io = acquire_posix_handle(h.raw()) ?? { return status_int(.InvalidArgument) }
+        let result = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move io), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            validate_auth_frame(h.raw(), raw.view_of())
+        }
+        if result.frame is .Some(frame) {
+            if !write_zdb_buffer(dest, frame.view_of()) { return status_int(.InternalError) }
+        }
+        status_int(result.status)
     }
 }
 
@@ -2634,11 +2708,29 @@ pub fn zdb_pull_changes_cursor(
     auth_len: std.ffi.CSize,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
+    zdb_pull_changes_checked(handle, partition_id, after_rev, after_ordinal, .None, auth_ctx_or_null, auth_len, out)
+}
+
+@export("zdb_pull_changes_checked")
+pub fn zdb_pull_changes_checked(
+    handle: Option<std.ffi.MutPtr<u8>>,
+    partition_id: Option<std.ffi.CStr>,
+    after_rev: u64,
+    after_ordinal: u32,
+    epoch_or_null: Option<std.ffi.Ptr<u64>>,
+    auth_ctx_or_null: Option<std.ffi.Ptr<u8>>,
+    auth_len: std.ffi.CSize,
+    out: Option<std.ffi.MutPtr<ZdbBuffer>>,
+) -> i32 {
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
+        let expected_epoch: Option<u64> = match epoch_or_null {
+            .Some(p) => .Some(p.read_at(0u64)),
+            .None => .None,
+        }
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
         let h = match handle {
             .Some(p) => p,
@@ -2679,7 +2771,7 @@ pub fn zdb_pull_changes_cursor(
             zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
-            pull_changes_with_auth(h.raw(), pid_str, after_rev, auth, .Some(after_ordinal))
+            pull_changes_with_auth(h.raw(), pid_str, after_rev, auth, .Some(after_ordinal), expected_epoch)
         }
         if outcome.frame is .Some(frame) {
             if !write_zdb_buffer(out_buf, frame.view_of()) {

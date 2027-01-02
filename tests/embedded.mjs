@@ -40,6 +40,10 @@ function checkPaging(dir) {
     commit(1, "notes", 21, 204800, "reader");
     const first = bindings.pullChanges(h, "notes", 0);
     assert.equal(first[3], 15);
+    const epoch = first.readBigUInt64LE(16);
+    assert.deepEqual(bindings.pullChanges(h, "notes", (1n << 64n) - 1n, null, 7, epoch), first);
+    const stale = bindings.pullChanges(h, "notes", 0n, null, undefined, epoch + 1n);
+    assert.equal(stale.readUInt16LE(16), 15);
     assert.equal(first.readUInt32LE(48), 20);
     assert.equal(first.at(-5), 1);
     assert.equal(first.readUInt32LE(first.length - 4), 19);
@@ -89,6 +93,10 @@ try {
   const secured = bindings.open(dir, '{"allow_anonymous":false}');
   try {
     const auth = Buffer.from('{"uid":"reader","authenticated":true}');
+    const validated = bindings.validateAuth(secured, auth);
+    assert.equal(validated[3], 2);
+    assert.equal(validated[16], 1);
+    assert.equal(bindings.validateAuth(secured, '{"uid":"reader","authenticated":false}').readUInt16LE(16), 13);
     const denied = bindings.pullChanges(secured, "tenant", 0);
     const allowed = bindings.pullChanges(secured, "tenant", 0n, auth);
     assert.ok(Buffer.isBuffer(allowed) && allowed.length > 16);
@@ -109,6 +117,7 @@ try {
     for (const bad of [-1, 1.5, NaN, Infinity, -Infinity, 2 ** 53, -1n, 1n << 64n]) {
       assert.throws(() => bindings.pullChanges(first, "tenant", bad), invalidArgument);
       assert.throws(() => bindings.pullChanges(first, "tenant", 0, null, bad), invalidArgument);
+      assert.throws(() => bindings.pullChanges(first, "tenant", 0, null, null, bad), invalidArgument);
       assert.throws(() => bindings.bucketFnv1a("name", bad), invalidArgument);
     }
     assert.throws(() => bindings.bucketFnv1a("id", 2 ** 32), invalidArgument);

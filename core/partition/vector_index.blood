@@ -98,47 +98,44 @@ pub fn l2_squared_simd(a: [f32], b: [f32]) -> f32 {
     sum
 }
 
-pub fn normalize_into(src: [f32], mut dst: Vec<f32>) -> bool {
-    let n = src.len
-    if n == 0u64 {
-        return false
+// Use exactly the same f32 normalization for the index, scan and cursor.
+// The squared norm already rejects nonfinite input via the SIMD reduction.
+priv fn inverse_norm(src: [f32]) -> Option<f32> {
+    let squared = dot_simd(src, src)
+    if !std.f32.is_finite(squared) || squared <= 0.0f32 { return .None }
+    let inverse = 1.0f32 / std.f32.sqrt(squared)
+    if !std.f32.is_finite(inverse) { return .None }
+    .Some(inverse)
+}
+
+priv fn scale_vector(mut data: Vec<f32>, scale: f32) {
+    let n = data.len()
+    let v_scale = std.simd.f32x8.splat(scale)
+    let slice = data.slice_mut(0u64, n)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let values = std.simd.f32x8.load_slice(slice, i)
+        let scaled = std.simd.f32x8.mul(values, v_scale)
+        std.simd.f32x8.store_slice(scaled, mut slice, i)
+        i = i + 8u64
     }
-    let i: u64 = 0u64
     while i < n {
-        if !std.f32.is_finite(src[i]) {
-            return false
-        }
+        slice[i] = slice[i] * scale
         i = i + 1u64
     }
-    let norm_sq = dot_simd(src, src)
-    if !std.f32.is_finite(norm_sq) || norm_sq <= 0.0f32 {
-        return false
-    }
-    let inv_norm = 1.0f32 / std.f32.sqrt(norm_sq)
-    if !std.f32.is_finite(inv_norm) {
-        return false
-    }
+}
 
+pub fn normalize_owned(mut data: Vec<f32>) -> bool {
+    let .Some(inverse) = inverse_norm(data.view_of()) else { return false }
+    scale_vector(mut data, inverse)
+    true
+}
+
+pub fn normalize_into(src: [f32], mut dst: Vec<f32>) -> bool {
+    let .Some(inverse) = inverse_norm(src) else { return false }
     dst.clear()
-    let k: u64 = 0u64
-    while k < n {
-        dst.push(0.0f32)
-        k = k + 1u64
-    }
-
-    let v_scale = std.simd.f32x8.splat(inv_norm)
-    let out_slice = dst.slice_mut(0u64, n)
-    let j: u64 = 0u64
-    while j + 8u64 <= n {
-        let va = std.simd.f32x8.load_slice(src, j)
-        let scaled = std.simd.f32x8.mul(va, v_scale)
-        std.simd.f32x8.store_slice(scaled, mut out_slice, j)
-        j = j + 8u64
-    }
-    while j < n {
-        out_slice[j] = src[j] * inv_norm
-        j = j + 1u64
-    }
+    for v in src { dst.push(v) }
+    scale_vector(mut dst, inverse)
     true
 }
 
@@ -162,20 +159,11 @@ pub fn compute_raw_distance(
     a: [f32],
     b: [f32],
 ) -> f32 {
-    match metric {
-        .Cosine => {
-            let na = dot_simd(a, a)
-            let nb = dot_simd(b, b)
-            if na <= 0.0f32 || nb <= 0.0f32 {
-                return 1.0f32
-            }
-            let cos_sim = dot_simd(a, b) / (std.f32.sqrt(na) * std.f32.sqrt(nb))
-            let d = 1.0f32 - cos_sim
-            if d < 0.0f32 { 0.0f32 } else { d }
-        }
-        .L2 => l2_squared_simd(a, b),
-        .Dot => -dot_simd(a, b),
-    }
+    if metric != .Cosine { return compute_prepared_distance(metric, a, b) }
+    let left = a.to_vec()
+    let right = b.to_vec()
+    if !normalize_owned(mut left) || !normalize_owned(mut right) { return 1.0f32 }
+    compute_prepared_distance(metric, left.view_of(), right.view_of())
 }
 
 pub fn extract_vector_from_value(
@@ -381,7 +369,7 @@ priv fn sample_level(g: HnswGraph, path: zdb_core.model.path.Path) -> u8 {
     }
 }
 
-priv fn prepare_vector(
+pub fn prepare_vector(
     metric: zdb_core.model.schema.VectorMetric,
     dims: u32,
     raw: [f32],

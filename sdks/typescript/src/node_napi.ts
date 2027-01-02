@@ -10,6 +10,7 @@ import {
   IndexKind,
   IndexState,
   VectorMetric,
+  type AuthResp,
   type EnsureIndexInput,
   type ExplainReport,
   type GeoCurveInput,
@@ -26,6 +27,7 @@ import {
 } from "./types.ts";
 import {
   MsgType,
+  decodeAuthResp,
   decodeExplainResp,
   decodeMutationReceipt,
   decodeQueryResp,
@@ -45,13 +47,14 @@ export interface NativeNapiAddon {
   abiVersion(): number;
   open(dataDir: string, configJson?: string): unknown;
   close(handle: unknown): void;
+  validateAuth(handle: unknown, authCtx: string | Buffer): Buffer;
   mutate(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
   query(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
   explain(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
   get(handle: unknown, path: string, authCtx?: string | Buffer): Buffer;
   registerIndex(handle: unknown, defJsonOrBuffer: string | Buffer): number;
   registerPolicy(handle: unknown, pattern: string, rulesJson: string): number;
-  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number): Buffer;
+  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number, expectedEpoch?: bigint): Buffer;
   statsJson(handle: unknown): string;
   valueCompare(aBuf: Buffer, bBuf: Buffer): number;
   bucketFnv1a(id: string | Buffer, n: number): number;
@@ -114,6 +117,8 @@ export class ZdbEmbeddedClient implements ZdbTransport {
   readonly defaultClientId: string;
   private nextReqId = 1;
   private nextMutSeq = 1;
+  private identity?: string;
+  private authFailed = false;
 
   private constructor(addon: NativeNapiAddon, handle: unknown, clientId: string) {
     this.addon = addon;
@@ -161,7 +166,26 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     if (this.handle !== null) {
       this.addon.close(this.handle);
       this.handle = null;
+      this.identity = undefined;
     }
+  }
+
+  async authenticate(token: string): Promise<AuthResp> {
+    this.identity = undefined;
+    this.authFailed = true;
+    const raw = this.addon.validateAuth(this.ensureOpen(), token);
+    const auth = parseResponseFrame(raw, MsgType.AUTH_RESP, decodeAuthResp);
+    if (!auth.authenticated) throw new ZdbError(ErrorCode.PERMISSION_DENIED, "Authentication failed");
+    this.identity = token;
+    this.authFailed = false;
+    return auth;
+  }
+
+  private operationIdentity(explicit?: string | Buffer): string | Buffer | undefined {
+    if (this.authFailed || (explicit !== undefined && explicit.length === 0)) {
+      throw new ZdbError(ErrorCode.PERMISSION_DENIED, "A valid identity is required");
+    }
+    return explicit ?? this.identity;
   }
 
   nextMutationId(): string {
@@ -192,7 +216,7 @@ export class ZdbEmbeddedClient implements ZdbTransport {
   getDirect(docPath: string, authCtx?: string | Uint8Array): ZdbValue {
     const h = this.ensureOpen();
     const authArg = authCtx === undefined ? undefined : typeof authCtx === "string" ? authCtx : Buffer.from(authCtx);
-    const buf = this.addon.get(h, docPath, authArg);
+    const buf = this.addon.get(h, docPath, this.operationIdentity(authArg));
     return decodeValue(buf);
   }
 
@@ -258,7 +282,7 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const after = syncCursorValue(afterRevision);
     const epoch = expectedEpoch === undefined ? undefined : syncCursorValue(expectedEpoch);
     validateSyncOrdinal(afterOrdinal);
-    const bytes = this.addon.pullChanges(h, partitionId, after, authCtx, afterOrdinal);
+    const bytes = this.addon.pullChanges(h, partitionId, after, this.operationIdentity(authCtx), afterOrdinal, epoch);
     const page = parseResponseFrame(bytes, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
     if (epoch !== undefined && page.databaseEpoch !== epoch) {
       throw new ZdbError(ErrorCode.FORCE_RESYNC, "Database epoch changed");
@@ -275,7 +299,7 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeQueryReq(reqId, req));
-    const respBuf = this.addon.query(h, reqBuf, authCtx);
+    const respBuf = this.addon.query(h, reqBuf, this.operationIdentity(authCtx));
     return parseResponseFrame(respBuf, MsgType.QUERY_RESP, decodeQueryResp);
   }
 
@@ -283,7 +307,7 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeExplainReq(reqId, req));
-    const respBuf = this.addon.explain(h, reqBuf, authCtx);
+    const respBuf = this.addon.explain(h, reqBuf, this.operationIdentity(authCtx));
     return parseResponseFrame(respBuf, MsgType.EXPLAIN_RESP, decodeExplainResp);
   }
 
@@ -291,7 +315,7 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeMutateReq(reqId, env));
-    const respBuf = this.addon.mutate(h, reqBuf, authCtx);
+    const respBuf = this.addon.mutate(h, reqBuf, this.operationIdentity(authCtx));
     return parseResponseFrame(respBuf, MsgType.MUTATE_RESP, decodeMutationReceipt);
   }
 
@@ -299,7 +323,7 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeTxReq(reqId, tx));
-    const respBuf = this.addon.mutate(h, reqBuf, authCtx);
+    const respBuf = this.addon.mutate(h, reqBuf, this.operationIdentity(authCtx));
     return parseResponseFrame(respBuf, MsgType.TX_RESP, decodeMutationReceipt);
   }
 }

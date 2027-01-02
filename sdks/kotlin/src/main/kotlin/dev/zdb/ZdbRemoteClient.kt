@@ -1066,6 +1066,9 @@ class ZdbRemoteClient(
         runBlocking { syncPull(partitionId, afterRevision) }
     override fun pullChanges(partitionId: String, afterRevision: Long, afterOrdinal: Long?): SyncPullResp =
         runBlocking { syncPull(partitionId, afterRevision, afterOrdinal = afterOrdinal) }
+    override fun pullChanges(
+        partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?
+    ): SyncPullResp = runBlocking { syncPull(partitionId, afterRevision, expectedEpoch, afterOrdinal) }
 }
 
 private suspend fun <T> CompletableFuture<T>.awaitFuture(): T = suspendCancellableCoroutine { cont ->

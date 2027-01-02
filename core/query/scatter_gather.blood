@@ -575,6 +575,13 @@ priv fn target_cursor_set(
             }
         } else { true }
         if direct {
+            // A direct cursor still belongs to this engine if revocation
+            // now makes the collection infeasible. Validate its versions
+            // before consulting the set of discoverable partitions.
+            if ast.page_cursor is .Some(pc) && pc.query_hash == query_hash {
+                if pc.database_epoch != epoch { fail zdb_core.query.executor.QueryError.StaleCursorEpoch }
+                if pc.security_version != security { fail zdb_core.query.executor.QueryError.StaleCursorSecurity }
+            }
             // Never discover hidden partitions just to validate a cursor.
             let allowed = match auth {
                 .Some(ctx) => targets[0].engine.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx),
@@ -1527,6 +1534,26 @@ test "explicit target identity and policy updates invalidate obsolete cursors" {
         let q = zdb_core.codec.wire_payloads.QueryAst {
             collection_path: zdb_core.model.path.Path.parse("/orgs/a/items")?, limit: .Some(1u32),
         }
+        // One nonempty target and one empty target. Both the local
+        // unindexed threshold and the shared scan cap end at the first row.
+        let pair: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move pair)
+        std.Vec.push_linear(mut pair, single[0].share())
+        std.Vec.push_linear(mut pair, PartitionTarget.new("orgs", pe_b.share()))
+        let filtered = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/a/items")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "rank", op: .Ge, value: .Int64(0) }],
+        }
+        let cap = zdb_core.query.budgets.QueryBudget {
+            max_partitions: 2u32, allow_fallback_scan: true,
+            max_total_scan_records: 1u64, unindexed_scan_threshold: 1u64,
+        }
+        for mode in [ExecutionMode.Sequential, ExecutionMode.Parallel] {
+            let trial = ScatterGatherExecutor.execute_targets(pair.view_of(), filtered, .None, cap, mode)?
+            let .Rejected(detail) = move trial else { assert false; return }
+            assert detail.code == .IndexRequired
+        }
+
         let .Ok(first) = ScatterGatherExecutor.execute_targets(single.view_of(), q, .None, budget, .Sequential)?
             else { assert false; return }
         assert first.has_more
@@ -1710,6 +1737,10 @@ test "scatter_gather_collection_group_across_partitions" {
         pc.security_version = pc.security_version + 1u64
         ast_cg.page_cursor = .Some(move pc)
         assert (try { zdb_core.query.executor.Executor.execute(pe_a, ast_cg, auth, budget)? }) is .Err(.StaleCursorSecurity)
+        let direct: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move direct)
+        std.Vec.push_linear(mut direct, targets[0].share())
+        assert (try { ScatterGatherExecutor.execute_targets(direct.view_of(), ast_cg, auth, budget, .Sequential)? }) is .Err(.StaleCursorSecurity)
     }
 }
 

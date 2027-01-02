@@ -1,32 +1,42 @@
 namespace zdb_core.storage.engine_lock
 
-// ============================================================================
-// EngineRwLock (Shared Readers / Exclusive Drained Writers, Zero Mutex Across Waits)
-// ============================================================================
-
+// One shared notification per contended lock. Readers and writers
+// recheck the atomic counts after every wake or timeout.
 priv const rw_writer_active: u64 = 0x8000_0000_0000_0000u64
 priv const rw_writer_waiting: u64 = 0x4000_0000_0000_0000u64
 priv const rw_reader_mask: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
 
 priv struct EngineRwState {
     writers_waiting: u32 = 0u32,
-    waiters: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    signal: Option<std.sync.Shared<std.sync.WaitFlag>> = .None,
+}
+
+priv fn release_signal(move wf: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+priv fn signal_waiters(move signal: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    if move signal is .Some(wf) {
+        std.sync.Shared.with(wf) { f => f.notify_all() }
+        release_signal(move wf)
+    }
 }
 
 priv fn release_engine_rw_state(move st: EngineRwState) {
-    let EngineRwState { waiters, .. } = move st
-    for wf in move waiters {
-        std.sync.Shared.with(wf) { f => f.notify_all() }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-    }
+    let EngineRwState { signal, .. } = move st
+    signal_waiters(move signal)
 }
 
 priv fn notify_rw_waiters(mut st: EngineRwState) {
-    let drained = std.mem.take(mut st.waiters)
-    for wf in move drained {
-        std.sync.Shared.with(wf) { f => f.notify_all() }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-    }
+    signal_waiters(std.mem.replace(mut st.signal, .None))
+}
+
+priv fn current_signal(mut st: EngineRwState) -> std.sync.Shared<std.sync.WaitFlag> {
+    if st.signal is .Some(wf) { return wf.share() }
+    let next = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let old = std.mem.replace(mut st.signal, .Some(next.share()))
+    if move old is .Some(prev) { release_signal(move prev) }
+    move next
 }
 
 pub linear struct EngineRwLock {
@@ -37,7 +47,7 @@ pub linear struct EngineRwLock {
 pub fn EngineRwLock.new() -> EngineRwLock {
     EngineRwLock {
         counts: std.sync.Shared.new_atomic(0u64),
-        state: std.sync.Shared.new_mutex(EngineRwState { waiters: Vec.new() }),
+        state: std.sync.Shared.new_mutex(EngineRwState {}),
     }
 }
 
@@ -60,6 +70,20 @@ pub fn EngineRwLock.writer_active(l: EngineRwLock) -> bool {
 
 pub fn EngineRwLock.writer_waiting(l: EngineRwLock) -> bool {
     std.sync.Shared.with(l.counts) { a => (a.load(.Acquire) & rw_writer_waiting) != 0u64 }
+}
+
+priv fn wait_for_change(l: EngineRwLock, blocked_mask: u64) {
+    // Recheck under the same mutex used to detach and notify the signal.
+    // Retrying after a timeout shares that signal, so there is no growing
+    // list of stale waiters even during a long storage barrier.
+    let pending: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        let cur = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
+        if (cur & blocked_mask) == 0u64 { .None } else { .Some(current_signal(mut st)) }
+    }
+    if move pending is .Some(wf) {
+        let _ = std.sync.Shared.with(wf) { f => f.wait_timeout(10_000_000u64) }
+        release_signal(move wf)
+    }
 }
 
 pub fn EngineRwLock.lock_shared(l: EngineRwLock) {
@@ -88,25 +112,7 @@ pub fn EngineRwLock.lock_shared(l: EngineRwLock) {
             if ok { return }
             continue
         }
-        let wf = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let acquired = std.sync.Shared.with_mutex(l.state) { mut st =>
-            let cur2 = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
-            if (cur2 & (rw_writer_active | rw_writer_waiting)) == 0u64 {
-                std.sync.Shared.with(l.counts) { a =>
-                    let (_, swapped) = a.compare_exchange(cur2, cur2 + 1u64, .AcqRel, .Acquire)
-                    swapped
-                }
-            } else {
-                st.waiters.push(std.sync.Shared.share(wf))
-                false
-            }
-        }
-        if acquired {
-            std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-            return
-        }
-        let _ = std.sync.Shared.with(wf) { f => f.wait_timeout(10_000_000u64) }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+        wait_for_change(l, rw_writer_active | rw_writer_waiting)
     }
 }
 
@@ -144,20 +150,7 @@ pub fn EngineRwLock.lock_exclusive_drained(l: EngineRwLock, lsm: zdb_core.storag
             }
             continue
         }
-        let wf = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let need_wait = std.sync.Shared.with_mutex(l.state) { mut st =>
-            let cur2 = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
-            if (cur2 & (rw_writer_active | rw_reader_mask)) == 0u64 {
-                false
-            } else {
-                st.waiters.push(std.sync.Shared.share(wf))
-                true
-            }
-        }
-        if need_wait {
-            let _ = std.sync.Shared.with(wf) { f => f.wait_timeout(10_000_000u64) }
-        }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+        wait_for_change(l, rw_writer_active | rw_reader_mask)
     }
 }
 
@@ -166,4 +159,24 @@ pub fn EngineRwLock.unlock_exclusive(l: EngineRwLock) {
     std.sync.Shared.with_mutex(l.state) { mut st =>
         notify_rw_waiters(mut st)
     }
+}
+
+test "engine lock shares one notification across timed retries and releases it on handoff" {
+    let gate = EngineRwLock.new()
+    defer gate.close()
+    let saved = std.sync.Shared.with_mutex(gate.state) { mut st => current_signal(mut st) }
+    defer release_signal(move saved)
+    for _ in 0u64..64u64 {
+        let retry = std.sync.Shared.with_mutex(gate.state) { mut st => current_signal(mut st) }
+        let _ = std.sync.Shared.with(retry) { f => f.wait_timeout(1000u64) }
+        release_signal(move retry)
+    }
+    std.sync.Shared.with_mutex(gate.state) { mut st =>
+        assert st.signal is .Some(_)
+        notify_rw_waiters(mut st)
+        assert st.signal is .None
+    }
+    assert std.sync.Shared.with(saved) { f => f.wait_timeout(1000000u64) }
+    gate.lock_shared()
+    gate.unlock_shared()
 }

@@ -50,6 +50,7 @@ import {
   type BoundaryRuleDef,
   type PartitionJournalCheckpoint,
   type QueryCoverageEntry,
+  type RefreshedScope,
 } from "./cache.ts";
 import {
   MemoryPersistenceAdapter,
@@ -94,7 +95,7 @@ function assertOnlinePageCursorAllowed(req: QueryRequest): void {
 export interface OfflineTransport extends ZdbTransport {
   readonly url?: string;
   connect?(): Promise<void>;
-  close?(): Promise<void>;
+  close?(): Promise<void> | void;
   authenticate?(token: string): Promise<AuthResp>;
   getLastAuthResp?(): AuthResp | null;
   pullChanges?(
@@ -112,7 +113,7 @@ export interface OfflineRejectionEvent {
 }
 
 export interface OfflineResyncEvent {
-  reason: "cursor_expired" | "epoch_changed" | "force_resync" | "subscription_resync";
+  reason: "cursor_expired" | "epoch_changed" | "force_resync" | "subscription_resync" | "snapshot_required";
   partitionId?: string;
   newDatabaseEpoch: bigint;
   resyncedRecordsCount: number;
@@ -1573,6 +1574,7 @@ export class OfflineZdbClient implements ZdbTransport {
     let pulledEventsCount = 0;
     let failedResyncPaths: string[] = [];
     let resyncIncomplete = false;
+    let refreshedPartition = false;
     const pulledPartitions = new Set<string>();
 
     if (transport.pullChanges) {
@@ -1585,9 +1587,25 @@ export class OfflineZdbClient implements ZdbTransport {
 
         try {
           const loopRes = await this.pullPartitionLoop(pid, startCp, expectedEpoch, session, pullFn);
-          pulledPartitions.add(pid);
           pulledEventsCount += loopRes.eventsCount;
-          if (loopRes.epochReset) {
+          if (loopRes.outcome === "complete") {
+            pulledPartitions.add(pid);
+          } else if (loopRes.outcome === "incomplete") {
+            resyncIncomplete = true;
+          } else if (loopRes.outcome === "snapshot_required") {
+            const result = await this.refreshMaskedPartition(pid, loopRes.newEpoch, session);
+            this.assertSessionCurrent(session, "reconnect partition refresh");
+            refreshedPartition = true;
+            if (result.incomplete) {
+              resyncIncomplete = true;
+              failedResyncPaths.push(...result.failedPaths);
+            } else {
+              pulledPartitions.add(pid);
+            }
+            this.onResync?.({
+              reason: "snapshot_required", partitionId: pid, newDatabaseEpoch: loopRes.newEpoch, ...result,
+            });
+          } else {
             epochReset = true;
             resyncReason = "epoch_changed";
             resyncPartitionId = pid;
@@ -1687,7 +1705,11 @@ export class OfflineZdbClient implements ZdbTransport {
           const expectedEpoch = detectedNewEpoch > 0n ? detectedNewEpoch : undefined;
           try {
             const loopRes = await this.pullPartitionLoop(pid, snapCp, expectedEpoch, session, pullFn, true);
-            pulledPartitions.add(pid);
+            if (loopRes.outcome === "complete") {
+              pulledPartitions.add(pid);
+            } else {
+              resyncIncomplete = true;
+            }
             pulledEventsCount += loopRes.eventsCount;
             if (detectedNewEpoch === 0n && this.cache.getDatabaseEpoch() > 0n) {
               detectedNewEpoch = this.cache.getDatabaseEpoch();
@@ -1709,7 +1731,7 @@ export class OfflineZdbClient implements ZdbTransport {
         if (this.pendingResyncPaths.size > 0) {
           const retryRes = await this.retryPendingResyncPaths(session);
           this.assertSessionCurrent(session, "reconnect pending resync retry");
-          failedResyncPaths = retryRes.failedDescendantPaths;
+          failedResyncPaths.push(...retryRes.failedDescendantPaths);
           if (retryRes.incomplete) resyncIncomplete = true;
         }
         // Re-attach any WebSocket subscriptions that were paused while offline
@@ -1775,7 +1797,7 @@ export class OfflineZdbClient implements ZdbTransport {
       pulledPartitions: Array.from(pulledPartitions),
       pulledEventsCount,
       epochReset,
-      resynced: epochReset,
+      resynced: epochReset || refreshedPartition,
       incomplete: resyncIncomplete || failedResyncPaths.length > 0,
       failedPaths: failedResyncPaths,
       newDatabaseEpoch: this.cache.getDatabaseEpoch(),
@@ -1790,11 +1812,16 @@ export class OfflineZdbClient implements ZdbTransport {
     session: CapturedOfflineSession,
     pullFn: NonNullable<OfflineTransport["pullChanges"]>,
     afterSnapshot = false,
-  ): Promise<{ eventsCount: number; epochReset: boolean; newEpoch: bigint; pages: number }> {
+  ): Promise<{
+    eventsCount: number;
+    outcome: "complete" | "incomplete" | "epoch_changed" | "snapshot_required";
+    newEpoch: bigint;
+  }> {
     let curRev = startCheckpoint.revision;
     let curOrdinal: number | undefined = startCheckpoint.ordinal ?? undefined;
     let eventsCount = 0;
     let pages = 0;
+    let complete = false;
 
     while (pages < this.maxSyncPullPages) {
       pages += 1;
@@ -1806,18 +1833,19 @@ export class OfflineZdbClient implements ZdbTransport {
       if (prevEpoch !== 0n && pullResp.databaseEpoch !== prevEpoch) {
         return {
           eventsCount,
-          epochReset: true,
+          outcome: "epoch_changed",
           newEpoch: pullResp.databaseEpoch,
-          pages,
         };
       }
 
       if (pullResp.snapshotRequired) {
-        // An empty restricted pull never acknowledges a revision. The
-        // authorized snapshot is sufficient for this reconnect. Preserve
-        // its checkpoint on the single follow-up pull.
-        if (afterSnapshot) break;
-        throw new ZdbError(ErrorCode.FORCE_RESYNC, "Refresh the authorized snapshot");
+        // A follow-up pull after a full reset can be masked again. The
+        // snapshot has already established the current authorized view.
+        return {
+          eventsCount,
+          outcome: afterSnapshot ? "complete" : "snapshot_required",
+          newEpoch: pullResp.databaseEpoch,
+        };
       }
 
       for (const ev of pullResp.events) {
@@ -1834,14 +1862,14 @@ export class OfflineZdbClient implements ZdbTransport {
       if (pageRes.epochReset) {
         return {
           eventsCount,
-          epochReset: true,
+          outcome: "epoch_changed",
           newEpoch: pullResp.databaseEpoch,
-          pages,
         };
       }
       eventsCount += pullResp.events.length;
 
       if (!pullResp.hasMore) {
+        complete = true;
         break;
       }
 
@@ -1849,7 +1877,8 @@ export class OfflineZdbClient implements ZdbTransport {
       const nextOrd = pageRes.nextCheckpoint.ordinal ?? undefined;
 
       // Safety progress guard against buggy servers returning hasMore=true without advancing cursor
-      if (nextRev === curRev && nextOrd === curOrdinal && pullResp.events.length === 0) {
+      if (nextRev < curRev ||
+          (nextRev === curRev && (nextOrd ?? 0xffffffff) <= (curOrdinal ?? 0xffffffff))) {
         break;
       }
       curRev = nextRev;
@@ -1858,9 +1887,8 @@ export class OfflineZdbClient implements ZdbTransport {
 
     return {
       eventsCount,
-      epochReset: false,
+      outcome: complete ? "complete" : "incomplete",
       newEpoch: this.cache.getDatabaseEpoch(),
-      pages,
     };
   }
 
@@ -2045,6 +2073,103 @@ export class OfflineZdbClient implements ZdbTransport {
     if (res && res.boundaryPath === ev.recordPath) {
       await this.outbox.acknowledge(ev.mutationId, session?.outboxGeneration);
     }
+  }
+
+  /** Refresh only the affected partition. An empty restricted pull is
+   * indistinguishable from an idle journal, even for a healthy connection. */
+  private async refreshMaskedPartition(
+    id: string,
+    epoch: bigint,
+    session: CapturedOfflineSession,
+  ): Promise<{ resyncedRecordsCount: number; incomplete: boolean; failedPaths: string[] }> {
+    const seed = this.cache.preparePartitionRefresh(id, session.authGeneration);
+    const paths = new Set(seed.paths);
+    const queries = new Map<string, QueryRequest>();
+    const rows = new Map<string, RecordEnvelope>();
+    const scopes: RefreshedScope[] = [];
+    const fail = (path: string) => ({ resyncedRecordsCount: 0, incomplete: true, failedPaths: [path] });
+    if (!this.transport) return fail(id);
+
+    for (const handle of this.activeWatches.values()) {
+      const req = handle.request;
+      if (handle.exactGet) {
+        const target = this.boundaries.resolve(req.path);
+        if (target?.partitionId === id) paths.add(target.boundaryPath);
+      } else if (!req.collectionGroup && req.pageCursor?.queryHash !== 0n &&
+                 this.boundaries.resolveCollectionPartition(req.path) === id) {
+        const scope = { ...req, pageCursor: undefined, projection: undefined, includeRefs: undefined };
+        queries.set(canonicalQueryKey(scope), scope);
+      }
+    }
+    for (const cov of seed.coverage) {
+      if (cov.exactGet) {
+        paths.add(this.boundaries.resolve(cov.path)?.boundaryPath ?? cov.path);
+      } else {
+        const { shallow, depth } = this.resolveCoverageDepth(cov);
+        const scope = cov.request ?? { path: cov.path, shallow, depth };
+        // Do not broaden an old filtered or ranked query into a full scan.
+        if (scope.path === cov.path && canonicalQueryKey(scope) === cov.queryKey &&
+            !scope.collectionGroup && !scope.pageCursor && !scope.countOnly) {
+          queries.set(cov.queryKey, scope);
+        }
+      }
+    }
+
+    // Query collections first. Any cached path missing from the result
+    // (including children of shallow queries) still needs its own exact get.
+    const requests = function* () {
+      yield* queries.values();
+      for (const path of paths) {
+        if (!rows.has(path)) yield { path, exactGet: true } as QueryRequest;
+      }
+    };
+    for (const root of requests()) {
+      let cursor: PageCursor | undefined;
+      let snapshot: bigint | undefined;
+      const collected: string[] = [];
+      for (let page = 0; ; page++) {
+        if (page >= this.maxSyncPullPages) return fail(root.path);
+        this.assertSessionCurrent(session, "partition refresh");
+        let result: QueryResponse;
+        try {
+          result = await this.transport.executeQuery({ ...root, pageCursor: cursor });
+        } catch (err) {
+          this.assertSessionCurrent(session, "partition refresh");
+          if (err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED) {
+            // An explicit denial invalidates this partition's cached view.
+            await seed.publish(new Map(), [], epoch);
+            throw err;
+          }
+          if (!root.exactGet || !(err instanceof ZdbError) || !isPermanentResyncEvictionCode(err.code)) {
+            return fail(root.path);
+          }
+          break;
+        }
+        this.assertSessionCurrent(session, "partition refresh");
+        if (result.databaseEpoch !== epoch ||
+            (snapshot !== undefined && result.snapshotRevision !== snapshot)) return fail(root.path);
+        snapshot = result.snapshotRevision;
+        for (const row of result.items) {
+          if (row.partitionId !== id || (root.exactGet && row.path !== root.path)) return fail(root.path);
+          if ((rows.get(row.path)?.revision ?? 0n) <= row.revision) rows.set(row.path, row);
+          collected.push(row.path);
+        }
+        const next = result.nextPageCursor;
+        if (!next) {
+          scopes.push({ request: root, revision: snapshot, paths: collected });
+          break;
+        }
+        if (root.exactGet || !next.queryHash || next.databaseEpoch !== epoch ||
+            next.snapshotRevision !== snapshot ||
+            (cursor && (cursor.queryHash !== next.queryHash || next.lastPath === cursor.lastPath))) {
+          return fail(root.path);
+        }
+        cursor = next;
+      }
+    }
+    this.assertSessionCurrent(session, "partition refresh");
+    if (!await seed.publish(rows, scopes, epoch)) return fail(id);
+    return { resyncedRecordsCount: rows.size, incomplete: false, failedPaths: [] };
   }
 
   private async executePaginatedSnapshotQuery(

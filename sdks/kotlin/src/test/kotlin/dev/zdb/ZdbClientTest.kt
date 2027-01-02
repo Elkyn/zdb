@@ -24,6 +24,60 @@ class ZdbClientTest {
         Files.createTempDirectory("zdb_kt_${prefix}_").toFile()
 
     @Test
+    fun nativeAuthScopesSharedReadersAndLocksAfterFailedSwitch() {
+        val dir = tempDir("identity")
+        val alice = """{"uid":"alice","authenticated":true}"""
+        val bob = """{"uid":"bob","authenticated":true}"""
+        val engine = ZdbEmbeddedEngine.open(dir.absolutePath, EmbeddedOpenOptions(allowAnonymous = false))
+        val readers = java.util.concurrent.Executors.newFixedThreadPool(6)
+        try {
+            engine.registerIndex(IndexDef(
+                id = 1, name = "notes_by_owner", collectionPattern = "/notes/\$id", kind = IndexKind.SCALAR,
+                state = IndexState.READY, fields = listOf(IndexFieldDef("owner", SortDirection.ASC))
+            ))
+            engine.registerPolicy("/notes/\$id", PolicyDef(
+                canGet = "record.owner == auth.uid", canList = "record.owner == auth.uid",
+                canCreate = "auth != null && newRecord.owner == auth.uid"
+            ))
+            assertEquals("alice", engine.authenticate(alice).subject)
+            engine.executeMutate(MutationEnvelope(
+                "kotlin", "create", op = MutationOp.SET, path = "/notes/a",
+                payload = ZdbValue.ObjectVal(mapOf("owner" to ZdbValue.Str("alice")))
+            ))
+            val list = QueryRequest(path = "/notes")
+            val first = engine.pullChanges("notes", -1L, null, 7L)
+            assertEquals(1, first.events.size)
+            val stale = assertThrows(ZdbException::class.java) {
+                engine.pullChanges("notes", 0L, first.databaseEpoch + 1L, null)
+            }
+            assertEquals(ZdbStatus.FORCE_RESYNC, stale.status)
+            val tasks = (0 until 24).map { i ->
+                readers.submit {
+                    val own = i % 2 == 0
+                    val reply = engine.executeQuery(list, if (own) alice else bob)
+                    assertEquals(if (own) 1 else 0, reply.items.size)
+                }
+            }
+            engine.authenticate(bob)
+            tasks.forEach { it.get(10, TimeUnit.SECONDS) }
+            assertTrue(engine.executeQuery(list).items.isEmpty())
+            val invalid = assertThrows(ZdbException::class.java) { engine.authenticate("invalid") }
+            assertEquals(ZdbStatus.PERMISSION_DENIED, invalid.status)
+            val locked = assertThrows(ZdbException::class.java) { engine.executeQuery(list) }
+            assertEquals(ZdbStatus.PERMISSION_DENIED, locked.status)
+            engine.authenticate(alice)
+            assertEquals(1, engine.executeQuery(list).items.size)
+            assertTrue(engine.pullChanges("notes", 0L, null, null, bob).snapshotRequired)
+            engine.close()
+            assertThrows(ZdbException::class.java) { engine.executeQuery(list) }
+        } finally {
+            readers.shutdownNow()
+            engine.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun canonicalValueCompareAndBucketParityWithNative() {
         val two53 = 9_007_199_254_740_992L
         val samples = listOf(
@@ -829,6 +883,126 @@ class ZdbClientTest {
             }
         } finally {
             offlineDir.deleteRecursively()
+        }
+    }
+
+    private fun note(name: String, revision: Long) = RecordEnvelope(
+        "notes", "/notes/$name", revision, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(revision)))
+    )
+
+    private class SnapshotTransport : ZdbTransport by MockIdentityTransport() {
+        lateinit var query: (QueryRequest) -> QueryResponse
+        var pull: (String, Long, Long?) -> SyncPullResp = { pid, rev, ord ->
+            SyncPullResp(1L, rev, 0L, 1L, emptyList(), lastOrdinal = ord, snapshotRequired = pid == "notes")
+        }
+
+        override fun executeQuery(req: QueryRequest) = query(req)
+        override fun pullChanges(
+            partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?
+        ) = pull(partitionId, afterRevision, afterOrdinal)
+    }
+
+    @Test
+    fun failedRefreshSurvivesReopenAndReplaysFromEarliestSnapshot() {
+        val dir = java.nio.file.Files.createTempDirectory("snapshot-retry").toFile()
+        try {
+            val store = OfflineStore(dir)
+            store.putRecords(listOf(note("a", 3), note("b", 4)), 1L)
+            store.applySyncPull(SyncPullResp(1L, 4L, 0L, 1L, emptyList(), true, 7L), "notes")
+            val transport = SnapshotTransport()
+            transport.query = { req ->
+                assertTrue(req.exactGet)
+                if (req.path == "/notes/b") throw java.io.IOException("lost connection")
+                QueryResponse(10L, 1L, 1L, listOf(note("a", 10)), null, emptyList())
+            }
+            val client = ZdbClient(transport, store, online = false)
+            assertTrue(client.reconnect().incomplete)
+            val retry = OfflineStore(dir)
+            assertEquals(3L, retry.cachedRecord("/notes/a")?.revision)
+            assertEquals(4L, retry.cachedRecord("/notes/b")?.revision)
+            assertEquals(4L, retry.partitionCheckpoint("notes").revision)
+            assertEquals(7L, retry.partitionCheckpoint("notes").normalizedOrdinal)
+
+            transport.query = { req ->
+                val row = if (req.path == "/notes/a") note("a", 10) else note("b", 12)
+                QueryResponse(row.revision, 1L, 1L, listOf(row), null, emptyList())
+            }
+            val resumed = ZdbClient(transport, retry, online = false)
+            assertFalse(resumed.reconnect().incomplete)
+            assertEquals(10L, retry.partitionCheckpoint("notes").revision)
+            assertNull(retry.partitionCheckpoint("notes").normalizedOrdinal)
+            transport.pull = { pid, rev, ord ->
+                assertEquals(10L, rev)
+                assertNull(ord)
+                val events = listOf("a", "b").mapIndexed { index, key ->
+                    ChangeEvent(pid, 11L, index, 11L, "interleaved", "/notes/$key",
+                        ChangeOp.UPDATE, emptyList(), ZdbValue.Absent, note(key, 11).payload)
+                }
+                SyncPullResp(1L, 11L, 0L, 1L, events)
+            }
+            resumed.reconnect()
+            assertEquals(11L, retry.cachedRecord("/notes/a")?.revision)
+            assertEquals(12L, retry.cachedRecord("/notes/b")?.revision)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun refreshPagesOnlyWatchedPartitionAndRequiresEveryPage() {
+        for (cap in listOf(1, 2)) {
+            val store = OfflineStore()
+            val transport = SnapshotTransport()
+            val client = ZdbClient(transport, store, online = false, maxSyncPullPages = cap)
+            val stop = client.at("/notes").orderBy("rank", SortDirection.ASC).watch {}
+            val other = client.at("/other").orderBy("rank", SortDirection.ASC).watch {}
+            store.setPartitionRevision("notes", 4L, 1L)
+            store.setPartitionRevision("other", 90L, 1L)
+            transport.query = { req ->
+                assertEquals("/notes", req.path)
+                assertEquals(1, req.orderBy.size)
+                val first = req.pageCursor == null
+                val cursor = PageCursor(1L, 23L, 1L, 15L, listOf(ZdbValue.Int64(12L)), "/notes/a")
+                if (!first) assertEquals(cursor, req.pageCursor)
+                QueryResponse(15L, 1L, 1L, listOf(if (first) note("a", 12) else note("b", 13)),
+                    if (first) cursor else null, emptyList())
+            }
+            val report = client.reconnect()
+            assertEquals(cap == 1, report.incomplete)
+            assertEquals(if (cap == 1) 4L else 15L, store.partitionCheckpoint("notes").revision)
+            assertEquals(90L, store.partitionCheckpoint("other").revision)
+            assertEquals(cap == 1, store.cachedRecord("/notes/a") == null)
+            assertEquals(cap == 1, store.cachedRecord("/notes/b") == null)
+            stop()
+            other()
+        }
+    }
+
+    @Test
+    fun refreshRejectsStaleForeignAndMixedEpochPages() {
+        for (mode in listOf("concurrent", "foreign", "epoch", "identity", "denied")) {
+            val store = OfflineStore()
+            store.putRecord(note("a", 3), 1L)
+            store.setPartitionRevision("notes", 4L)
+            val transport = SnapshotTransport()
+            val client = ZdbClient(transport, store, online = false)
+            transport.pull = { _, _, _ -> throw ZdbException(ZdbStatus.CURSOR_EXPIRED, "expired") }
+            transport.query = {
+                if (mode == "identity") store.beginAuthTransition()
+                if (mode == "concurrent") store.putRecord(note("a", 42))
+                if (mode == "denied") throw ZdbException(ZdbStatus.PERMISSION_DENIED, "revoked")
+                val row = if (mode == "foreign") note("a", 8).copy(partitionId = "other") else note("a", 8)
+                QueryResponse(8L, if (mode == "epoch") 2L else 1L, 1L, listOf(row), null, emptyList())
+            }
+            if (mode == "identity" || mode == "denied") {
+                val err = assertThrows(ZdbException::class.java) { client.reconnect() }
+                assertEquals(ZdbStatus.PERMISSION_DENIED, err.status)
+                assertNull(store.cachedRecord("/notes/a"))
+            } else {
+                assertTrue(client.reconnect().incomplete)
+                assertEquals(if (mode == "concurrent") 42L else 3L, store.cachedRecord("/notes/a")?.revision)
+                assertEquals(4L, store.partitionCheckpoint("notes").revision)
+            }
         }
     }
 

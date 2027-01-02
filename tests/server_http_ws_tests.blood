@@ -3081,6 +3081,7 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                     r#""order_by":[{"field":"a","direction":"descending"}]"#,
                     r#""order_by":[{"field":"a","dir":13}]"#,
                     r#""order_by":[{"field":"a","desc":"false"}]"#,
+                    r#""hybrid":{"bm25_only":"invalid"}"#,
                     r#""fulltext":{"text":"word","field":7}"#,
                     r#""fulltext":{"text":""}"#, r#""fulltext":{"text":"x","match_mode":false}"#,
                 ] {
@@ -3090,6 +3091,11 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                     )?
                     assert invalid.status == 400u16 && invalid.body_str().contains("invalid_argument")
                 }
+                let nullable = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/query", .Some(bob_jwt.clone()),
+                    r#"{"collection":"/orgs/other/posts","fulltext":{"text":"word","field":null,"match_mode":null}}"#,
+                )?
+                assert !nullable.body_str().contains("invalid_argument")
                 // 1. /admin/query fulltext caps -> 400 query_too_expensive
                 let long_text = repeat_ascii('a', 4097u64)
                 let rf1 = zdb_tests.support.http_helpers.send_http_json_bearer(
