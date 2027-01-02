@@ -630,7 +630,7 @@ priv fn encode_index_def_body(mut buf: Vec<u8>, def: zdb_core.model.schema.Index
     }
 }
 
-priv fn decode_index_def_body(b: [u8], mut pos: u64) -> zdb_core.model.schema.IndexDef fails { RaftError } {
+pub fn decode_index_def_body(b: [u8], mut pos: u64) -> zdb_core.model.schema.IndexDef fails { RaftError } {
     let id = read_u32_r(b, mut pos)?
     let name = read_str_r(b, mut pos)?
     let pat = read_str_r(b, mut pos)?
@@ -4288,7 +4288,10 @@ priv fn RaftNode.apply_decoded_command(
             wb.delete_owned(zdb_core.codec.storage_codec.encode_meta_key(catalog, state_name))
             if s.partition_id != catalog {
                 let part_state_key = zdb_core.codec.storage_codec.encode_meta_key(s.partition_id, state_name)
-                wb.put(part_state_key.view_of(), [s.state.to_u8()])
+                // A Ready intent is stored on the group. Avoid publishing a
+                // partition override before local coverage is complete.
+                if pending { wb.delete_owned(move part_state_key) }
+                else { wb.put(part_state_key.view_of(), [updated_def.state.to_u8()]) }
             }
             let raft_state_key = encode_index_state_storage_key(rn.config.group_id, s.index_id)
             wb.put(raft_state_key.view_of(), [s.state.to_u8()])
@@ -4580,6 +4583,18 @@ priv fn RaftNode.stage_security_version(
     wb.put(key_cat.view_of(), buf.view_of())
 }
 
+priv fn install_recovered_definition(
+    im: zdb_core.partition.index_manager.IndexManager, def: zdb_core.model.schema.IndexDef,
+) fails { zdb_core.partition.index_manager.IndexManagerError } {
+    try { im.install_stored_index(def)? } catch {
+        zdb_core.partition.index_manager.IndexManagerError.DuplicateIndexId => {
+            if im.get_index(def.id) is .Some(old) && old.name == def.name && old.same_layout(def) { return }
+            fail zdb_core.partition.index_manager.IndexManagerError.DuplicateIndexId
+        }
+        e => fail e,
+    }
+}
+
 priv fn RaftNode.reload_durable_state_machine_meta(
     mut rn: RaftNode,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { RaftError } {
@@ -4604,24 +4619,19 @@ priv fn RaftNode.reload_durable_state_machine_meta(
                 let pos: u64 = 0u64
                 let def_res: Result<zdb_core.model.schema.IndexDef, RaftError> = try {
                     let restored = decode_index_def_body(kv.value.view_of(), mut pos)?
-                    if pos != kv.value.len() { fail RaftError.InvalidEncoding }
+                    if pos != kv.value.len() || decode_index_storage_id(kv.key.view_of(), index_def_meta_prefix)? != restored.id {
+                        fail RaftError.InvalidEncoding
+                    }
                     .Ok(move restored)
                 } catch {
                     e => .Err(e)
                 }
                 if move def_res is .Ok(def) {
-                    let add_res: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                        rn.pe.index_mgr.install_stored_index(def)?
-                        .Ok(())
-                    } catch {
-                        e => .Err(e)
-                    }
-                    match add_res {
-                        .Ok(()) |
-                        .Err(zdb_core.partition.index_manager.IndexManagerError.DuplicateIndexId) => {}
-                        .Err(e) => {
+                    try { install_recovered_definition(rn.pe.index_mgr, def)? } catch {
+                        e => {
                             zdb_core.io.storage_io.record_index_issue(
-                                if e == .DuplicateIndexName { .IndexConflict } else { .IndexLayout }, .Some(def.id),
+                                if e == .DuplicateIndexName || e == .DuplicateIndexId { .IndexConflict } else { .IndexLayout },
+                                .Some(def.id),
                             )
                             it_idx.close()
                             fail RaftError.StorageFailure
@@ -4644,35 +4654,29 @@ priv fn RaftNode.reload_durable_state_machine_meta(
     let st_start = encode_meta_range_start(rn.config.group_id, index_state_meta_prefix)
     let st_end = encode_meta_range_end(st_start.view_of())
     let it_st = try { rn.pe.lsm.iterator(st_start.view_of(), st_end.view_of(), .None)? } catch { _ => fail RaftError.StorageFailure }
-    while true {
-        let opt = try { it_st.next()? } catch { _ => { it_st.close(); fail RaftError.StorageFailure } }
-        match move opt {
-            .None => break,
-            .Some(kv) => {
-                if kv.value.len() < 1u64 { continue }
-                let id_res: Result<u32, RaftError> = try {
-                    .Ok(decode_index_state_key_id(kv.key.view_of())?)
-                } catch {
-                    e => .Err(e)
+    {
+        defer it_st.close()
+        while true {
+            let opt = try { it_st.next_borrowed()? } catch { _ => fail RaftError.StorageFailure }
+            let .Some(kv) = opt else { break }
+            let idx_id = try { decode_index_storage_id(kv.key.view_of(), index_state_meta_prefix)? } catch {
+                e => {
+                    zdb_core.io.storage_io.record_index_issue(.IndexEncoding, .None)
+                    fail e
                 }
-                if id_res is .Ok(idx_id) {
-                    if zdb_core.model.schema.IndexState.from_u8(kv.value[0]) is .Some(st) {
-                        if st == .Ready {
-                            let pending = try {
-                                zdb_core.partition.index_manager.IndexManager.publication_pending(rn.pe.lsm, idx_id)?
-                            } catch { _ => { it_st.close(); fail RaftError.StorageFailure } }
-                            if pending {
-                                let _ = rn.pe.index_mgr.set_index_state(idx_id, .Building)
-                                continue
-                            }
-                        }
-                        let _ = rn.pe.index_mgr.set_index_state(idx_id, st)
-                    }
-                }
+            }
+            let state = try { zdb_core.partition.index_manager.decode_state_value(idx_id, kv.value.view_of())? }
+                catch { _ => fail RaftError.CorruptRaftState }
+            let pending = try {
+                state == .Ready && zdb_core.partition.index_manager.IndexManager.publication_pending(rn.pe.lsm, idx_id)?
+            } catch { _ => fail RaftError.StorageFailure }
+            let effective = if pending { zdb_core.model.schema.IndexState.Building } else { state }
+            if !rn.pe.index_mgr.set_index_state(idx_id, effective) {
+                zdb_core.io.storage_io.record_index_issue(.IndexConflict, .Some(idx_id))
+                fail RaftError.CorruptRaftState
             }
         }
     }
-    it_st.close()
 
     // 3. Reload persisted RLS policies
     let pol_start = encode_meta_range_start(rn.config.group_id, rls_policy_meta_prefix)
@@ -5010,19 +5014,19 @@ priv fn encode_index_state_storage_key(group_id: str, index_id: u32) -> Vec<u8> 
     buf
 }
 
-priv fn decode_index_state_key_id(key: [u8]) -> u32 fails { RaftError } {
+priv fn decode_index_storage_id(key: [u8], prefix: str) -> u32 fails { RaftError } {
     if key.len() == 0u64 || key[0] != zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() {
         fail RaftError.CorruptRaftState
     }
     let pos: u64 = 1u64
     let _gid = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => fail RaftError.CorruptRaftState }
     let meta = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => fail RaftError.CorruptRaftState }
-    if meta.len() != index_state_meta_prefix.len() + 4u64 ||
-       !std.bytes.eq(meta.view_of()[0u64..index_state_meta_prefix.len()], index_state_meta_prefix)
+    if pos != key.len() || meta.len() != prefix.len() + 4u64 ||
+       !std.bytes.eq(meta.view_of()[0u64..prefix.len()], prefix)
     {
         fail RaftError.CorruptRaftState
     }
-    let off = index_state_meta_prefix.len()
+    let off = prefix.len()
     try {
         zdb_core.codec.storage_codec.read_u32_be(meta.view_of(), mut off)?
     } catch {
@@ -7291,6 +7295,14 @@ test "Raft index bodies bound the field vector and preserve committed geo layout
     defer im.close()
     assert (try { im.add_index(recovered)? }) is .Err(.InvalidIndexDef)
     im.install_stored_index(recovered)?
+    assert im.get_index(def.id) == .Some(def.clone())
+    let duplicate = def.clone()
+    duplicate.state = .Building
+    install_recovered_definition(im, duplicate)?
+    duplicate.state = .Dropping
+    install_recovered_definition(im, duplicate)?
+    duplicate.geo_max_level = def.geo_max_level - 1u8
+    assert (try { install_recovered_definition(im, duplicate)? }) is .Err(.DuplicateIndexId)
     assert im.get_index(def.id) == .Some(def.clone())
     let flags = b.len() - 4u64
     b[flags] = 0x80u8

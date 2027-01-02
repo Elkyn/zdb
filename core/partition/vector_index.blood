@@ -1150,8 +1150,12 @@ pub fn VectorIndex.covers_revision(
 ) -> bool {
     vi.admission.yield_to_writers()
     std.sync.Shared.with_mutex(vi.inner) { st =>
-        st.initialized && st.indexed_revision == revision &&
-            st.checked_catalog == .Some(vi.index_mgr.search_generation(.Vector)) && st.definitions.contains(def)
+        // Publication changes the catalog generation. Validate this
+        // definition under a pin without refreshing any sibling image.
+        if !st.initialized || st.indexed_revision != revision || !st.definitions.contains(def) { return false }
+        let .Some(pin) = vi.index_mgr.pin_build(def) else { return false }
+        pin.close()
+        true
     }
 }
 

@@ -90,3 +90,37 @@ test("deployment notes distinguish configuration, file fallback and WAL accounti
     assert.throws(() => barrierTotals([{ before, after: { ...after, ...bad } }], "darwin", 12));
   }
 });
+
+test("publication trials require a complete scan, interleaved writes and bounded lock samples", t => {
+  const build = fileURLToPath(new URL("../../build", import.meta.url));
+  mkdirSync(build, { recursive: true });
+  const dir = mkdtempSync(join(build, "handoff-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const original = JSON.parse(readFileSync(new URL("../results/index-catchup.json", import.meta.url)));
+  const runner = fileURLToPath(new URL("run_index_catchup.mjs", import.meta.url));
+  const input = join(dir, "catchup.json");
+  const verify = report => {
+    writeFileSync(input, JSON.stringify(report));
+    return spawnSync(process.execPath, [runner, "--verify", input, "--historical"], { encoding: "utf8" });
+  };
+  assert.equal(original.format, 2);
+  const control = verify(original);
+  assert.equal(control.status, 0, control.stderr);
+  for (const change of [
+    report => report.handoffs.pop(),
+    report => report.handoffs[0].interleaved--,
+    report => report.handoffs[1].scanned++,
+    report => report.handoffs[1].verified_indexes--,
+    report => report.handoffs[2].gate.samples--,
+    report => { report.handoffs[0].gate.p95_ns = report.handoffs[0].gate.max_ns + 1; },
+    report => { report.handoffs[2].defer_ns = report.handoffs[2].gate.max_ns + 1; },
+    report => { report.handoffs[3].prepare_ns = report.handoffs[3].elapsed_ns; },
+  ]) {
+    const changed = structuredClone(original);
+    change(changed);
+    const result = verify(changed);
+    assert.equal(result.status, 1, String(change));
+    assert.match(result.stderr, /AssertionError/);
+    assert.doesNotMatch(result.stderr, /recorded (?:Git inputs|source tree)/);
+  }
+});

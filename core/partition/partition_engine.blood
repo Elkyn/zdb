@@ -1610,7 +1610,18 @@ pub fn PartitionEngine.load_persisted_schema_catalog(
         }
     }
     h_iter.close()
+    pe.publish_schema_catalog(move loaded_rules, persisted_ver, move loaded_hist, reset_empty)
+}
 
+// Both reopen and snapshot install publish an already decoded catalog in
+// a single critical section. The snapshot path must have no I/O left here.
+pub fn PartitionEngine.publish_schema_catalog(
+    pe: PartitionEngine,
+    move loaded_rules: Vec<zdb_core.model.schema.SchemaRule>,
+    persisted_ver: u64,
+    move loaded_hist: Vec<SchemaHistoryEntry>,
+    reset_empty: bool,
+) {
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         let has_persisted = persisted_ver > 0u64 || loaded_rules.len() > 0u64 || loaded_hist.len() > 0u64
         if has_persisted || reset_empty {
@@ -3437,7 +3448,7 @@ priv fn on_post_commit_built_in_indexes(
         if has_cached_vi {
             PartitionEngine.reset_built_in_vector(pe)
         }
-    } else if !PartitionEngine.is_defer_vector_catchup(pe) && !PartitionEngine.is_defer_fulltext_catchup(pe) {
+    } else if !PartitionEngine.is_defer_vector_catchup(pe) {
         if PartitionEngine.sync_built_in_vector_index(pe, partition_id) is .Some(vi) {
             defer vi.close()
             vi.on_commit(live_updates.view_of(), rev)

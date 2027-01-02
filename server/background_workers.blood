@@ -800,6 +800,14 @@ pub fn index_builder_loop(
                     break
                 }
                 .Ok(.Idle) => break,
+                .Ok(.Progressed) => {
+                    if rt.online_index_builder.alignment_warning(pid, index_id) is .Some(count) {
+                        rt.logger.warn("index_builder", "waiting for search indexes to reach the same revision", [
+                            zdb_server.logger.Field.uint("index_id", index_id.to_u64()),
+                            zdb_server.logger.Field.uint("deferrals", count),
+                        ])
+                    }
+                },
                 .Ok(.Failed(id)) => rt.logger.err("index_builder", "validation failed, index remains unavailable",
                     [zdb_server.logger.Field.uint("index_id", id.to_u64())]),
                 .Ok(_) => {}

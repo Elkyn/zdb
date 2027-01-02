@@ -1102,8 +1102,12 @@ pub fn FulltextIndex.covers_revision(
 ) -> bool {
     ft.admission.yield_to_writers()
     std.sync.Shared.with_mutex(ft.inner) { st =>
-        st.initialized && st.indexed_revision == revision &&
-            st.checked_catalog == .Some(ft.index_mgr.search_generation(.Fulltext)) && st.definitions.contains(def)
+        // Publication changes the catalog generation. Validate this
+        // definition under a pin without refreshing any sibling image.
+        if !st.initialized || st.indexed_revision != revision || !st.definitions.contains(def) { return false }
+        let .Some(pin) = ft.index_mgr.pin_build(def) else { return false }
+        pin.close()
+        true
     }
 }
 

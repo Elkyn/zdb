@@ -240,8 +240,12 @@ pub fn ChangeJournal.install_tail(
 ) -> Option<CommitPage> needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
     let budget = ScanBudget { max_events: 32u64, max_bytes: 512u64 * 1024u64, max_scanned_keys: 32u64 }
     if from_revision >= target || target - from_revision > budget.max_events { return .None }
+    let snap = lsm.open_snapshot()
+    defer lsm.release_snapshot(snap)
     let result = try {
-        ChangeJournal.scan_from_bounded_cursor(lsm, partition_id, from_revision + 1u64, 0u32, .None, budget)?
+        // The floor covers all changes through that revision, inclusive.
+        let _ = ChangeJournal.check_retention(lsm, partition_id, from_revision, .Some(snap.seq))?
+        ChangeJournal.scan_from_bounded_cursor(lsm, partition_id, from_revision + 1u64, 0u32, .Some(snap.seq), budget, true)?
     } catch {
         JournalError.JournalRetentionExpired => return .None,
         e => fail e,
@@ -268,6 +272,7 @@ pub fn ChangeJournal.scan_from_bounded_cursor(
     start_ordinal: u32,
     snapshot_seq: Option<u64>,
     budget: ScanBudget,
+    strict_first_entry: bool = false,
 ) -> BoundedScanResult needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
     let _ = ChangeJournal.check_retention(lsm, partition_id, since_revision, snapshot_seq)?
 
@@ -298,14 +303,14 @@ pub fn ChangeJournal.scan_from_bounded_cursor(
 
     while true {
         let opt_entry = try {
-            iter.next()?
+            iter.next_borrowed()?
         } catch {
             _ => {
                 iter.close()
                 fail JournalError.StorageFailure
             }
         }
-        match move opt_entry {
+        match opt_entry {
             .None => {
                 has_more = false
                 break
@@ -315,7 +320,8 @@ pub fn ChangeJournal.scan_from_bounded_cursor(
                 let hit_budget =
                     (budget.max_events > 0u64 && events.len() >= budget.max_events) ||
                     (budget.max_scanned_keys > 0u64 && scanned_keys >= budget.max_scanned_keys) ||
-                    (budget.max_bytes > 0u64 && events.len() > 0u64 && emitted_bytes + entry_bytes > budget.max_bytes)
+                    (budget.max_bytes > 0u64 && (strict_first_entry || !events.is_empty()) &&
+                     emitted_bytes.saturating_add(entry_bytes) > budget.max_bytes)
 
                 let (rev, ordinal) = try {
                     decode_journal_key_suffix(entry.key.view_of(), partition_id)?
@@ -1048,6 +1054,56 @@ test "change journal pins revision retention and authorization across a detached
     }
 }
 
+test "change journal installation admits only complete retained tails within both budgets" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1041u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("tail_edges", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let path = zdb_core.model.path.Path.parse("/items/one")?
+        let ev = zdb_core.model.mutation.ChangeEvent {
+            partition_id: "items", revision: 2u64, ordinal: 0u32, tx_id: 2u64, mutation_id: "first",
+            record_path: path, op: .Insert, changed_fields: Vec.new(),
+            before_indexed_fields: .Absent, after_or_delta: .Bytes(Vec.new()),
+        }
+        let key = zdb_core.codec.storage_codec.encode_change_journal_key("items", 2u64, 0u32)
+        let fixed = zdb_core.codec.storage_codec.encode_change_event_value(ev)?.len() + key.len()
+        let limit = 512u64 * 1024u64
+        for extra in 0u64..2u64 {
+            ev.after_or_delta = .Bytes(Vec.filled(limit - fixed + extra, 0x41u8))
+            let bytes = zdb_core.codec.storage_codec.encode_change_event_value(ev)?
+            assert bytes.len() + key.len() == limit + extra
+            let wb = zdb_core.storage.wal.WriteBatch.new()
+            wb.put(key.view_of(), bytes.view_of())
+            let _ = lsm.apply_write_batch(wb, true)?
+            let result = ChangeJournal.install_tail(lsm, "items", 1u64, 2u64)?
+            assert result.is_some() == (extra == 0u64)
+        }
+        ev.after_or_delta = .Int64(4i64)
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        for i in 0u32..32u32 {
+            ev.ordinal = i
+            ChangeJournal.append_to_batch(mut batch, "items", ev)?
+        }
+        ChangeJournal.write_gc_floor_to_batch(mut batch, "items", 1u64)
+        let _ = lsm.apply_write_batch(batch, true)?
+        assert ChangeJournal.install_tail(lsm, "items", 0u64, 2u64)? is .None
+        let page = ChangeJournal.install_tail(lsm, "items", 1u64, 2u64)?.get()?
+        assert page.events.len() == 32u64 && page.through_revision == 2u64
+        ev.ordinal = 32u32
+        let extra = zdb_core.storage.wal.WriteBatch.new()
+        ChangeJournal.append_to_batch(mut extra, "items", ev)?
+        let _ = lsm.apply_write_batch(extra, true)?
+        assert ChangeJournal.install_tail(lsm, "items", 1u64, 2u64)? is .None
+        assert lsm.stats().active_snapshots == 0u64
+    }
+}
+
 test "change journal pages split revisions by ordinal and mask expired cursors without list scope" {
     let sim = zdb_core.io.sim_io.SimStorageIo.new(391u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim.close()
@@ -1080,6 +1136,17 @@ test "change journal pages split revisions by ordinal and mask expired cursors w
             })?
         }
         let _ = lsm.apply_write_batch(batch, true)?
+        // Oversized values are skipped before event decoding. The invalid
+        // value would return CorruptJournalEntry if the decoder were called.
+        let oversized = zdb_core.storage.wal.WriteBatch.new()
+        oversized.put_owned(zdb_core.codec.storage_codec.encode_change_journal_key("other", 1u64, 0u32),
+            Vec.filled(512u64 * 1024u64 + 1u64, 0xffu8))
+        let _ = lsm.apply_write_batch(oversized, true)?
+        assert ChangeJournal.install_tail(lsm, "other", 0u64, 1u64)? is .None
+        let ordinary: Result<BoundedScanResult, JournalError> = try {
+            ChangeJournal.scan_from_bounded_cursor(lsm, "other", 1u64, 0u32, .None, ScanBudget.default_())?
+        }
+        assert ordinary is .Err(.CorruptJournalEntry)
         // A 32-event publication budget cannot expose a fraction of
         // this 2,049-operation revision to a sibling index.
         assert ChangeJournal.install_tail(lsm, "items", 1u64, 2u64)? is .None

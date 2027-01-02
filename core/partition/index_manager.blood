@@ -368,7 +368,7 @@ pub fn IndexManager.pin_build(
     im: IndexManager, def: zdb_core.model.schema.IndexDef,
 ) -> Option<SearchPin> {
     im.catalog.lock_shared()
-    if im.get_index(def.id) is .Some(d) && d.same_definition(def) {
+    if im.get_index(def.id) is .Some(d) && d.name == def.name && d.same_definition(def) {
         return .Some(SearchPin { catalog: im.catalog.share() })
     }
     im.catalog.unlock_shared()
@@ -495,10 +495,10 @@ pub fn publication_pending_key(index_id: u32) -> Vec<u8> {
 }
 
 pub fn IndexManager.publication_pending(
-    lsm: zdb_core.storage.lsm.LsmEngine, index_id: u32,
+    lsm: zdb_core.storage.lsm.LsmEngine, index_id: u32, snapshot_seq: Option<u64> = .None,
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
     let key = publication_pending_key(index_id)
-    let value = try { lsm.get(key.view_of(), .None)? } catch { _ => fail IndexManagerError.StorageFailure }
+    let value = try { lsm.get(key.view_of(), snapshot_seq)? } catch { _ => fail IndexManagerError.StorageFailure }
     let .Some(v) = move value else { return false }
     if v.len() != 1u64 || v[0] != 1u8 { fail IndexManagerError.StorageFailure }
     true
@@ -932,10 +932,10 @@ priv fn retired_max_key() -> Vec<u8> {
 }
 
 pub fn IndexManager.is_retired(
-    lsm: zdb_core.storage.lsm.LsmEngine, index_id: u32,
+    lsm: zdb_core.storage.lsm.LsmEngine, index_id: u32, snapshot_seq: Option<u64> = .None,
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
     let key = retired_id_key(index_id)
-    let value = try { lsm.get(key.view_of(), .None)? } catch { _ => fail IndexManagerError.StorageFailure }
+    let value = try { lsm.get(key.view_of(), snapshot_seq)? } catch { _ => fail IndexManagerError.StorageFailure }
     value is .Some(_)
 }
 
@@ -1053,37 +1053,33 @@ pub fn IndexManager.load_persisted_indexes(
         _ => fail IndexManagerError.StorageFailure
     }
     let loaded: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
-    while true {
-        let opt_entry = try {
-            iter.next()?
-        } catch {
-            _ => {
-                iter.close()
-                fail IndexManagerError.StorageFailure
-            }
-        }
-        match move opt_entry {
-            .None => break,
-            .Some(entry) => {
-                let def = try {
-                    IndexManager.decode_index_def(entry.value.view_of())?
-                } catch {
-                    e => {
-                        let id: Option<u32> = if entry.value.len() >= 5u64 {
-                            .Some(std.bytes.load_u32_be(entry.value.view_of(), 1u64))
-                        } else { .None }
-                        zdb_core.io.storage_io.record_index_issue(
-                            if e == .InvalidIndexDef { .IndexLayout } else { .IndexEncoding }, id,
-                        )
-                        iter.close()
-                        fail e
-                    }
+    {
+        defer iter.close()
+        while true {
+            let next = try { iter.next_borrowed()? } catch { _ => fail IndexManagerError.StorageFailure }
+            let .Some(entry) = next else { break }
+            let name = decode_catalog_key(entry.key.view_of())?
+            let id = try { decode_catalog_id(name.view_of(), index_def_prefix)? } catch {
+                e => {
+                    zdb_core.io.storage_io.record_index_issue(.IndexEncoding, .None)
+                    fail e
                 }
-                loaded.push(move def)
             }
+            let def = try { IndexManager.decode_index_def(entry.value.view_of())? } catch {
+                e => {
+                    zdb_core.io.storage_io.record_index_issue(
+                        if e == .InvalidIndexDef { .IndexLayout } else { .IndexEncoding }, .Some(id),
+                    )
+                    fail e
+                }
+            }
+            if def.id != id {
+                zdb_core.io.storage_io.record_index_issue(.IndexConflict, .Some(id))
+                fail IndexManagerError.CorruptIndexDef
+            }
+            loaded.push(move def)
         }
     }
-    iter.close()
 
     let count = loaded.len()
     for d in move loaded {
@@ -1116,6 +1112,60 @@ pub fn IndexManager.persist_index_state(
     }
 }
 
+priv fn decode_catalog_key(key: [u8]) -> Vec<u8>
+    needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError }
+{
+    let off = 1u64
+    let name = try {
+        let _ = zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch { _ => {
+        zdb_core.io.storage_io.record_index_issue(.IndexEncoding, .None)
+        fail IndexManagerError.CorruptIndexDef
+    } }
+    if off != key.len() {
+        zdb_core.io.storage_io.record_index_issue(.IndexEncoding, .None)
+        fail IndexManagerError.CorruptIndexDef
+    }
+    name
+}
+
+pub fn decode_catalog_id(name: [u8], prefix: str) -> u32 fails { IndexManagerError } {
+    if name.len() <= prefix.len() || name.len() - prefix.len() > 10u64 ||
+       !std.bytes.eq(name[0..prefix.len()], prefix) || name[prefix.len()] == '0' {
+        fail IndexManagerError.CorruptIndexDef
+    }
+    let id = 0u64
+    for i in prefix.len()..name.len() {
+        if name[i] < '0' || name[i] > '9' { fail IndexManagerError.CorruptIndexDef }
+        id = id * 10u64 + (name[i] - '0').to_u64()
+    }
+    if id == 0u64 || id > std.u32.MAX.to_u64() { fail IndexManagerError.CorruptIndexDef }
+    id.to_u32()
+}
+
+pub fn decode_state_value(id: u32, value: [u8]) -> zdb_core.model.schema.IndexState
+    needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError }
+{
+    if id > 0u32 && value.len() == 1u64 {
+        if zdb_core.model.schema.IndexState.from_u8(value[0]) is .Some(state) { return state }
+    }
+    zdb_core.io.storage_io.record_index_issue(.IndexEncoding, .Some(id))
+    fail IndexManagerError.CorruptIndexDef
+}
+
+pub fn decode_state_row(name: [u8], value: [u8]) -> (u32, zdb_core.model.schema.IndexState)
+    needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError }
+{
+    let id = try { decode_catalog_id(name, index_state_prefix)? } catch {
+        e => {
+            zdb_core.io.storage_io.record_index_issue(.IndexEncoding, .None)
+            fail e
+        }
+    }
+    (id, decode_state_value(id, value)?)
+}
+
 pub fn IndexManager.load_index_states(
     im: IndexManager,
     lsm: zdb_core.storage.lsm.LsmEngine,
@@ -1128,73 +1178,21 @@ pub fn IndexManager.load_index_states(
     } catch {
         _ => fail IndexManagerError.StorageFailure
     }
+    defer iter.close()
     while true {
-        let opt_entry = try {
-            iter.next()?
-        } catch {
-            _ => {
-                iter.close()
-                fail IndexManagerError.StorageFailure
-            }
-        }
-        match move opt_entry {
-            .None => break,
-            .Some(entry) => {
-                if entry.value.len() != 1u64 {
-                    iter.close()
-                    fail IndexManagerError.CorruptIndexDef
-                }
-                let st = match zdb_core.model.schema.IndexState.from_u8(entry.value[0u64]) {
-                    .Some(s) => s,
-                    .None => {
-                        iter.close()
-                        fail IndexManagerError.CorruptIndexDef
-                    }
-                }
-                // Parse index_id suffix after `idx_state:` inside encoded meta key
-                let off: u64 = 1u64
-                let _pid = try {
-                    zdb_core.codec.storage_codec.decode_bytes(entry.key.view_of(), mut off)?
-                } catch {
-                    _ => {
-                        iter.close()
-                        fail IndexManagerError.CorruptIndexDef
-                    }
-                }
-                let mk_bytes = try {
-                    zdb_core.codec.storage_codec.decode_bytes(entry.key.view_of(), mut off)?
-                } catch {
-                    _ => {
-                        iter.close()
-                        fail IndexManagerError.CorruptIndexDef
-                    }
-                }
-                let mk_str = try {
-                    std.text.from_utf8(mk_bytes)?
-                } catch {
-                    _ => {
-                        iter.close()
-                        fail IndexManagerError.CorruptIndexDef
-                    }
-                }
-                if mk_str.len() <= index_state_prefix.len() {
-                    iter.close()
-                    fail IndexManagerError.CorruptIndexDef
-                }
-                let id_part = mk_str[index_state_prefix.len()..mk_str.len()]
-                let parsed_id = try {
-                    std.num.parse_u32(id_part)?
-                } catch {
-                    _ => {
-                        iter.close()
-                        fail IndexManagerError.CorruptIndexDef
-                    }
-                }
-                let _ = IndexManager.set_index_state(im, parsed_id, st)
-            }
+        let next = try { iter.next_borrowed()? } catch { _ => fail IndexManagerError.StorageFailure }
+        let .Some(entry) = next else { break }
+        let name = decode_catalog_key(entry.key.view_of())?
+        let (id, state) = decode_state_row(name.view_of(), entry.value.view_of())?
+        // A local build must still finish even after the group records Ready.
+        let effective = if state == .Ready && IndexManager.publication_pending(lsm, id, snapshot_seq)? {
+            zdb_core.model.schema.IndexState.Building
+        } else { state }
+        if !im.set_index_state(id, effective) && !IndexManager.is_retired(lsm, id, snapshot_seq)? {
+            zdb_core.io.storage_io.record_index_issue(.IndexConflict, .Some(id))
+            fail IndexManagerError.CorruptIndexDef
         }
     }
-    iter.close()
 }
 
 // --- Index Key Generation & Maintenance ---
@@ -1980,6 +1978,31 @@ test "partition_index_manager_invalid_persisted_catalog_safety" {
         let issue = zdb_core.io.storage_io.StorageIo.recovery_issue().get()?
         assert issue.reason == .IndexEncoding && issue.index_id == .Some(99u32)
         assert IndexManager.list_indexes(im).len() == 0u64
+        for mode in 0u64..5u64 {
+            zdb_core.io.storage_io.StorageIo.set_recovery_issue(.None)
+            batch.clear()
+            batch.delete(key.view_of())
+            batch.delete_owned(index_state_meta_key("p0", 99u32))
+            if mode < 2u64 {
+                let def = make_scalar_def(99u32, "field", "/ok", "f", .Asc)
+                if mode == 0u64 { def.name = "" } else { def.id = 10u32 }
+                batch.put_owned(index_def_meta_key("p0", 99u32), IndexManager.encode_index_def(def))
+            } else if mode == 4u64 {
+                batch.put_owned(zdb_core.codec.storage_codec.encode_meta_key("p0", "idx_state:4294967296"), [1u8].to_vec())
+            } else {
+                let state = if mode == 2u64 { [0xffu8].to_vec() } else { [zdb_core.model.schema.IndexState.Ready.to_u8()].to_vec() }
+                batch.put_owned(index_state_meta_key("p0", 99u32), move state)
+            }
+            let _ = lsm.apply_write_batch(batch, true)?
+            assert (try { im.load_persisted_indexes(lsm, "p0", .None)? }) is .Err(_)
+            let report = zdb_core.io.storage_io.StorageIo.recovery_issue().get()?
+            if mode == 0u64 { assert report.reason == .IndexLayout }
+            else if mode == 1u64 || mode == 3u64 { assert report.reason == .IndexConflict }
+            else { assert report.reason == .IndexEncoding }
+            if mode == 4u64 { assert report.index_id is .None }
+            else { assert report.index_id == .Some(99u32) }
+            assert im.list_indexes().is_empty()
+        }
     }
 }
 

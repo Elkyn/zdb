@@ -330,9 +330,15 @@ A direct search returns `IndexNotFound` until its image has been loaded. Call `c
 
 When a sibling is behind, the builder can replay up to 32 events and 512 KiB under the write lock. A larger gap, an incomplete transaction or a busy replay lock defers installation. The worker retains the completed scan and brings the sibling up to date from a pinned snapshot outside the lock. It checks the revision again at installation. Writes can still wait for a backfill page, checkpoint sync or the final swap. The [publication benchmark](BENCHMARKS.md#recorded-results) measures those lock holds separately from replay.
 
+Sustained writes can keep an index in `Building`. The worker logs the index ID and deferral count at 8 attempts, then at 16, 32 and each subsequent doubling. The count belongs to one partition build and resets on restart. Inspect `JobProgress.alignment_deferrals` and `alignment_pending` for that partition. If the count continues to rise, throttle bulk writers during publication. Restarting discards the private image and starts another scan.
+
 ### Catalog recovery
 
-Snapshot installation validates stored index layouts, compiles access policies and checks partition assignments before writing its first batch. Conflicting assignments and duplicate policy paths stop installation. A partition move or split accepts a matching destination definition and rejects a conflicting ID or name before copying data. An index catalog recovery error includes the numeric ID when available. `IndexEncoding` identifies unreadable metadata, `IndexLayout` an invalid definition and `IndexConflict` a catalog collision.
+Before the first install batch, a Raft snapshot reader checks stored index layouts, state rows, schema rules and retained schema versions. It compiles the access policies and checks partition assignments. Duplicate policy paths, conflicting assignments or incompatible index definitions stop installation. A replicated `Ready` request can coexist with a locally pending build. That index remains in `Building` until local coverage is complete.
+
+A move or split rejects a conflicting index ID, layout or name before replacing data. Delta replay commits each record and its secondary keys in the same WAL frame. The revision checkpoint follows the data frames. Keep the destination out of service until the transfer completes. An interrupted transfer can leave a durable prefix, and the same delta can be replayed from the preceding checkpoint.
+
+A catalog recovery error includes the numeric ID when available. `IndexEncoding` identifies unreadable metadata, `IndexLayout` an invalid definition and `IndexConflict` a catalog collision.
 
 ### Raft apply and storage pressure
 

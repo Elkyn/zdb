@@ -168,6 +168,12 @@ pub struct IndexDef {
 /// Only a live or in-progress definition can satisfy a new request.
 pub fn IndexDef.same_definition(a: IndexDef, b: IndexDef) -> bool {
     if a.state == .Dropping || b.state == .Dropping { return false }
+    a.same_layout(b)
+}
+
+/// Compares storage layout without imposing a lifecycle transition.
+/// The catalog and Raft log may persist state changes separately.
+pub fn IndexDef.same_layout(a: IndexDef, b: IndexDef) -> bool {
     if a.kind != b.kind || a.collection_group != b.collection_group ||
         a.collection_pattern != b.collection_pattern || a.fields != b.fields { return false }
     match a.kind {

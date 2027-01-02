@@ -2507,15 +2507,153 @@ pub fn reload_persisted_schemas_into_pe(
 }
 
 priv struct PreparedCatalog {
+    rules: Vec<zdb_core.model.schema.SchemaRule>,
+    history: Vec<zdb_core.partition.partition_engine.SchemaHistoryEntry>,
+    schema_version: Option<u64>,
+    states: std.Map<u32, zdb_core.model.schema.IndexState>,
+    stored: std.Map<u32, zdb_core.model.schema.IndexDef>,
+    replicated: std.Map<u32, zdb_core.model.schema.IndexDef>,
+    pending: std.Map<u32, bool>,
+    retired: std.Map<u32, bool>,
     rls: zdb_core.security.rls_compiler.RlsEngine,
     boundaries: zdb_core.model.path.BoundaryRegistry,
 }
 
 priv fn PreparedCatalog.new() -> PreparedCatalog {
     PreparedCatalog {
+        rules: Vec.new(), history: Vec.new(), schema_version: .None,
+        states: std.Map.new(), stored: std.Map.new(), replicated: std.Map.new(),
+        pending: std.Map.new(), retired: std.Map.new(),
         rls: zdb_core.security.rls_compiler.RlsEngine.new(),
         boundaries: zdb_core.model.path.BoundaryRegistry.init_auto(),
     }
+}
+
+priv fn has_prefix(name: [u8], prefix: str) -> bool {
+    name.len() >= prefix.len() && std.bytes.eq(name[0u64..prefix.len()], prefix)
+}
+
+priv fn PreparedCatalog.observe_schema(
+    mut catalog: PreparedCatalog, name: [u8], value: [u8],
+) fails { SnapshotError } {
+    let rule_prefix = zdb_core.partition.partition_engine.schema_meta_prefix
+    let hist_prefix = zdb_core.partition.partition_engine.schema_hist_meta_prefix
+    if std.bytes.eq(name, zdb_core.partition.partition_engine.schema_version_meta_key) {
+        if value.len() != 8u64 || catalog.schema_version is .Some(_) { fail SnapshotError.CorruptSnapshot }
+        catalog.schema_version = .Some(std.bytes.load_u64_be(value, 0u64))
+    } else if has_prefix(name, rule_prefix) {
+        let rule = try { zdb_core.model.schema.decode_schema_rule(value)? } catch { _ => fail SnapshotError.CorruptSnapshot }
+        if rule.collection_pattern.len() == 0u64 || !std.bytes.eq(name[rule_prefix.len()..name.len()], rule.collection_pattern) {
+            fail SnapshotError.CorruptSnapshot
+        }
+        catalog.rules.push(move rule)
+    } else if has_prefix(name, hist_prefix) {
+        if name.len() != hist_prefix.len() + 8u64 { fail SnapshotError.CorruptSnapshot }
+        let ver = std.bytes.load_u64_be(name, hist_prefix.len())
+        let n = catalog.history.len()
+        if ver == 0u64 || (n > 0u64 && ver <= catalog.history[n - 1u64].version) {
+            fail SnapshotError.CorruptSnapshot
+        }
+        let rules = try { zdb_core.model.schema.decode_schema_rule_set(value)? }
+            catch { _ => fail SnapshotError.CorruptSnapshot }
+        if n >= zdb_core.partition.partition_engine.max_schema_history {
+            let _ = try { catalog.history.remove(0u64)? } catch { std.NotFound { .. } => fail SnapshotError.CorruptSnapshot }
+        }
+        catalog.history.push(zdb_core.partition.partition_engine.SchemaHistoryEntry { version: ver, rules: move rules })
+    }
+}
+
+priv fn replicated_id(name: [u8], prefix: str) -> u32 fails { SnapshotError } {
+    if name.len() != prefix.len() + 4u64 { fail SnapshotError.InvalidIndexDef }
+    std.bytes.load_u32_be(name, prefix.len())
+}
+
+priv fn PreparedCatalog.observe_state(
+    mut catalog: PreparedCatalog, id: u32, state: zdb_core.model.schema.IndexState,
+) fails { SnapshotError } {
+    if catalog.states.get_view(id) is .Some(prev) && prev != state { fail SnapshotError.InvalidIndexDef }
+    catalog.states.insert(id, state)
+}
+
+priv fn PreparedCatalog.observe(
+    mut catalog: PreparedCatalog, key: [u8], value: [u8],
+) needs { zdb_core.io.storage_io.StorageIo } fails { SnapshotError } {
+    if key.len() == 0u64 || key[0] != zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() { return }
+    let pos = 1u64
+    let pid = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => fail SnapshotError.CorruptSnapshot }
+    let meta = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => fail SnapshotError.CorruptSnapshot }
+    if pos != key.len() { fail SnapshotError.CorruptSnapshot }
+    let name = meta.view_of()
+    if zdb_core.consensus.raft_log.is_raft_internal_meta_key(name) || std.bytes.eq(name, snap_installing_meta_key) {
+        fail SnapshotError.CorruptSnapshot
+    }
+    if has_prefix(name, zdb_core.partition.index_manager.index_state_prefix) {
+        let (id, state) = try { zdb_core.partition.index_manager.decode_state_row(name, value)? }
+            catch { _ => fail SnapshotError.InvalidIndexDef }
+        catalog.observe_state(id, state)?
+    } else if has_prefix(name, "raft_index_state:") {
+        let id = replicated_id(name, "raft_index_state:")?
+        let state = try { zdb_core.partition.index_manager.decode_state_value(id, value)? }
+            catch { _ => fail SnapshotError.InvalidIndexDef }
+        catalog.observe_state(id, state)?
+    } else if has_prefix(name, "raft_index_def:") {
+        let id = replicated_id(name, "raft_index_def:")?
+        let off = 0u64
+        let def = try { zdb_core.consensus.raft.decode_index_def_body(value, mut off)? } catch { _ => fail SnapshotError.InvalidIndexDef }
+        if off != value.len() || id != def.id || catalog.replicated.contains(id) { fail SnapshotError.InvalidIndexDef }
+        catalog.replicated.insert(id, move def)
+    } else if std.bytes.eq(pid.view_of(), zdb_core.partition.security_catalog.catalog_partition_id) {
+        if has_prefix(name, "idx_publish:") || has_prefix(name, "retired_idx:") {
+            let pending = has_prefix(name, "idx_publish:")
+            let id = try {
+                zdb_core.partition.index_manager.decode_catalog_id(name, if pending { "idx_publish:" } else { "retired_idx:" })?
+            } catch { _ => fail SnapshotError.InvalidIndexDef }
+            if value.len() != 1u64 || value[0] != 1u8 { fail SnapshotError.InvalidIndexDef }
+            if pending { catalog.pending.insert(id, true) } else { catalog.retired.insert(id, true) }
+        } else if std.bytes.eq(name, "retired_idx_max") {
+            if value.len() != 4u64 { fail SnapshotError.InvalidIndexDef }
+        } else if has_prefix(name, zdb_core.partition.index_manager.index_def_prefix) {
+            let id = try { zdb_core.partition.index_manager.decode_catalog_id(name, zdb_core.partition.index_manager.index_def_prefix)? }
+                catch { _ => fail SnapshotError.InvalidIndexDef }
+            let def = try { zdb_core.partition.index_manager.IndexManager.decode_index_def(value)? }
+                catch { _ => fail SnapshotError.InvalidIndexDef }
+            if id != def.id || catalog.stored.contains(id) { fail SnapshotError.InvalidIndexDef }
+            catalog.stored.insert(id, move def)
+        } else {
+            catalog.observe_schema(name, value)?
+        }
+    }
+}
+
+// Partition states must agree with the explicit catalog. A replicated Ready
+// intent can still be waiting for local coverage. An old partition row may
+// also outlive its retired definition until that partition is collected.
+priv fn PreparedCatalog.check_rows(mut catalog: PreparedCatalog, indexes: [SnapshotIndex]) fails { SnapshotError } {
+    let n = catalog.history.len()
+    if n > 0u64 && catalog.history[n - 1u64].version > (catalog.schema_version ?? 0u64) {
+        fail SnapshotError.CorruptSnapshot
+    }
+    for si in indexes {
+        let def = si.as_index_def()
+        let pending = catalog.pending.remove(si.id) is .Some(_)
+        if pending && si.state != .Building { fail SnapshotError.InvalidIndexDef }
+        if catalog.retired.contains(si.id) && si.state != .Dropping { fail SnapshotError.InvalidIndexDef }
+        let state = catalog.states.remove(si.id)
+        if state is .Some(st) && st != si.state && si.state != .Dropping && !(st == .Ready && pending) {
+            fail SnapshotError.InvalidIndexDef
+        }
+        if catalog.stored.remove(si.id) is .Some(stored) {
+            if stored.name != si.name || !stored.same_layout(def) || (stored.state != si.state && state is .None) {
+                fail SnapshotError.InvalidIndexDef
+            }
+        }
+        if catalog.replicated.remove(si.id) is .Some(original) {
+            if original.name != si.name || !original.same_layout(def) { fail SnapshotError.InvalidIndexDef }
+        }
+    }
+    catalog.retired.for_each { id, _ => let _ = catalog.states.remove(id) }
+    if catalog.stored.len() != 0u64 || catalog.replicated.len() != 0u64 ||
+        catalog.states.len() != 0u64 || catalog.pending.len() != 0u64 { fail SnapshotError.InvalidIndexDef }
 }
 
 // Validate and compile the catalog before the first durable install batch.
@@ -2524,6 +2662,7 @@ priv fn PreparedCatalog.prepare(
     mut catalog: PreparedCatalog, policies: [SnapshotPolicy], indexes: [SnapshotIndex], boundaries: [SnapshotBoundary],
 ) fails { SnapshotError } {
     validate_snapshot_indexes(indexes)?
+    catalog.check_rows(indexes)?
     let patterns: std.Set<str> = std.Set.new()
     for sp in policies {
         if patterns.contains_str(sp.pattern) { fail SnapshotError.InvalidPolicy }
@@ -2554,7 +2693,7 @@ priv fn apply_catalog_metadata_from_parts(
     database_epoch: u64,
     security_version: u64,
     members: [SnapshotMember],
-    catalog: PreparedCatalog,
+    move catalog: PreparedCatalog,
     indexes: [SnapshotIndex],
 ) needs { zdb_core.io.storage_io.StorageIo } fails { SnapshotError } {
     defer {
@@ -2608,71 +2747,7 @@ priv fn apply_catalog_metadata_from_parts(
     }
     pe.replace_boundaries(catalog.boundaries)
 
-    reload_persisted_schemas_into_pe(pe)?
-
-    // Reload per-partition index states from 0x05 meta keys
-    let reloaded_pids: std.Set<str> = std.Set.new()
-    let meta_start: [u8; 1] = [zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8()]
-    let meta_end: [u8; 1] = [0x06u8]
-    let mit = try {
-        pe.lsm.iterator(meta_start, meta_end, .None)?
-    } catch {
-        _ => fail SnapshotError.StorageFailure
-    }
-    while true {
-        let opt = try {
-            mit.next()?
-        } catch {
-            _ => {
-                mit.close()
-                fail SnapshotError.StorageFailure
-            }
-        }
-        match move opt {
-            .None => break,
-            .Some(kv) => {
-                if kv.key.len() == 0u64 || kv.key[0] != zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() {
-                    continue
-                }
-                let pos: u64 = 1u64
-                let pid_res: Result<Vec<u8>, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                    .Ok(zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut pos)?)
-                } catch {
-                    e => .Err(e)
-                }
-                let pid_bytes = match move pid_res {
-                    .Ok(b) => move b,
-                    .Err(_) => continue,
-                }
-                let str_res: Result<str, SnapshotError> = try {
-                    .Ok(std.text.from_utf8(pid_bytes)?)
-                } catch {
-                    std.Malformed { .. } => .Err(SnapshotError.CorruptSnapshot)
-                }
-                let pid = match move str_res {
-                    .Ok(s) => move s,
-                    .Err(_) => continue,
-                }
-                if !reloaded_pids.contains(pid) {
-                    reloaded_pids.insert(pid.clone())
-                    try {
-                        zdb_core.partition.index_manager.IndexManager.load_index_states(
-                            pe.index_mgr,
-                            pe.lsm,
-                            pid,
-                            .None,
-                        )?
-                    } catch {
-                        _ => {
-                            mit.close()
-                            fail SnapshotError.StorageFailure
-                        }
-                    }
-                }
-            }
-        }
-    }
-    mit.close()
+    pe.publish_schema_catalog(move catalog.rules, catalog.schema_version ?? 0u64, move catalog.history, true)
 }
 
 pub fn install_snapshot(
@@ -2766,7 +2841,7 @@ pub fn install_snapshot_scoped_atomic(
         snap.database_epoch,
         snap.security_version,
         snap.members.view_of(),
-        catalog,
+        move catalog,
         snap.indexes.view_of(),
     )?
 }
@@ -2836,7 +2911,7 @@ pub fn install_snapshot_scoped_atomic_with_log(
         snap.database_epoch,
         snap.security_version,
         snap.members.view_of(),
-        catalog,
+        move catalog,
         snap.indexes.view_of(),
     )?
 }
@@ -2867,14 +2942,16 @@ priv fn stage_snapshot_kvs_to_batch(
     group_index: u32,
     eff_count: u32,
 ) -> (zdb_core.storage.wal.WriteBatch, bool) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SnapshotError } {
-    if eff_count <= 1u32 || group_index == 0u32 {
-        catalog.prepare(snap.policies.view_of(), snap.indexes.view_of(), snap.boundaries.view_of())?
-    }
+    let installs_catalog = eff_count <= 1u32 || group_index == 0u32
     let incoming_keys: Vec<Vec<u8>> = Vec.new()
     for kv in snap.kvs.view_of() {
         if key_belongs_to_group(kv.key.view_of(), group_index, eff_count) {
+            catalog.observe(kv.key.view_of(), kv.value.view_of())?
             incoming_keys.push(clone_bytes(kv.key.view_of()))
         }
+    }
+    if installs_catalog {
+        catalog.prepare(snap.policies.view_of(), snap.indexes.view_of(), snap.boundaries.view_of())?
     }
     sort_byte_keys(mut incoming_keys)
 
@@ -2983,10 +3060,9 @@ priv fn stage_snapshot_kvs_to_batch(
     (move wb, marker_written)
 }
 
-// Length prefixes suffice to locate the catalog. Do not allocate or
-// read a full key or value while checking a staged file before install.
-priv fn StagingReader.skip_bytes(mut r: StagingReader) needs { zdb_core.io.storage_io.StorageIo } fails { SnapshotError } {
-    let n = r.read_u32_le()?.to_u64()
+// The first pass reads metadata only. Seek past record bodies and large
+// secondary keys without copying them or retaining the staged snapshot.
+priv fn StagingReader.skip_n(mut r: StagingReader, n: u64) fails { SnapshotError } {
     if n > r.remaining() { fail SnapshotError.CorruptSnapshot }
     let buffered = r.buf_end - r.buf_start
     if n <= buffered {
@@ -2995,6 +3071,33 @@ priv fn StagingReader.skip_bytes(mut r: StagingReader) needs { zdb_core.io.stora
         r.buf_start = r.buf_end
         r.file_pos = r.file_pos + (n - buffered)
     }
+}
+
+priv fn StagingReader.inspect_kv(
+    mut r: StagingReader, mut catalog: PreparedCatalog, group_index: u32, eff_count: u32,
+) needs { zdb_core.io.storage_io.StorageIo } fails { SnapshotError } {
+    let n = r.read_u32_le()?.to_u64()
+    let max_frame = zdb_core.storage.wal.default_max_frame_bytes.to_u64()
+    if n == 0u64 || n > r.remaining() || n > max_frame { fail SnapshotError.CorruptSnapshot }
+    let family = r.read_u8()?
+    if family == zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() {
+        let key = Vec.filled(n, 0u8)
+        key[0] = family
+        r.read_exact(mut key.slice_mut(1u64, n))?
+        if key_belongs_to_group(key.view_of(), group_index, eff_count) {
+            let len = r.read_u32_le()?.to_u64()
+            if len > r.remaining() || len > max_frame - n { fail SnapshotError.CorruptSnapshot }
+            let value = Vec.filled(len, 0u8)
+            r.read_exact(mut value.slice_mut(0u64, len))?
+            catalog.observe(key.view_of(), value.view_of())?
+            return
+        }
+    } else {
+        r.skip_n(n - 1u64)?
+    }
+    let len = r.read_u32_le()?.to_u64()
+    if len > max_frame - n { fail SnapshotError.CorruptSnapshot }
+    r.skip_n(len)?
 }
 
 priv fn stage_reader_kvs_to_batch(
@@ -3009,8 +3112,7 @@ priv fn stage_reader_kvs_to_batch(
 ) -> (zdb_core.storage.wal.WriteBatch, StreamSnapTail) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SnapshotError } {
     let kv_start = reader.total_body_bytes - reader.remaining()
     for _ in 0u64..hdr.kv_count.to_u64() {
-        reader.skip_bytes()?
-        reader.skip_bytes()?
+        reader.inspect_kv(mut catalog, group_index, eff_count)?
     }
     let tail_bytes = reader.remaining()
     let tail = read_snapshot_tail(mut reader, hdr.ver)?
@@ -3161,7 +3263,7 @@ priv fn install_snapshot_from_reader_scoped_atomic(
         apply_catalog_metadata_from_parts(
             pe, move rls_mut, move membership_store, move security_tracker, move boundaries_mut,
             hdr.database_epoch, hdr.security_version,
-            tail.members.view_of(), catalog, tail.indexes.view_of(),
+            tail.members.view_of(), move catalog, tail.indexes.view_of(),
         )?
     } else {
         release_catalog_opts(move rls_mut, move membership_store, move security_tracker, move boundaries_mut)
@@ -3222,7 +3324,7 @@ priv fn install_snapshot_from_reader_scoped_atomic_with_log(
         apply_catalog_metadata_from_parts(
             pe, move rls_mut, move membership_store, move security_tracker, move boundaries_mut,
             hdr.database_epoch, hdr.security_version,
-            tail.members.view_of(), catalog, tail.indexes.view_of(),
+            tail.members.view_of(), move catalog, tail.indexes.view_of(),
         )?
     } else {
         release_catalog_opts(move rls_mut, move membership_store, move security_tracker, move boundaries_mut)
@@ -3986,7 +4088,10 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
             let prev_snapshot = rlog_dst.snapshot_index()
             let prev_last = rlog_dst.last_index()
             let old_rules = pe_dst.boundaries_snapshot()
-            for case_id in 0u64..6u64 {
+            let rule = zdb_core.model.schema.SchemaRule {
+                collection_pattern: r#"/items/$id"#, mode: .Strict, strict_fields: true,
+            }
+            for case_id in 0u64..18u64 {
                 let invalid = dec.duplicate()
                 invalid.database_epoch = epoch + 1u64
                 let expected = if case_id == 0u64 {
@@ -3999,6 +4104,39 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
                     invalid.policies.push(SnapshotPolicy { pattern: r#"/reports/$id"#, can_get: .Some("false") })
                     invalid.policies.push(SnapshotPolicy { pattern: r#"/reports/$id"#, can_get: .Some("true") })
                     SnapshotError.InvalidPolicy
+                } else if case_id >= 6u64 {
+                    let name = match case_id {
+                        6u64 => "idx_state:10",
+                        7u64 => "idx_state:99",
+                        8u64 => "idx_state:10",
+                        9u64 => "idx_state:010",
+                        10u64 => "idx_def:10",
+                        11u64 => "idx_publish:10",
+                        12u64 => "retired_idx:10",
+                        13u64 => "raft_index_state:",
+                        14u64 => "schema_version",
+                        15u64 => "schema:other",
+                        16u64 => "schema_hist:",
+                        _ => "schema_hist:",
+                    }
+                    let key = if case_id == 17u64 {
+                        zdb_core.partition.partition_engine.encode_schema_history_meta_key(1u64)
+                    } else { zdb_core.codec.storage_codec.encode_meta_key("__catalog__", name) }
+                    let value = match case_id {
+                        6u64 => [0u8, 0u8].to_vec(),
+                        8u64 => [zdb_core.model.schema.IndexState.Building.to_u8()].to_vec(),
+                        10u64 => {
+                            let conflicting = invalid.indexes[0].as_index_def()
+                            conflicting.geo_min_level = 3u8
+                            zdb_core.partition.index_manager.IndexManager.encode_index_def(conflicting)
+                        },
+                        11u64 | 12u64 => [1u8].to_vec(),
+                        15u64 => zdb_core.model.schema.encode_schema_rule(rule),
+                        17u64 => zdb_core.model.schema.encode_schema_rule_set([]),
+                        _ => [zdb_core.model.schema.IndexState.Ready.to_u8()].to_vec(),
+                    }
+                    invalid.kvs.push(SnapshotKv { key: move key, value: move value })
+                    if case_id >= 14u64 { SnapshotError.CorruptSnapshot } else { SnapshotError.InvalidIndexDef }
                 } else {
                     invalid.boundaries.push(SnapshotBoundary {
                         pattern: if case_id == 3u64 { "bad" } else { r#"/reports/$id"# },
@@ -4057,7 +4195,31 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
                 assert !has_incomplete_snapshot_install(lsm_dst, "__raft__")?
             }
 
-            let sender = SnapshotChunkSender.init_from_owned_slice(991u64, move enc, 1024u64)
+            // A pending replica can carry a Ready intent while its local
+            // search image is still building. Restore the local state and
+            // retain history for a delayed data group.
+            let valid = dec.duplicate()
+            valid.indexes[1].state = .Building
+            valid.kvs.push(SnapshotKv {
+                key: zdb_core.codec.storage_codec.encode_meta_key("items", "idx_state:11"),
+                value: [zdb_core.model.schema.IndexState.Ready.to_u8()].to_vec(),
+            })
+            valid.kvs.push(SnapshotKv {
+                key: zdb_core.partition.index_manager.publication_pending_key(11u32), value: [1u8].to_vec(),
+            })
+            valid.kvs.push(SnapshotKv {
+                key: zdb_core.codec.storage_codec.encode_meta_key("__catalog__", r#"schema:/items/$id"#),
+                value: zdb_core.model.schema.encode_schema_rule(rule),
+            })
+            valid.kvs.push(SnapshotKv {
+                key: zdb_core.partition.partition_engine.encode_schema_history_meta_key(1u64),
+                value: zdb_core.model.schema.encode_schema_rule_set([]),
+            })
+            valid.kvs.push(SnapshotKv {
+                key: zdb_core.codec.storage_codec.encode_meta_key("__catalog__", "schema_version"),
+                value: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8].to_vec(),
+            })
+            let sender = SnapshotChunkSender.init_from_owned_slice(991u64, valid.encode(), 1024u64)
             defer sender.close()
             let recv = SnapshotStagingReceiver.init(
                 15u64, 3u64, 991u64, sender.total_bytes, sender.total_chunks,
@@ -4079,6 +4241,11 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
                 pe_dst, .None, .None, .None, .None, mut rlog_dst, true, 0u32, 1u32,
             )?
 
+            assert pe_dst.active_schema_version() == 2u64
+            assert pe_dst.schema_rules_snapshot().len() == 1u64
+            assert std.sync.Shared.with_mutex(pe_dst.runtime) { rt =>
+                rt.schema_history.len() == 2u64 && rt.schema_history[0].version == 1u64
+            }
             match pe_dst.index_mgr.get_index(10u32) {
                 .Some(idx) => {
                     assert idx.kind == .Geo && idx.fields[0].direction == .Desc
@@ -4089,7 +4256,7 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
             }
             match pe_dst.index_mgr.get_index(11u32) {
                 .Some(idx) => {
-                    assert idx.kind == .Vector
+                    assert idx.kind == .Vector && idx.state == .Building
                     assert idx.vector_dims == 128u32
                     assert idx.vector_metric == .L2
                     assert idx.vector_m == 32u16

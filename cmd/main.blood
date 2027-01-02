@@ -254,17 +254,39 @@ test "CLI WAL refusal logs only the failure reason and exact recovery coordinate
     assert empty[5] == zdb_server.logger.Field.uint("manifest_floor", 7u64)
 }
 
+priv fn catalog_fields(issue: zdb_core.io.storage_io.RecoveryIssue) -> [zdb_server.logger.Field; 2] {
+    [
+        zdb_server.logger.Field.str("reason", recovery_name(issue.reason)),
+        if issue.index_id is .Some(id) { zdb_server.logger.Field.uint("index_id", id.to_u64()) }
+        else { zdb_server.logger.Field.str("index_id", "unknown") },
+    ]
+}
+
+test "CLI index refusal identifies the catalog error without record contents" {
+    let encoding = zdb_core.io.storage_io.RecoveryReason.IndexEncoding
+    for reason in [encoding, .IndexLayout, .IndexConflict] {
+        let issue = zdb_core.io.storage_io.RecoveryIssue {
+            reason, segment_id: 0u64, byte_offset: 0u64, verified_seq: 0u64, required_seq: 0u64,
+        }
+        assert catalog_fields(issue)[1] == zdb_server.logger.Field.str("index_id", "unknown")
+        issue.index_id = .Some(35u32)
+        let name = match reason {
+            .IndexEncoding => "IndexEncoding",
+            .IndexLayout => "IndexLayout",
+            _ => "IndexConflict",
+        }
+        assert catalog_fields(issue)[0] == zdb_server.logger.Field.str("reason", name)
+        assert catalog_fields(issue)[1] == zdb_server.logger.Field.uint("index_id", 35u64)
+    }
+}
+
 priv fn log_recovery_issue(log: zdb_server.logger.Logger) needs {
     zdb_core.io.storage_io.StorageIo, std.sys.Stdio, std.sys.Clock,
 } {
     if zdb_core.io.storage_io.StorageIo.recovery_issue() is .Some(issue) {
         match issue.reason {
             .IndexEncoding | .IndexLayout | .IndexConflict => {
-                log.err("storage", "index catalog recovery refused", [
-                    zdb_server.logger.Field.str("reason", recovery_name(issue.reason)),
-                    if issue.index_id is .Some(id) { zdb_server.logger.Field.uint("index_id", id.to_u64()) }
-                    else { zdb_server.logger.Field.str("index_id", "unknown") },
-                ])
+                log.err("storage", "index catalog recovery refused", catalog_fields(issue))
             },
             _ => log.err("storage", "WAL recovery refused", recovery_fields(issue)),
         }

@@ -65,6 +65,8 @@ pub enum StepOutcome {
 
 @derive(Show)
 pub struct JobProgress {
+    pub alignment_pending: bool = false,
+    pub alignment_deferrals: u64 = 0u64,
     pub index_id: u32,
     pub partition_id: str,
     pub phase: BuildPhase,
@@ -94,6 +96,7 @@ priv fn SearchImage.apply(
 }
 
 priv struct BuildJob {
+    alignment_deferrals: u64 = 0u64,
     alignment_pending: bool = false,
     image: SearchImage = .Empty,
     def: zdb_core.model.schema.IndexDef,
@@ -209,6 +212,8 @@ priv fn clone_job_progress(j: BuildJob) -> JobProgress {
         .Some(ck) => .Some(ck.clone()),
     }
     JobProgress {
+        alignment_pending: j.alignment_pending,
+        alignment_deferrals: j.alignment_deferrals,
         index_id: j.def.id,
         partition_id: j.partition_id.clone(),
         phase: j.phase,
@@ -617,6 +622,21 @@ pub fn OnlineIndexBuilder.active_job_phase(b: OnlineIndexBuilder, index_id: u32)
     }
 }
 
+// Reporting does not clone the job's path cursor. A busy partition
+// generates at most one warning per doubling of deferred attempts.
+pub fn OnlineIndexBuilder.alignment_warning(
+    b: OnlineIndexBuilder, partition_id: str, index_id: u32,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex(b.inner) { st =>
+        let .Some(i) = job_position(st, partition_id, index_id) else { return .None }
+        let count = st.jobs[i].alignment_deferrals
+        if st.jobs[i].alignment_pending && count >= 8u64 && (count & (count - 1u64)) == 0u64 {
+            return .Some(count)
+        }
+        .None
+    }
+}
+
 pub fn OnlineIndexBuilder.job_progress_for_partition(
     b: OnlineIndexBuilder,
     partition_id: str,
@@ -874,6 +894,7 @@ priv fn commit_progress(
     p: JobProgress, catchup_rev: u64, catchup_ord: u32, move image: SearchImage,
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
     let next = BuildJob {
+        alignment_deferrals: p.alignment_deferrals,
         image: move image,
         def: def.clone(), partition_id: p.partition_id.clone(), phase: p.phase,
         scanned_records: p.scanned_records, indexed_keys: p.indexed_keys, catchup_events: p.catchup_events,
@@ -904,6 +925,7 @@ priv fn restart_search(
     let rev = try { b.pe.current_revision(p.partition_id, .Some(snap.seq))? }
         catch { _ => fail OnlineBuildError.StorageFailure }
     let fresh = BuildJob {
+        alignment_deferrals: p.alignment_deferrals,
         def: def.clone(), partition_id: p.partition_id.clone(), phase: .Backfilling,
         scanned_records: 0u64, indexed_keys: 0u64, catchup_events: 0u64,
         snapshot_revision: rev, snapshot: .Some(snap), cursor_key: .None,
@@ -932,6 +954,7 @@ priv fn retain_for_alignment(
         if job_position(st, p.partition_id, p.index_id) is .Some(i) {
             st.jobs[i].image = move image
             st.jobs[i].alignment_pending = true
+            st.jobs[i].alignment_deferrals = p.alignment_deferrals + 1u64
             st.jobs[i].catchup_events = p.catchup_events
             st.jobs[i].catchup_rev = revision + 1u64
             st.jobs[i].catchup_ord = 0u32
@@ -2185,7 +2208,14 @@ test "online search images page records and changes, restart from a fresh snapsh
                         // Retry without a successful preparation. Neither a checkpoint
                         // write nor a second backfill should be necessary here.
                         let seq = lsm.latest_seq()
-                        assert worker.step_prepared("items", def.id)? == .Progressed
+                        assert after.alignment_pending && after.alignment_deferrals == 1u64
+                        for attempt in 2u64..18u64 {
+                            assert worker.step_prepared("items", def.id)? == .Progressed
+                            let warning = worker.alignment_warning("items", def.id)
+                            if attempt == 8u64 || attempt == 16u64 { assert warning == .Some(attempt) }
+                            else { assert warning is .None }
+                        }
+                        assert worker.job_progress(def.id).get()?.alignment_deferrals == 17u64
                         assert lsm.latest_seq() == seq
                         assert worker.job_progress(def.id).get()?.scanned_records == 7u64
                         assert !worker.ready_for_publication(def.id)?
@@ -2200,6 +2230,11 @@ test "online search images page records and changes, restart from a fresh snapsh
                 assert pe.index_mgr.get_index(def.id).get()?.state == .Building
                 if mode >= 3u64 {
                     assert worker.publish_local_if_complete(def.id)?
+                    // Immediately after publication, before a read or commit
+                    // has refreshed the catalog generation, there is no drift.
+                    assert worker.validate_and_repair_index("items", def.id, false)? == (1u64, 0u64)
+                    assert worker.validate_and_repair_index("items", def.id, true)? == (1u64, 0u64)
+                    assert worker.alignment_warning("items", def.id) is .None
                     // The newly built scope includes the edit at revision 8.
                     // No revision-7 reader may access that data.
                     if vector {
