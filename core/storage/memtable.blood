@@ -3,6 +3,8 @@ namespace zdb_core.storage.memtable
 pub const default_max_memtable_bytes: u64 = 4 * 1024 * 1024
 priv const max_height: u64 = 12
 priv const null_node: u64 = 0u64
+priv const directory_min_entries: u64 = 1024u64
+priv const directory_probe_limit: u64 = 32u64
 priv const header_bytes: u64 = 16u64
 priv const packed_flag: u64 = 2u64
 priv const displacement_mask: u64 = 248u64
@@ -128,6 +130,8 @@ pub enum MemCallbackOutcome {
 /// range tombstones, MVCC snapshot reads, and zero-stall immutable handoff.
 pub struct MemTable {
     priv arena: Vec<u8>,
+    priv heads: Vec<u32>,
+    priv distinct: u64 = 0u64,
     priv current_height: u64 = 1,
     max_bytes: u64,
     approx_bytes: u64 = 0,
@@ -141,6 +145,7 @@ pub struct MemTable {
 pub fn MemTable.new(max_bytes: u64, rng_seed: u64) -> MemTable {
     MemTable {
         arena: Vec.filled(header_bytes + 8u64 * max_height, 0u8),
+        heads: Vec.new(),
         current_height: 1,
         max_bytes: max_bytes,
         approx_bytes: 0,
@@ -305,6 +310,9 @@ pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value
         set_node_next(mut m, prev[l], l, idx)
     }
     if !replace { m.entry_count = m.entry_count + 1u64 }
+    if m.entry_count >= directory_min_entries {
+        update_directory(mut m, idx, replace)
+    }
 }
 
 priv fn append_node(
@@ -353,6 +361,79 @@ pub fn MemTable.max_covering_range_tombstone(m: MemTable, user_key: [u8], snapsh
     m.range_tombstones.covering(user_key, snapshot_seq)
 }
 
+// Large tables also index the first skip-list node of every user key.
+// The directory owns only arena offsets. Tombstones and values stay in
+// the ordered nodes, and historical snapshots use the ordered seek.
+priv fn directory_slot(m: MemTable, key: [u8]) -> Option<u64> {
+    let bits = std.hash.wyhash(key, 0u64)
+    let mask = m.heads.len() - 1u64
+    let slot = bits & mask
+    let step = ((bits >> 32) | 1u64) & mask
+    for i in 0u64..directory_probe_limit {
+        let node = m.heads[slot].to_u64()
+        if node == null_node || std.bytes.eq(key, node_key(m, node)) { return .Some(slot) }
+        slot = (slot + step) & mask
+    }
+    .None
+}
+
+priv fn index_node(mut m: MemTable, idx: u64) -> bool {
+    let .Some(slot) = directory_slot(m, node_key(m, idx)) else { return false }
+    let head = m.heads[slot].to_u64()
+    if head == null_node {
+        m.distinct = m.distinct + 1u64
+    } else if std.bytes.load_u64_le(m.arena.view_of(), head) > std.bytes.load_u64_le(m.arena.view_of(), idx) {
+        return true
+    }
+    m.heads[slot] = idx.to_u32()
+    true
+}
+
+priv fn discard_directory(mut m: MemTable) {
+    m.approx_bytes = m.approx_bytes - m.heads.len() * 4u64
+    m.heads = Vec.new()
+    m.distinct = 0u64
+}
+
+// Keep a complete index or none at all. Excessive collisions, large
+// offsets or insufficient table space fall back to the skip list.
+priv fn update_directory(mut m: MemTable, idx: u64, replace: bool) {
+    let slots = m.heads.len()
+    if slots == 0u64 && (replace || m.entry_count != directory_min_entries) { return }
+    if idx > std.u32.MAX.to_u64() {
+        discard_directory(mut m)
+        return
+    }
+    if slots > 0u64 && m.distinct * 4u64 < slots * 3u64 {
+        if !index_node(mut m, idx) { discard_directory(mut m) }
+        return
+    }
+    let capacity = if slots == 0u64 { directory_min_entries * 2u64 } else { slots * 2u64 }
+    discard_directory(mut m)
+    if capacity * 4u64 > m.max_bytes.saturating_sub(m.approx_bytes) { return }
+    m.heads = Vec.filled<u32>(capacity, 0u32)
+    m.approx_bytes = m.approx_bytes + capacity * 4u64
+    let current = node_next(m, 0u64, 0u64)
+    while current != null_node {
+        if !index_node(mut m, current) {
+            discard_directory(mut m)
+            return
+        }
+        current = node_next(m, current, 0u64)
+    }
+}
+
+@inline(always)
+priv fn point_candidate(m: MemTable, key: [u8], snapshot: u64) -> u64 {
+    if m.heads.len() > 0u64 && directory_slot(m, key) is .Some(slot) {
+        let head = m.heads[slot].to_u64()
+        if head == null_node || std.bytes.load_u64_le(m.arena.view_of(), head) <= snapshot {
+            return head
+        }
+    }
+    find_first_visible_node(m, key, snapshot)
+}
+
 priv fn find_first_visible_node(m: MemTable, user_key: [u8], snapshot_seq: u64) -> u64 {
     let cur: u64 = 0u64
     let lvl: u64 = m.current_height
@@ -376,7 +457,7 @@ priv fn find_first_visible_node(m: MemTable, user_key: [u8], snapshot_seq: u64) 
 /// Looks up `user_key` at `snapshot_seq` within this MemTable (including RangeTombstones).
 pub fn MemTable.get(m: MemTable, user_key: [u8], snapshot_seq: u64) -> MemLookupResult {
     let rt_seq = m.max_covering_range_tombstone(user_key, snapshot_seq)
-    let cand = find_first_visible_node(m, user_key, snapshot_seq)
+    let cand = point_candidate(m, user_key, snapshot_seq)
     if cand != null_node {
         let cn = read_node(m, cand)
         if std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], user_key) && cn.seq <= snapshot_seq {
@@ -405,7 +486,7 @@ pub fn MemTable.get_with_callback(
     on_found: ([u8]) -> () from { on_found },
 ) -> MemCallbackOutcome {
     let rt_seq = m.max_covering_range_tombstone(user_key, snapshot_seq)
-    let cand = find_first_visible_node(m, user_key, snapshot_seq)
+    let cand = point_candidate(m, user_key, snapshot_seq)
     if cand != null_node {
         let cn = read_node(m, cand)
         if std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], user_key) && cn.seq <= snapshot_seq {
@@ -642,7 +723,7 @@ test "MemTable contiguous arena keeps unaligned offsets, same-sequence replaceme
         }
     }
     assert mem.arena.len() > sizes && mem.entry_count == 1027u64
-    assert mem.approx_bytes() == mem.arena.len() - header_bytes - 8u64 * max_height
+    assert mem.approx_bytes() == mem.arena.len() - header_bytes - 8u64 * max_height + mem.heads.len() * 4u64
     let count: u64 = 0
     while cursor.has_next() {
         let _ = cursor.next_with(mem) { k, seq, kind, v =>
@@ -689,4 +770,34 @@ test "MemTable compressed values retain MVCC ordering, decode limits and callbac
     mem.put("a", 2u64, .Put, "small")
     let .Found { value: latest, .. } = mem.get("a", 2u64) else { assert false }
     assert std.bytes.eq(latest.view_of(), "small")
+}
+
+test "MemTable point directory agrees with ordered seek across resize, replacement and older snapshots" {
+    let m = MemTable.new(1024u64 * 1024u64, 839u64)
+    for i in 0u64..4096u64 {
+        let k = "item/${i}"
+        m.put(k, 5u64, .Put, "five")
+        m.put(k, 1u64, .Put, "one")
+        if i % 3u64 == 0u64 { m.put(k, 5u64, .Put, "replacement") }
+        if i % 5u64 == 0u64 { m.put(k, 9u64, .Tombstone, "") }
+    }
+    m.add_range_tombstone("item/2", "item/3", 7u64)
+    assert m.distinct == 4096u64 && m.heads.len() >= 8192u64
+    for i in 0u64..4096u64 {
+        let k = "item/${i}"
+        for seq in [0u64, 1u64, 5u64, 7u64, 9u64] {
+            assert point_candidate(m, k, seq) == find_first_visible_node(m, k, seq)
+        }
+        let .Found { value, .. } = m.get(k, 5u64) else { assert false }
+        assert std.bytes.eq(value.view_of(), if i % 3u64 == 0u64 { "replacement" } else { "five" })
+    }
+    assert m.get("item/211", 7u64) == .Deleted(7u64)
+    assert m.get("item/25", 9u64) == .Deleted(9u64)
+    assert m.get("item/40000", 9u64) == .NotFound
+    let bytes = m.approx_bytes()
+    let charged = 4u64 * m.heads.len()
+    discard_directory(mut m)
+    assert m.approx_bytes() == bytes - charged
+    assert m.get("item/211", 7u64) == .Deleted(7u64)
+    assert m.get("item/25", 9u64) == .Deleted(9u64)
 }
