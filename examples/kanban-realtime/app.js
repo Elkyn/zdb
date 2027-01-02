@@ -1,5 +1,5 @@
-import { ZdbClient } from "/sdk/client.ts";
-import { OfflineZdbClient } from "/sdk/offline/index.ts";
+import { HemefoxClient } from "/sdk/client.ts";
+import { OfflineHemefoxClient } from "/sdk/offline/index.ts";
 import {
   CARDS_COLLECTION,
   STATUSES,
@@ -13,13 +13,13 @@ import {
 const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
 const WS_URL = `${wsProto}//${window.location.host}/ws`;
 
-// Real @zdb/sdk native binary WebSocket transport + Offline-first client (IndexedDB cache + outbox + 0ms RAM mirror)
-const transport = new ZdbClient({
+// Share one WebSocket transport with the offline client.
+const transport = new HemefoxClient({
   url: WS_URL,
   autoReconnect: false,
 });
 
-const db = new OfflineZdbClient({
+const db = new OfflineHemefoxClient({
   transport,
   storageDbName: "zdb_kanban_realtime_v2",
   online: false,
@@ -138,7 +138,7 @@ async function refreshExplainBadge() {
   const pill = document.getElementById("explainPill");
   if (!pill) return;
   if (!db.isOnline()) {
-    pill.textContent = "explain: local RAM mirror (0ms)";
+    pill.textContent = "Local result · offline";
     return;
   }
   try {
@@ -176,7 +176,7 @@ async function restartLiveWatch() {
   }
   if (gen !== watchGeneration) return;
 
-  // Live query via native WebSocket SUBSCRIBE_REQ + local 0ms ReactiveMirror overlay (ZERO polling!)
+  // Combine the subscription with pending edits.
   const query = buildFilteredQuery(db.at(CARDS_COLLECTION));
   const unsub = await query.watch((env) => {
     if (gen !== watchGeneration) return;
@@ -412,7 +412,7 @@ async function toggleOfflineMode() {
     await transport.close().catch(() => {});
     updateConnectionUi();
     await refreshExplainBadge();
-    showToast("Offline mode active — edits queue in IndexedDB with 0ms UI updates", "warn");
+    showToast("Offline. Edits will wait in IndexedDB until you reconnect.", "warn");
   } else {
     state.manualOffline = false;
     updateConnectionUi();

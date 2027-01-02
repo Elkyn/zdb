@@ -2962,7 +2962,7 @@ test "Dynamic boundaries persist across restart + /studio + /admin/schema + /adm
 
                     let st = http_get_body(addr, "/studio")?
                     assert st.status == 200u16
-                    assert st.body_str().contains("ZDB Studio")
+                    assert st.body_str().contains("Hemefox Studio")
 
                     let bresp = send_admin_http(
                         addr, "POST", "/admin/boundaries", .None,
@@ -2973,7 +2973,7 @@ test "Dynamic boundaries persist across restart + /studio + /admin/schema + /adm
 
                     let mresp = send_admin_http(
                         addr, "POST", "/admin/mutate", .None,
-                        r#"{"path":"/workspaces/ws1/tasks/t1","op":"set","payload":{"title":"Ship ZDB","status":"doing","priority":1}}"#,
+                        r#"{"path":"/workspaces/ws1/tasks/t1","op":"set","payload":{"title":"Ship Hemefox","status":"doing","priority":1}}"#,
                     )?
                     assert mresp.status == 200u16
                     assert mresp.body_str().contains(r#""ok":true"#)
@@ -3025,7 +3025,7 @@ test "Dynamic boundaries persist across restart + /studio + /admin/schema + /adm
                         r#"{"collection":"/workspaces/ws1/tasks","limit":20}"#,
                     )?
                     assert q.status == 200u16
-                    assert q.body_str().contains("Ship ZDB")
+                    assert q.body_str().contains("Ship Hemefox")
                     assert q.body_str().contains(r#""explain""#)
 
                     // Zero-config schemaless auto-boundary

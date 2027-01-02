@@ -900,7 +900,7 @@ function updateSdkSnippets() {
     `  -H "X-ZDB-Studio: 1" \\`,
   ];
   if (hasTok) {
-    curlLines.push(`  -H "Authorization: Bearer $ZDB_JWT" \\`);
+    curlLines.push(`  -H "Authorization: Bearer $HEMEFOX_TOKEN" \\`);
   }
   const jsonPayload = JSON.stringify(body, null, 2).replace(/'/g, "'\\''");
   curlLines.push(`  -d '${jsonPayload}'`);
@@ -2434,7 +2434,7 @@ async function runRlsSimulate() {
       ? `RLS Simulator Endpoint Unavailable (HTTP ${r.status || "ERR"})`
       : `Simulation Rejected (HTTP ${r.status})`;
     const errDetail = (r.data && (r.data.message || r.data.error)) || (isUnsupported
-      ? "This zdb-server build does not expose POST /admin/rls/simulate yet."
+      ? "Policy simulation is unavailable on this server."
       : "Request failed.");
     box.innerHTML = `
       <div class="sim-verdict fallback">
@@ -2448,7 +2448,7 @@ async function runRlsSimulate() {
         <div style="font-size:12px;line-height:1.5">${escapeHtml(errDetail)}</div>
         ${isUnsupported ? `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:#fde68a">
-            <span>Upgrade <code>zdb-server</code> for dry-run policy simulation, or test live collection queries with <strong>Test As (RLS)</strong> in Data Explorer.</span>
+            <span>Test a live query with <strong>Test As (RLS)</strong> in Data Explorer.</span>
             <button type="button" class="btn btn-purple btn-xs" data-action="openRlsSimulatorInExplorer">Open Explorer Test As →</button>
           </div>
         ` : ""}
@@ -2499,7 +2499,7 @@ async function compactRaft() {
 }
 
 /* ===========================
-   ZDB v1 Binary Wire Protocol (Real Live WebSocket)
+   WebSocket protocol v1
    =========================== */
 
 class WireWriter {

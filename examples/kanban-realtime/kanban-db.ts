@@ -1,6 +1,6 @@
 import {
   ErrorCode,
-  ZdbClient,
+  HemefoxClient,
   ZdbError,
   type EnsureIndexInput,
   type IndexDef,
@@ -55,7 +55,7 @@ export const SEED_CARDS: ReadonlyArray<{ id: string; card: Omit<KanbanCard, "upd
   {
     id: "card-1",
     card: {
-      title: "Migrate Kanban to @zdb/sdk WebSocket",
+      title: "Connect the board to Hemefox",
       description: "Replace HTTP polling with native binary WebSocket .watch() live queries.",
       status: "done",
       priority: "high",
@@ -78,7 +78,7 @@ export const SEED_CARDS: ReadonlyArray<{ id: string; card: Omit<KanbanCard, "upd
     id: "card-3",
     card: {
       title: "Drag cards while Offline",
-      description: "Toggle Go Offline, move or edit cards with 0ms optimistic updates, then Reconnect & Sync.",
+      description: "Toggle Go Offline, move or edit cards while offline, then Reconnect & Sync.",
       status: "doing",
       priority: "urgent",
       assignee: "carol",
@@ -110,7 +110,7 @@ export const SEED_CARDS: ReadonlyArray<{ id: string; card: Omit<KanbanCard, "upd
   {
     id: "card-6",
     card: {
-      title: "Inspect query plans in ZDB Studio",
+      title: "Inspect query plans in Hemefox Studio",
       description: "Open /studio to browse /boards/main/cards, indexes, and live metrics.",
       status: "todo",
       priority: "low",
@@ -121,16 +121,16 @@ export const SEED_CARDS: ReadonlyArray<{ id: string; card: Omit<KanbanCard, "upd
 ];
 
 export function cardsCollection(
-  db: Pick<ZdbClient, "collection">,
+  db: Pick<HemefoxClient, "collection">,
   collectionPath = CARDS_COLLECTION,
 ): ZdbCollectionRef<KanbanCard> {
   return db.collection<KanbanCard>(collectionPath);
 }
 
 /**
- * Idempotently provisions all Kanban board indexes via ZDB's native WebSocket AdminIndex RPC.
+ * Idempotently provisions all Kanban board indexes via Hemefox's native WebSocket AdminIndex RPC.
  */
-export async function ensureKanbanIndexes(client: ZdbClient): Promise<IndexDef[]> {
+export async function ensureKanbanIndexes(client: HemefoxClient): Promise<IndexDef[]> {
   let latest: IndexDef[] = [];
   for (const def of KANBAN_INDEXES) {
     latest = await client.ensureIndex(def);
@@ -139,11 +139,11 @@ export async function ensureKanbanIndexes(client: ZdbClient): Promise<IndexDef[]
 }
 
 /**
- * Runs a query/explain operation and transparently creates any missing index if ZDB
+ * Runs a query/explain operation and transparently creates any missing index if Hemefox
  * responds with ErrorCode.INDEX_REQUIRED + err.suggestedIndex, then retries once.
  */
 export async function withAutoIndex<T>(
-  client: ZdbClient,
+  client: HemefoxClient,
   op: () => Promise<T>,
   onIndexCreated?: (name: string) => void,
 ): Promise<T> {
@@ -160,9 +160,9 @@ export async function withAutoIndex<T>(
 }
 
 /**
- * Seeds initial Kanban cards via the typed ZDB collection API if the board is empty.
+ * Seeds initial Kanban cards via the typed Hemefox collection API if the board is empty.
  */
-export async function seedKanbanBoard(client: ZdbClient): Promise<number> {
+export async function seedKanbanBoard(client: HemefoxClient): Promise<number> {
   const existing = await cardsCollection(client).limit(1).get();
   if (existing.length > 0) return 0;
 

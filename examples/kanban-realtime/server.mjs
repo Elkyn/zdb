@@ -1,12 +1,5 @@
 #!/usr/bin/env node
-/**
- * Zero-build launcher for the ZDB Realtime Offline-First Kanban Demo.
- *
- * - Spawns `zdb-server --dev` automatically (or attaches to an existing ZDB server via `ZDB_URL` / `--zdb-url`).
- * - Provisions indexes & seeds starter cards using the real `@zdb/sdk` (`ZdbClient`) over native binary WebSocket.
- * - Serves the SPA + on-the-fly type-stripped `@zdb/sdk` ES modules (`node:module` `stripTypeScriptTypes`).
- * - Proxies `/ws` WebSocket upgrades and `/studio`, `/readyz`, `/metrics` directly to `zdb-server`.
- */
+// Local Kanban board, WebSocket proxy and SDK module server.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -15,7 +8,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ZdbClient } from "../../sdks/typescript/src/client.ts";
+import { HemefoxClient } from "../../sdks/typescript/src/client.ts";
 import { ensureKanbanIndexes, seedKanbanBoard } from "./kanban-db.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,11 +23,11 @@ function parseArg(flag) {
   return hit ? hit.slice(prefix.length) : undefined;
 }
 
-const externalZdbUrl = parseArg("--zdb-url") || process.env.ZDB_URL || "";
-const zdbPort = Number(parseArg("--zdb-port") || process.env.ZDB_PORT || 7654);
+const externalZdbUrl = parseArg("--hemefox-url") || process.env.HEMEFOX_URL || parseArg("--zdb-url") || process.env.ZDB_URL || "";
+const zdbPort = Number(parseArg("--hemefox-port") || process.env.HEMEFOX_PORT || parseArg("--zdb-port") || process.env.ZDB_PORT || 7654);
 const webPort = Number(parseArg("--port") || process.env.WEB_PORT || 3000);
-const dataDir = path.resolve(parseArg("--data-dir") || process.env.ZDB_DATA_DIR || path.join(__dirname, ".zdb_kanban_data"));
-const serverBin = process.env.ZDB_BIN || path.join(repoRoot, "zig-out/bin/zdb-server");
+const dataDir = path.resolve(parseArg("--data-dir") || process.env.HEMEFOX_DATA_DIR || process.env.ZDB_DATA_DIR || path.join(__dirname, ".zdb_kanban_data"));
+const serverBin = process.env.HEMEFOX_SERVER_BIN || process.env.ZDB_BIN || path.join(repoRoot, "build/bin/hemefox");
 
 export const MAX_PROXY_BODY_BYTES = 1024 * 1024; // 1 MiB
 
@@ -177,8 +170,8 @@ async function startKanbanServer() {
     zdbTargetPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
   } else {
     if (!fs.existsSync(serverBin)) {
-      console.error(`Missing ${serverBin}. Build it first with: zig build server`);
-      console.error(`Or connect to a running server with: ZDB_URL=http://127.0.0.1:7654 node examples/kanban-realtime/server.mjs`);
+      console.error(`Missing ${serverBin}. Build it first with: scripts/build.sh server`);
+      console.error(`Or connect to a running server with: HEMEFOX_URL=http://127.0.0.1:7654 node examples/kanban-realtime/server.mjs`);
       process.exit(1);
     }
     zdbHost = "127.0.0.1";
@@ -188,6 +181,7 @@ async function startKanbanServer() {
       serverBin,
       [
         "--dev",
+        `--allowed-origins=http://127.0.0.1:${webPort}`,
         `--listen=${zdbHost}:${zdbTargetPort}`,
         `--data-dir=${dataDir}`,
       ],
@@ -195,7 +189,7 @@ async function startKanbanServer() {
     );
     zdbProc.on("exit", (code, signal) => {
       if (signal !== "SIGTERM" && signal !== "SIGINT" && code !== 0 && code !== null) {
-        console.error(`zdb-server exited unexpectedly (code=${code}, signal=${signal})`);
+        console.error(`hemefox exited unexpectedly (code=${code}, signal=${signal})`);
       }
     });
   }
@@ -212,19 +206,19 @@ async function startKanbanServer() {
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    throw new Error(`zdb-server at ${zdbOrigin} did not become ready in time`);
+    throw new Error(`hemefox at ${zdbOrigin} did not become ready in time`);
   }
 
   await waitReady();
 
-  // Bootstrap indexes & initial demo cards using the real @zdb/sdk over native WebSocket
-  const bootstrapClient = new ZdbClient({ url: zdbWsUrl, clientId: "kanban-bootstrap" });
+  // Bootstrap indexes & initial demo cards using the real @hemefox/sdk over native WebSocket
+  const bootstrapClient = new HemefoxClient({ url: zdbWsUrl, clientId: "kanban-bootstrap" });
   await bootstrapClient.connect();
   try {
     const indexes = await ensureKanbanIndexes(bootstrapClient);
     const seeded = await seedKanbanBoard(bootstrapClient);
     console.log(
-      `⚡ @zdb/sdk connected (${zdbWsUrl}) · ${indexes.length} index(es) ready` +
+      `@hemefox/sdk connected (${zdbWsUrl}) · ${indexes.length} index(es) ready` +
         (seeded > 0 ? ` · seeded ${seeded} starter cards` : ""),
     );
   } finally {
@@ -298,6 +292,11 @@ async function startKanbanServer() {
         return;
       }
 
+      if (pathname === "/favicon.png") {
+        sendStatic(res, 200, "image/png", fs.readFileSync(path.join(repoRoot, "docs/assets/favicon-32.png")));
+        return;
+      }
+
       if (pathname === "/app.js") {
         sendStatic(res, 200, "application/javascript; charset=utf-8", fs.readFileSync(path.join(__dirname, "app.js"), "utf8"));
         return;
@@ -326,7 +325,7 @@ async function startKanbanServer() {
         return;
       }
 
-      // Reverse-proxy ZDB Studio & health/metrics endpoints to zdb-server
+      // Reverse-proxy Hemefox Studio & health/metrics endpoints to hemefox
       if (
         pathname === "/studio" ||
         pathname === "/studio.js" ||
@@ -357,7 +356,7 @@ async function startKanbanServer() {
     }
   });
 
-  // Native TCP WebSocket upgrade proxy for /ws -> zdb-server:/ws
+  // Native TCP WebSocket upgrade proxy for /ws -> hemefox:/ws
   webSrv.on("upgrade", (req, clientSocket, head) => {
     if (
       !isAllowedLoopbackHost(req.headers.host) ||
@@ -419,9 +418,9 @@ async function startKanbanServer() {
   process.on("SIGTERM", shutdown);
 
   webSrv.listen(webPort, "127.0.0.1", () => {
-    console.log(`\n⚡ ZDB Realtime Kanban running at: http://127.0.0.1:${webPort}`);
-    console.log(`⚡ Native WebSocket endpoint:      ws://127.0.0.1:${webPort}/ws  ->  ${zdbWsUrl}`);
-    console.log(`⚡ Embedded ZDB Studio:            http://127.0.0.1:${webPort}/studio\n`);
+    console.log(`\nHemefox Kanban http://127.0.0.1:${webPort}`);
+    console.log(`Native WebSocket endpoint:      ws://127.0.0.1:${webPort}/ws  ->  ${zdbWsUrl}`);
+    console.log(`Hemefox Studio            http://127.0.0.1:${webPort}/studio\n`);
   });
 }
 
