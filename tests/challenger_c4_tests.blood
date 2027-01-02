@@ -490,6 +490,14 @@ test "c4.admin.restore_containment_and_relative_paths: symlink escapes, prefix t
                 )?
                 assert r5b.status == 400u16
 
+                for bad_node in ["false", "null", "\"\"", "\"a/b\"", "\"..\""] {
+                    let invalid = zdb_tests.support.http_helpers.send_http_json_bearer(
+                        addr, "POST", "/admin/restore", .Some(adm_jwt.clone()),
+                        "{\"backup_id\":\"b1\",\"target_data_dir\":\"${restore_root}/good_db\",\"node_id\":$bad_node}",
+                    )?
+                    assert invalid.status == 400u16
+                }
+
                 // 6. archive_endpoint & archive_bucket caller override rejected with 403
                 let r6a = zdb_tests.support.http_helpers.send_http_json_bearer(
                     addr, "POST", "/admin/restore", .Some(adm_jwt.clone()),

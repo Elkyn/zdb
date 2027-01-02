@@ -143,6 +143,7 @@ pub struct MetricsSnapshot {
     pub archive_segment_bytes_uploaded_total: u64 = 0u64,
     pub archive_new_bytes_published_total: u64 = 0u64,
     pub archive_delete_errors_total: u64 = 0u64,
+    pub archive_delete_queue_overflows_total: u64 = 0u64,
 }
 
 priv struct MetricsAtomics {
@@ -163,6 +164,7 @@ priv struct MetricsAtomics {
     archive_segment_bytes_uploaded_total: std.sync.Atomic<u64>,
     archive_new_bytes_published_total: std.sync.Atomic<u64>,
     archive_delete_errors_total: std.sync.Atomic<u64>,
+    archive_delete_queue_overflows_total: std.sync.Atomic<u64>,
     total_records_scanned: std.sync.Atomic<u64>,
     total_query_results: std.sync.Atomic<u64>,
     total_sub_candidates: std.sync.Atomic<u64>,
@@ -212,6 +214,7 @@ priv fn MetricsAtomics.new() -> MetricsAtomics {
         archive_segment_bytes_uploaded_total: std.sync.Atomic.new(0u64),
         archive_new_bytes_published_total: std.sync.Atomic.new(0u64),
         archive_delete_errors_total: std.sync.Atomic.new(0u64),
+        archive_delete_queue_overflows_total: std.sync.Atomic.new(0u64),
         total_records_scanned: std.sync.Atomic.new(0u64),
         total_query_results: std.sync.Atomic.new(0u64),
         total_sub_candidates: std.sync.Atomic.new(0u64),
@@ -373,6 +376,12 @@ pub fn MetricsRegistry.set_archive_new_bytes_published_total(r: MetricsRegistry,
 pub fn MetricsRegistry.set_archive_delete_errors_total(r: MetricsRegistry, count: u64) {
     std.sync.Shared.with(r.atomics) { a =>
         a.archive_delete_errors_total.store(count, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.set_archive_delete_queue_overflows_total(r: MetricsRegistry, count: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.archive_delete_queue_overflows_total.store(count, .Relaxed)
     }
 }
 
@@ -554,6 +563,7 @@ pub fn MetricsRegistry.snapshot(r: MetricsRegistry) -> MetricsSnapshot {
             archive_segment_bytes_uploaded_total: a.archive_segment_bytes_uploaded_total.load(.Relaxed),
             archive_new_bytes_published_total: a.archive_new_bytes_published_total.load(.Relaxed),
             archive_delete_errors_total: a.archive_delete_errors_total.load(.Relaxed),
+            archive_delete_queue_overflows_total: a.archive_delete_queue_overflows_total.load(.Relaxed),
         }
     }
 }
@@ -647,6 +657,8 @@ pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
     out.push_u64(s.archive_new_bytes_published_total)
     out.push_str("\n# TYPE archive_delete_errors_total counter\narchive_delete_errors_total ")
     out.push_u64(s.archive_delete_errors_total)
+    out.push_str("\n# TYPE archive_delete_queue_overflows_total counter\narchive_delete_queue_overflows_total ")
+    out.push_u64(s.archive_delete_queue_overflows_total)
     out.push_byte('\n')
     out.into_str_lossy()
 }
@@ -740,6 +752,8 @@ pub fn MetricsRegistry.render_json(r: MetricsRegistry) -> str {
     out.push_u64(s.archive_new_bytes_published_total)
     out.push_str(",\"archive_delete_errors_total\":")
     out.push_u64(s.archive_delete_errors_total)
+    out.push_str(",\"archive_delete_queue_overflows_total\":")
+    out.push_u64(s.archive_delete_queue_overflows_total)
     out.push_byte('}')
     out.into_str_lossy()
 }
@@ -780,6 +794,7 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     assert prom.contains("archive_segment_bytes_uploaded_total 0")
     assert prom.contains("archive_new_bytes_published_total 0")
     assert prom.contains("archive_delete_errors_total 0")
+    assert prom.contains("archive_delete_queue_overflows_total 0")
     assert prom.contains("block_cache_hits 0")
     assert prom.contains("wal_prune_errors_total 0")
     assert prom.contains("maintenance_errors_total 0")
@@ -789,11 +804,13 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     reg.set_archive_segment_bytes_uploaded_total(7u64)
     reg.set_archive_new_bytes_published_total(7u64)
     reg.set_archive_delete_errors_total(7u64)
+    reg.set_archive_delete_queue_overflows_total(7u64)
     let json2 = reg.render_json()
     assert json2.contains("\"archive_errors_total\":7")
     assert json2.contains("\"archive_segment_bytes_uploaded_total\":7")
     assert json2.contains("\"archive_new_bytes_published_total\":7")
     assert json2.contains("\"archive_delete_errors_total\":7")
+    assert json2.contains("\"archive_delete_queue_overflows_total\":7")
     assert json2.contains("\"group_commit_batches\":0")
     assert json2.contains("\"bg_flushes_completed\":0")
     assert json2.contains("\"bg_compactions_completed\":0")

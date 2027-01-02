@@ -103,6 +103,15 @@ int main(int argc, char **argv) {
     CHECK_EMPTY(zdb_get(first, NULL, NULL, 0, &out));
     CHECK_EMPTY(zdb_get(first, "/org/a", NULL, 1, &out));
     CHECK_EMPTY(zdb_pull_changes(first, NULL, 0, &out));
+    CHECK_EMPTY(zdb_pull_changes(first, "", 0, &out));
+    char pid[258];
+    memset(pid, 'x', 257);
+    pid[257] = '\0';
+    CHECK_EMPTY(zdb_pull_changes(first, pid, 0, &out));
+    pid[256] = '\0';
+    ZdbBuffer last_valid = {0};
+    assert(zdb_pull_changes(first, pid, 0, &last_valid) == ZDB_STATUS_OK);
+    zdb_buffer_free(&last_valid);
     CHECK_EMPTY(zdb_pull_changes_auth(first, "tenant", 0, NULL, 1, &out));
     CHECK_EMPTY(zdb_pull_changes_auth(first, "tenant", 0, (const uint8_t *)excessive, 65537, &out));
     assert(zdb_register_policy(first, "/orgs", excessive) == ZDB_STATUS_INVALID_ARGUMENT);

@@ -771,9 +771,12 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
             .Some(tok) => tok,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
-        let pid = match read_utf8_string(env, argv[1], zdb_cabi.max_option_bytes) {
+        let pid = match read_utf8_string(env, argv[1], zdb_cabi.max_partition_bytes) {
             .Some(s) => s,
-            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"partitionId must be a string"),
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"partitionId must be a string of 1-256 bytes"),
+        }
+        if pid.len() == 0u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"partitionId must be a string of 1-256 bytes")
         }
         let after_rev = match read_u64_arg(env, argv[2]) {
             .Some(v) => v,

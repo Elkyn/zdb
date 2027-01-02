@@ -88,6 +88,8 @@ pub struct LsmConfig {
     background_compaction: bool = false,
     max_immutable_memtables: u64 = 4u64,
     wal_sync_durable_meta_per_commit: bool = true,
+    // Protect unarchived segments before startup writes or the first flush.
+    pin_wal_for_archive: bool = false,
 }
 
 pub fn LsmConfig.compaction_config(cfg: LsmConfig) -> zdb_core.storage.compaction.CompactionConfig {
@@ -784,7 +786,7 @@ pub fn LsmEngine.open(
         l0_stalled: std.sync.Shared.new_atomic(stalled_init),
         total_sstable_bytes_cached: std.sync.Shared.new_atomic(total_sst_init),
         database_epoch_atomic: std.sync.Shared.new_atomic(init_epoch),
-        wal_archival_pin_enabled: std.sync.Shared.new_atomic(false),
+        wal_archival_pin_enabled: std.sync.Shared.new_atomic(config.pin_wal_for_archive),
         archived_wal_segment_id: std.sync.Shared.new_mutex(0u64),
         bg_stopping_atomic: std.sync.Shared.new_atomic(false),
         poisoned: std.sync.Shared.new_atomic(false),
@@ -817,6 +819,7 @@ priv fn clone_lsm_config(c: LsmConfig) -> LsmConfig {
         background_compaction: c.background_compaction,
         max_immutable_memtables: c.max_immutable_memtables,
         wal_sync_durable_meta_per_commit: c.wal_sync_durable_meta_per_commit,
+        pin_wal_for_archive: c.pin_wal_for_archive,
     }
 }
 

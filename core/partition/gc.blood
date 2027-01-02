@@ -829,6 +829,7 @@ priv fn sweep_step_internal(
         try {
             let _ = g.pe.lsm.apply_write_batch(batch, sync)?
         } catch {
+            zdb_core.storage.lsm.LsmError.WriteStall => fail GcError.WriteBusy,
             _ => fail GcError.StorageFailure
         }
     }
@@ -964,7 +965,19 @@ pub fn GcManager.collect_dropped_indexes(
 ) -> Vec<DroppedIndexSweepStats> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
     let cfg = g.get_config()
     let limit = if max_deletes_in == 0u64 { cfg.max_deletes_per_step } else { max_deletes_in }
-    collect_index_page(g, partition_id, std.num.max(1u64, limit), std.num.max(1u64, cfg.max_scanned_per_step))?
+    collect_index_page(g, partition_id, std.num.max(1u64, limit), std.num.max(1u64, cfg.max_scanned_per_step), .None)?
+}
+
+/// An explicit embedded drop may only advance the requested catalog entry.
+pub fn GcManager.collect_dropped_index(
+    g: GcManager,
+    id: u32,
+) -> Vec<DroppedIndexSweepStats> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let cfg = g.get_config()
+    collect_index_page(
+        g, zdb_core.partition.security_catalog.catalog_partition_id,
+        std.num.max(1u64, cfg.max_deletes_per_step), std.num.max(1u64, cfg.max_scanned_per_step), .Some(id),
+    )?
 }
 
 priv fn stage_retired_builds(
@@ -995,10 +1008,18 @@ priv fn collect_index_page(
     partition_id: str,
     max_deletes: u64,
     max_scans: u64,
+    requested: Option<u32>,
 ) -> Vec<DroppedIndexSweepStats> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
     let deletes_left = max_deletes
     let scans_left = max_scans
-    let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(g.pe.index_mgr)
+    let defs = match requested {
+        .None => zdb_core.partition.index_manager.IndexManager.list_indexes(g.pe.index_mgr),
+        .Some(id) => {
+            let selected: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
+            if g.pe.index_mgr.get_index(id) is .Some(def) { selected.push(move def) }
+            move selected
+        }
+    }
     let out: Vec<DroppedIndexSweepStats> = Vec.new()
 
     let idx_start: [u8] = [zdb_core.codec.storage_codec.KeyFamily.Index.to_u8()]
@@ -1159,6 +1180,7 @@ priv fn run_cycle_internal(
             g, partition_id,
             if one_step { del_cap.saturating_sub(deletes) } else { del_cap },
             if one_step { scan_cap.saturating_sub(scanned) } else { scan_cap },
+            .None,
         )?
         for stat in ds.view_of() {
             if stat.has_more { index_pending = true }
@@ -1173,7 +1195,10 @@ priv fn run_cycle_internal(
         let batch = zdb_core.storage.wal.WriteBatch.new()
         stage_clear_position(mut batch, partition_id)
         try { let _ = g.pe.lsm.apply_write_batch(batch, g.pe.is_sync_wal())? }
-            catch { _ => fail GcError.StorageFailure }
+            catch {
+                zdb_core.storage.lsm.LsmError.WriteStall => fail GcError.WriteBusy,
+                _ => fail GcError.StorageFailure,
+            }
     }
     let has_more = sweep.has_more || page.has_more || index_pending ||
         (!persist_floor && floor < committed && (replicated_floor_opt ?? 0u64) > floor)

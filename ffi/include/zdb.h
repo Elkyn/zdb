@@ -184,7 +184,10 @@ ZdbStatus zdb_register_index(
 );
 
 /**
- * Registers a compiled RLS policy for `pattern`.
+ * Registers a compiled RLS policy and any initial memberships in one
+ * synchronous transaction. If supplied, memberships is an array of objects
+ * with org_id, uid and role strings. WRITE_BUSY means nothing was submitted.
+ * On OUTCOME_UNKNOWN reopen and check the catalog before retrying.
  * `rules_json` is a UTF-8 JSON object with optional fields:
  *   {"can_get":"...","can_list":"...","can_create":"...","can_update":"...","can_delete":"..."}
  */

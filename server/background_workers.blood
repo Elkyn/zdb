@@ -523,6 +523,7 @@ priv fn archive_tick(
     rt.metrics.set_archive_new_bytes_published_total(arch.new_bytes_published())
     rt.metrics.set_archive_errors_total(arch.archive_errors_total())
     rt.metrics.set_archive_delete_errors_total(arch.delete_errors_total())
+    rt.metrics.set_archive_delete_queue_overflows_total(arch.delete_queue_overflows_total())
     if status is .Err(error) {
         let now = std.sys.Clock.now()
         if now >= next_report {
@@ -1296,9 +1297,22 @@ pub fn run_scheduled_backup_once(
                 zdb_server.logger.Field.uint("bytes", sum.total_bytes_uploaded),
             ])
         }
-        .Err(_) => {
+        .Err(reason) => {
+            let class = match reason {
+                .BackupBudgetExceeded => "backup_too_large",
+                .PublicationUnknown(_) => "outcome_unknown",
+                .BackupAlreadyExists => "already_exists",
+                .InvalidBackupName => "invalid_name",
+                .InvalidNodeId => "invalid_node_id",
+                .ObjectStore(_) => "object_store",
+                .Io(_) => "local_io",
+                .Storage(_) => "storage",
+                .WalArchive(error) => archive_error_class(error),
+                _ => "invalid_checkpoint",
+            }
             rt.logger.err("backup", "failed to stream backup snapshot", [
                 zdb_server.logger.Field.str("backup_id", name),
+                zdb_server.logger.Field.str("reason", class),
             ])
             rt.metrics.record_backup_failure()
         }

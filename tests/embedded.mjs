@@ -107,6 +107,10 @@ try {
   const first = bindings.open(dir);
   try {
     const invalidArgument = { code: "ZDB_INVALID_ARGUMENT" };
+    for (const invalid of ["", "p".repeat(257), "é".repeat(129)]) {
+      assert.throws(() => bindings.pullChanges(first, invalid, 0), invalidArgument);
+    }
+    assert.ok(Buffer.isBuffer(bindings.pullChanges(first, "é".repeat(128), 0)));
     for (const bad of [{ uid: "reader" }, false, 2, "é".repeat(32769), Buffer.alloc(65537)]) {
       assert.throws(() => bindings.get(first, "/orgs/a", bad), invalidArgument);
       assert.throws(() => bindings.pullChanges(first, "tenant", 0, bad), invalidArgument);

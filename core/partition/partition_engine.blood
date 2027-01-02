@@ -4393,7 +4393,10 @@ pub fn PartitionEngine.backfill_index(
     let batch = zdb_core.storage.wal.WriteBatch.new()
     let n = pe.stage_backfill_index(partition_id, def, mut batch, .None)?
     if n > 0u64 {
-        try { let _ = apply_batch_for_engine(pe, batch)? } catch { _ => fail PartitionError.StorageFailure }
+        try { let _ = apply_batch_for_engine(pe, batch)? } catch {
+            zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
+            _ => fail PartitionError.StorageFailure,
+        }
     }
     n
 }

@@ -1469,7 +1469,15 @@ pub fn RaftNode.step(
     while true {
         if rn.pause_for_storage() { return rn.step_while_blocked()? }
         let env = rn.next_rpc()? ?? { break }
-        rn.handle_rpc(env.from, env.msg)?
+        let dispatched = try { rn.handle_rpc(env.from, env.msg)? }
+        if dispatched is .Err(.StoragePaused) {
+            // Preserve this vote, append or election result ahead of later
+            // messages. No response has acknowledged the refused write.
+            rn.deferred_rpc = .Some(move env)
+            rn.retry_storage = true
+            return
+        }
+        if dispatched is .Err(error) { fail error }
     }
 
     // 1b. Expire incomplete inbound snapshot staging if stalled
@@ -1493,7 +1501,10 @@ pub fn RaftNode.step(
         }
         .Follower | .Candidate => {
             if now >= rn.election_deadline_ns {
-                rn.on_election_timeout()?
+                try { rn.on_election_timeout()? } catch {
+                    RaftError.StoragePaused => { rn.retry_storage = true; return }
+                    error => fail error,
+                }
             }
         }
     }
@@ -1507,7 +1518,10 @@ pub fn RaftNode.step(
 
     // 4. Optional auto log compaction
     if rn.retry_storage || rn.pause_for_storage() { rn.retry_storage = true; return }
-    rn.maybe_auto_compact_log()?
+    try { rn.maybe_auto_compact_log()? } catch {
+        RaftError.StoragePaused => rn.retry_storage = true,
+        error => fail error,
+    }
 }
 
 pub fn RaftNode.step_down(mut rn: RaftNode) needs { zdb_core.io.clock.Clock } {
@@ -1616,6 +1630,14 @@ priv fn command_entry_kind(cmd: RaftCommand) -> zdb_core.consensus.raft_log.Entr
     }
 }
 
+priv fn map_log_error(e: zdb_core.consensus.raft_log.RaftLogError) -> RaftError {
+    match e {
+        .StorageError(.WriteStall) => .StoragePaused,
+        .CorruptRaftState | .LogIndexMismatch | .IndexCompacted => .CorruptRaftState,
+        _ => .StorageFailure,
+    }
+}
+
 priv fn safe_command_limit_bytes(rn: RaftNode) -> u64 {
     let max_wal_frame = rn.pe.lsm.wal_max_frame_bytes().to_u64()
     if max_wal_frame > 4096u64 { max_wal_frame - 4096u64 } else { max_wal_frame / 2u64 }
@@ -1628,6 +1650,9 @@ pub fn RaftNode.propose_command(
     if rn.role != .Leader {
         return .NotLeader { leader_hint: rn.leader_id }
     }
+    if rn.apply_fault is .Some(error) { fail error }
+    if rn.pe.lsm.is_poisoned() { fail .StorageFailure }
+    if rn.has_deferred_input() || rn.pause_for_storage() { fail .StoragePaused }
     rn.validate_command(cmd)?
 
     let eff_cmd = clone_raft_command(cmd)
@@ -1671,10 +1696,10 @@ pub fn RaftNode.propose_command(
     let entry = try {
         rn.log.append_entry(rn.log.current_term(), kind, encoded.view_of())?
     } catch {
-        _ => fail RaftError.StorageFailure
+        e => fail map_log_error(e)
     }
 
-    rn.send_append_entries_to_all()
+    if rn.pause_for_storage() { rn.send_empty_heartbeats() } else { rn.send_append_entries_to_all() }
     rn.last_heartbeat_sent_ns = zdb_core.io.clock.Clock.now_ns()
     rn.advance_leader_commit_index()
 
@@ -1700,6 +1725,7 @@ pub fn RaftNode.propose_command_batch(
         return out
     }
 
+    if rn.has_deferred_input() || rn.pause_for_storage() { fail .StoragePaused }
     let cur_term = rn.log.current_term()
     let safe_limit = safe_command_limit_bytes(rn)
     let safe_batch_bytes = if safe_limit > 8192u64 { safe_limit - 4096u64 } else { safe_limit }
@@ -1708,6 +1734,7 @@ pub fn RaftNode.propose_command_batch(
     let pending_bytes: u64 = 0u64
     let next_idx = rn.log.last_index() + 1u64
     let total_appended: u64 = 0u64
+    let paused = false
 
     for cmd in cmds {
         let val_res: Result<(), RaftError> = try {
@@ -1774,8 +1801,12 @@ pub fn RaftNode.propose_command_batch(
             try {
                 rn.log.append_entries(pending_entries.view_of())?
             } catch {
-                _ => fail RaftError.StorageFailure
+                e => {
+                    if map_log_error(e) != .StoragePaused { fail map_log_error(e) }
+                    paused = true
+                }
             }
+            if paused { break }
             total_appended = total_appended + pending_entries.len()
             pending_entries.clear()
             pending_bytes = 0u64
@@ -1794,13 +1825,25 @@ pub fn RaftNode.propose_command_batch(
         out.push(.Proposed { index: assigned_idx, term: cur_term })
     }
 
-    if pending_entries.len() > 0u64 {
+    if !paused && pending_entries.len() > 0u64 {
         try {
             rn.log.append_entries(pending_entries.view_of())?
         } catch {
-            _ => fail RaftError.StorageFailure
+            e => {
+                if map_log_error(e) != .StoragePaused { fail map_log_error(e) }
+                paused = true
+            }
         }
-        total_appended = total_appended + pending_entries.len()
+        if !paused { total_appended = total_appended + pending_entries.len() }
+    }
+    if paused {
+        // Earlier frames may already be durable. Only return a retryable
+        // refusal for the unappended suffix. Keep validation errors intact.
+        let last = rn.log.last_index()
+        for i in 0u64..out.len() {
+            if out[i] is .Proposed { index, .. } && index > last { out[i] = .Err(.StoragePaused) }
+        }
+        while out.len() < cmds.len() { out.push(.Err(.StoragePaused)) }
     }
 
     if total_appended > 0u64 {
@@ -2260,7 +2303,7 @@ pub fn RaftNode.compact_log(
     try {
         rn.log.compact_up_to(idx, term)?
     } catch {
-        _ => fail RaftError.StorageFailure
+        e => fail map_log_error(e)
     }
 }
 
@@ -2283,11 +2326,8 @@ priv fn RaftNode.step_down_to_term(
     mut rn: RaftNode,
     new_term: u64,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
-    try {
-        rn.log.set_hard_state(new_term, .None)?
-    } catch {
-        _ => fail RaftError.StorageFailure
-    }
+    // Stop serving as the old leader even if persistence of the
+    // higher term needs to wait. A vote or response still requires sync.
     rn.role = .Follower
     rn.in_pre_vote = false
     rn.votes_received.clear()
@@ -2297,6 +2337,11 @@ priv fn RaftNode.step_down_to_term(
     rn.abort_inbound_snapshot()
     rn.leader_id = .None
     rn.reset_election_timer()
+    try {
+        rn.log.set_hard_state(new_term, .None)?
+    } catch {
+        e => fail map_log_error(e)
+    }
 }
 
 pub fn RaftNode.yield_leadership(
@@ -2334,10 +2379,16 @@ priv fn RaftNode.on_election_timeout(
     mut rn: RaftNode,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
     if rn.peers.len() == 0u64 {
-        try {
-            rn.log.set_hard_state(rn.log.current_term() + 1u64, .Some(rn.node_id))?
-        } catch {
-            _ => fail RaftError.StorageFailure
+        // A stall between the self vote and the no-op must retry the
+        // already durable election instead of incrementing the term again.
+        if rn.role != .Candidate || rn.log.voted_for() != .Some(rn.node_id) {
+            try {
+                rn.log.set_hard_state(rn.log.current_term() + 1u64, .Some(rn.node_id))?
+            } catch {
+                e => fail map_log_error(e)
+            }
+            rn.role = .Candidate
+            rn.leader_id = .None
         }
         rn.become_leader()?
         return
@@ -2381,7 +2432,7 @@ priv fn RaftNode.start_real_election(
     try {
         rn.log.set_hard_state(new_term, .Some(rn.node_id))?
     } catch {
-        _ => fail RaftError.StorageFailure
+        e => fail map_log_error(e)
     }
     rn.role = .Candidate
     rn.in_pre_vote = false
@@ -2414,17 +2465,17 @@ priv fn RaftNode.start_real_election(
 priv fn RaftNode.become_leader(
     mut rn: RaftNode,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
+    let empty_data: [u8] = []
+    let noop = try {
+        rn.log.append_entry(rn.log.current_term(), .Noop, empty_data)?
+    } catch {
+        e => fail map_log_error(e)
+    }
     rn.role = .Leader
     rn.in_pre_vote = false
     rn.leader_id = .Some(rn.node_id)
     rn.votes_received.clear()
 
-    let empty_data: [u8] = []
-    let noop = try {
-        rn.log.append_entry(rn.log.current_term(), .Noop, empty_data)?
-    } catch {
-        _ => fail RaftError.StorageFailure
-    }
     rn.term_start_index = noop.index
 
     rn.next_index.clear()
@@ -2535,7 +2586,7 @@ priv fn RaftNode.on_request_vote_req(
             try {
                 rn.log.set_hard_state(req.term, .Some(req.candidate_id))?
             } catch {
-                _ => fail RaftError.StorageFailure
+                e => fail map_log_error(e)
             }
             rn.reset_election_timer()
         }
@@ -2701,7 +2752,7 @@ priv fn RaftNode.on_append_entries_req(
         try {
             rn.log.append_from_leader(req.prev_log_index, req.entries.view_of())?
         } catch {
-            _ => fail RaftError.StorageFailure
+            e => fail map_log_error(e)
         }
     }
 
@@ -3721,8 +3772,7 @@ priv fn RaftNode.advance_applied(
     mut rn: RaftNode, index: u64,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
     try { rn.log.set_applied_index(index)? } catch {
-        zdb_core.consensus.raft_log.RaftLogError.StorageError(.WriteStall) => fail RaftError.StoragePaused,
-        _ => fail RaftError.StorageFailure,
+        e => fail map_log_error(e),
     }
     rn.applied_index = index
 }
@@ -6685,5 +6735,151 @@ test "Raft pauses within apply, syncs the prefix and publishes records and posit
         let bytes = zdb_core.codec.storage_codec.encode_record_key("orders", path)
         let tomb = db.get(bytes.view_of(), .None)?.get()?
         assert zdb_core.codec.storage_codec.decode_record_value_trusted("orders", path, tomb.view_of())?.deleted
+    }
+}
+
+test "Raft log pressure delays single-node leadership until its term no-op is durable" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8046u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let single: [u32; 1] = [1u32]
+    provide {
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let cfg = RaftConfig { auto_compact_threshold: 0u64 }
+        let db = zdb_core.storage.lsm.LsmEngine.open("raft-log-pressure", zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 1u64, l0_compaction_trigger: 2u64,
+            l0_stall_count: 2u64, auto_compact_on_flush: false, wal_max_frame_bytes: 512u32,
+        })?
+        defer db.close()
+        let pe = make_apply_test_engine(db)
+        defer pe.close()
+        let node = RaftNode.init(1u32, single, cfg.duplicate(), 8124u64, pe, .None, .None, .None)?
+        defer node.close()
+        let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("x", "1")], [], true)?
+        db.flush()?
+        assert db.stats().l0_count == 1u64
+        node.election_deadline_ns = 0i64
+        node.step()?
+        assert node.current_term() == 1u64 && node.log.voted_for() == .Some(1u32)
+        assert node.role == .Candidate && node.retry_storage
+        assert node.log.last_index() == 0u64 && node.apply_fault is .None
+        assert db.compact_step()?.status == .Compacted
+        node.step()?
+        assert node.role == .Leader && node.current_term() == 1u64
+        assert node.log.last_index() == 1u64 && node.term_start_index == 1u64
+        assert node.applied_index == 1u64 && !node.retry_storage
+        assert (try { node.compact_log(1u64)? }) is .Err(.StoragePaused)
+        assert node.log.snapshot_index() == 0u64 && !db.is_poisoned()
+        assert db.compact_step()?.status == .Compacted
+        node.compact_log(1u64)?
+        assert node.log.snapshot_index() == 1u64
+    }
+}
+
+test "Raft log pressure preserves the durable proposal prefix and refuses the remaining frames" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8047u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let single: [u32; 1] = [1u32]
+    provide {
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let cfg = RaftConfig { auto_compact_threshold: 0u64 }
+        let db = zdb_core.storage.lsm.LsmEngine.open("raft-log-pressure", zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 1u64, l0_compaction_trigger: 2u64,
+            l0_stall_count: 2u64, auto_compact_on_flush: false, wal_max_frame_bytes: 512u32,
+        })?
+        defer db.close()
+        let pe = make_apply_test_engine(db)
+        defer pe.close()
+        let node = RaftNode.init(1u32, single, cfg.duplicate(), 8124u64, pe, .None, .None, .None)?
+        defer node.close()
+        node.log.set_hard_state(1u64, .Some(1u32))?
+        node.role = .Leader
+        node.leader_id = .Some(1u32)
+        let commands: [RaftCommand; 4] = [.BumpSecurityVersion, .BumpSecurityVersion, .BumpSecurityVersion, .BumpSecurityVersion]
+        let results = node.propose_command_batch(commands)?
+        assert results.len() == 4u64
+        assert results[0u64] is .Proposed { index, term } && index == 1u64 && term == 1u64
+        for i in 1u64..4u64 { assert results[i] is .Err(.StoragePaused) }
+        assert node.log.last_index() == 1u64 && node.commit_index == 1u64
+        assert node.apply_fault is .None && !db.is_poisoned()
+        assert (try { node.propose_command(.BumpSecurityVersion)? }) is .Err(.StoragePaused)
+        assert db.compact_step()?.status == .Compacted
+        let next = node.propose_command(.BumpSecurityVersion)?
+        assert next is .Proposed { index, .. } && index == 2u64
+        assert node.log.last_index() == 2u64
+        node.apply_fault = .Some(.CorruptRaftState)
+        assert (try { node.propose_command(.BumpSecurityVersion)? }) is .Err(.CorruptRaftState)
+        assert node.log.last_index() == 2u64
+    }
+}
+
+test "Raft log pressure keeps a higher-term vote and follower append ordered without an early reply" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8048u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let group: [u32; 2] = [1u32, 2u32]
+    provide {
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let cfg = RaftConfig { auto_compact_threshold: 0u64 }
+        let db = zdb_core.storage.lsm.LsmEngine.open("raft-log-pressure", zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 1u64, l0_compaction_trigger: 2u64,
+            l0_stall_count: 2u64, auto_compact_on_flush: false, wal_max_frame_bytes: 512u32,
+        })?
+        defer db.close()
+        let pe = make_apply_test_engine(db)
+        defer pe.close()
+        let node = RaftNode.init(1u32, group, cfg.duplicate(), 8124u64, pe, .None, .None, .None)?
+        defer node.close()
+        node.log.set_hard_state(1u64, .Some(1u32))?
+        let _ = node.log.append_entry(1u64, .Noop, [])?
+        node.role = .Leader
+        node.leader_id = .Some(1u32)
+        zdb_core.consensus.raft_transport.send_rpc(2u32, 1u32,
+            .RequestVoteReq(zdb_core.consensus.raft_transport.RequestVoteReq {
+                term: 2u64, candidate_id: 2u32, last_log_index: 1u64, last_log_term: 1u64,
+            }))?
+        let entries: Vec<zdb_core.consensus.raft_log.LogEntry> = Vec.new()
+        entries.push(zdb_core.consensus.raft_log.LogEntry { index: 2u64, term: 2u64, kind: .Noop, data: Vec.new() })
+        zdb_core.consensus.raft_transport.send_rpc(2u32, 1u32,
+            .AppendEntriesReq(zdb_core.consensus.raft_transport.AppendEntriesReq {
+                term: 2u64, leader_id: 2u32, prev_log_index: 1u64, prev_log_term: 1u64,
+                leader_commit: 0u64, security_version: 1u64, heartbeat_seq: 3u64, entries: move entries,
+            }))?
+        node.step()?
+        assert node.role == .Follower && node.retry_storage && node.has_deferred_input()
+        assert node.current_term() == 1u64 && node.log.voted_for() == .Some(1u32)
+        assert zdb_core.consensus.raft_transport.poll_recv_rpc(2u32)? is .None
+        assert db.compact_step()?.status == .Compacted
+        node.step()?
+        assert node.current_term() == 2u64 && node.log.voted_for() == .Some(2u32)
+        let vote = zdb_core.consensus.raft_transport.poll_recv_rpc(2u32)?.get()?
+        assert vote.msg is .RequestVoteResp(resp) && resp.vote_granted && resp.term == 2u64
+        assert node.log.last_index() == 1u64 && node.retry_storage && node.has_deferred_input()
+        assert zdb_core.consensus.raft_transport.poll_recv_rpc(2u32)? is .None
+        assert db.compact_step()?.status == .Compacted
+        node.step()?
+        assert !node.has_deferred_input() && !node.retry_storage
+        assert node.log.last_index() == 2u64 && node.apply_fault is .None
+        let ack = zdb_core.consensus.raft_transport.poll_recv_rpc(2u32)?.get()?
+        assert ack.msg is .AppendEntriesResp(resp) && resp.success && resp.match_index == 2u64
     }
 }

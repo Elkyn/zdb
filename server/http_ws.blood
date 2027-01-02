@@ -1301,6 +1301,7 @@ pub fn ServerRuntime.init(
         max_immutable_memtables: opts.max_immutable_memtables,
         background_compaction: true,
         wal_sync_durable_meta_per_commit: cfg.durable_watermark,
+        pin_wal_for_archive: cfg.archive_wal(),
     }
     let lsm = try {
         zdb_core.storage.lsm.LsmEngine.open(".", lsm_cfg)?
@@ -1601,8 +1602,7 @@ pub fn run_background_workers_until_stop(
     zdb_server.background_workers.wake_index_builder(wr)
     let need_gc = wr.config.gc_interval_sec > 0u64
     let need_bkp = wr.config.backup_interval_sec > 0u64
-    let need_wal = wr.config.archive_endpoint.len() > 0u64 ||
-        (wr.config.backup_interval_sec > 0u64 && wr.config.archive_bucket.len() > 0u64)
+    let need_wal = wr.config.archive_wal()
     if need_wal && wr.config.archive_endpoint.len() == 0u64 {
         wr.logger.warn("wal_archiver", "Local backups share the data directory. Set --archive-endpoint to separate storage for recovery after disk loss.", [])
     }
@@ -1703,7 +1703,8 @@ pub fn run_background_workers_until_stop(
                                 zdb_server.background_workers.wal_archiver_loop_for_runtime(w, arch, 2000u64)
                             }
                             .Err(_) => {
-                                w.logger.warn("wal_archiver", "failed to start default local WAL archiver", [])
+                                w.logger.err("wal_archiver", "failed to start configured local WAL archiver, stopping runtime", [])
+                                w.request_stop()
                             }
                         }
                     }
@@ -1731,10 +1732,6 @@ pub fn ServerRuntime.acquire_write_gate(rt: ServerRuntime) fails { zdb_core.stor
         if !rt.lsm.write_capacity_blocked() { return }
         rt.engine_lock.unlock_exclusive()
     }
-}
-
-pub fn ServerRuntime.lock_exclusive_for_write(rt: ServerRuntime) -> bool {
-    (try { rt.acquire_write_gate()? }) is .Ok(_)
 }
 
 // A failed append that may have reached stable storage poisons the LSM.

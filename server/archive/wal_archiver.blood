@@ -1062,7 +1062,64 @@ priv fn ArchivedSegmentState.to_meta(s: ArchivedSegmentState) -> WalSegmentMeta 
 @derive(Eq, Show)
 priv struct PendingDelete {
     pub object_key: str,
-    pub superseded_at_ns: i64,
+    ready_ns: i64,
+    ticket: u64,
+}
+
+// Only locally observed transitions between successfully published,
+// owned segment versions reach this heap. An overflow leaves the object
+// in the store for offline reconciliation. It never blocks WAL upload.
+priv const max_pending_deletes: u64 = 1024u64
+priv const delete_poll_budget: u64 = 16u64
+
+priv struct DeleteQueue {
+    heap: Vec<PendingDelete> = Vec.new(),
+    ticket: u64 = 0u64,
+    overflows: u64 = 0u64,
+}
+
+priv fn earlier(a: PendingDelete, b: PendingDelete) -> bool {
+    a.ready_ns < b.ready_ns || (a.ready_ns == b.ready_ns && a.ticket < b.ticket)
+}
+
+priv fn DeleteQueue.enqueue(mut q: DeleteQueue, key: str, deadline: i64) {
+    if q.heap.len() >= max_pending_deletes {
+        q.overflows = q.overflows.saturating_add(1u64)
+        return
+    }
+    let i = q.heap.len()
+    q.heap.push(PendingDelete { object_key: key.clone(), ready_ns: deadline, ticket: q.ticket })
+    q.ticket = q.ticket.saturating_add(1u64)
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if !earlier(q.heap[i], q.heap[parent]) { break }
+        q.heap.swap(i, parent)
+        i = parent
+    }
+}
+
+priv fn DeleteQueue.due(q: DeleteQueue, now: i64) -> bool {
+    q.heap.len() != 0u64 && q.heap[0u64].ready_ns <= now
+}
+
+priv fn DeleteQueue.take_due(mut q: DeleteQueue, now: i64) -> Vec<PendingDelete> {
+    let items: Vec<PendingDelete> = Vec.new()
+    while items.len() < delete_poll_budget && q.due(now) {
+        let head = q.heap.swap_remove(0u64) catch { std.NotFound => break }
+        items.push(move head)
+        let i = 0u64
+        loop {
+            let child = 2u64 * i + 1u64
+            if child >= q.heap.len() { break }
+            if child + 1u64 < q.heap.len() && earlier(q.heap[child + 1u64], q.heap[child]) {
+                child = child + 1u64
+            }
+            if !earlier(q.heap[child], q.heap[i]) { break }
+            q.heap.swap(child, i)
+            i = child
+        }
+    }
+    items
 }
 
 priv linear struct ArchiveTokenState {
@@ -1119,7 +1176,7 @@ priv struct WalArchiverState {
     pub archived: std.Map<u64, ArchivedSegmentState>,
     pub history: Vec<PageRef> = Vec.new(),
     pub last_observed_ns: i64 = 0,
-    pub pending_deletes: Vec<PendingDelete>,
+    pub pending_deletes: DeleteQueue,
     pub manifest_loaded: bool,
     pub verified_fence: Option<zdb_core.storage.wal.DurableArchiveFence> = .None,
     pub verified_ns: i64 = 0,
@@ -1244,7 +1301,7 @@ pub fn WalArchiver.init_with_options(
         allow_legacy_lineage_adopt: allow_legacy_lineage_adopt,
         superseded_grace_ns: superseded_grace_ns,
         archived: std.Map.new(),
-        pending_deletes: Vec.new(),
+        pending_deletes: DeleteQueue {},
         manifest_loaded: false,
         manifest_dirty: false,
     }
@@ -1338,6 +1395,10 @@ pub fn WalArchiver.delete_errors_total(a: WalArchiver) -> u64 {
     std.sync.Shared.with_mutex(a.state) { st => st.delete_errors }
 }
 
+pub fn WalArchiver.delete_queue_overflows_total(a: WalArchiver) -> u64 {
+    std.sync.Shared.with_mutex(a.state) { st => st.pending_deletes.overflows }
+}
+
 pub fn WalArchiver.archive_errors_total(a: WalArchiver) -> u64 {
     std.sync.Shared.with(a.archive_errors_total) { at => at.load(.Acquire) }
 }
@@ -1350,7 +1411,7 @@ pub fn WalArchiver.set_node_id(a: WalArchiver, node_id: str) fails { WalArchiveE
         st.archived.clear()
         st.history.clear()
         st.last_observed_ns = 0
-        st.pending_deletes.clear()
+        st.pending_deletes.heap.clear()
         st.manifest_loaded = false
         st.verified_fence = .None
         st.manifest_dirty = false
@@ -1398,7 +1459,7 @@ pub fn WalArchiver.set_database_epoch(a: WalArchiver, new_epoch: u64) {
         st.archived.clear()
         st.history.clear()
         st.last_observed_ns = 0
-        st.pending_deletes.clear()
+        st.pending_deletes.heap.clear()
         st.database_epoch = new_epoch
         st.manifest_loaded = false
         st.verified_fence = .None
@@ -1751,17 +1812,8 @@ priv fn read_wal_file_readonly_bounded(
     .Some(move out)
 }
 
-priv fn delete_due(st: WalArchiverState, item: PendingDelete, now: i64) -> bool {
-    st.superseded_grace_ns <= 0i64 ||
-        now >= item.superseded_at_ns.saturating_add(st.superseded_grace_ns)
-}
-
 priv fn has_due_delete(st: WalArchiverState, now: i64) -> bool {
-    // Failed deletions return at the tail with their original deadline.
-    for item in st.pending_deletes.view_of() {
-        if delete_due(st, item, now) { return true }
-    }
-    false
+    st.pending_deletes.due(now)
 }
 
 // Called with the archive token. Bound the number of remote requests per
@@ -1774,18 +1826,9 @@ priv fn cleanup_superseded(
 ) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let due_deletes: Vec<PendingDelete> = std.sync.Shared.with_mutex(state) { mut st =>
-        let due: Vec<PendingDelete> = Vec.new()
-        if st.generation == generation && st.manifest_loaded && !st.manifest_dirty && has_due_delete(st, now) {
-            let pending = std.mem.take(mut st.pending_deletes)
-            for item in move pending {
-                if due.len() < 16u64 && delete_due(st, item, now) {
-                    due.push(move item)
-                } else {
-                    st.pending_deletes.push(move item)
-                }
-            }
-        }
-        move due
+        if st.generation == generation && st.manifest_loaded && !st.manifest_dirty {
+            st.pending_deletes.take_due(now)
+        } else { Vec.new() }
     }
     for old in move due_deletes {
         let outcome = try { client.delete_object(old.object_key)? }
@@ -1795,7 +1838,8 @@ priv fn cleanup_superseded(
                 std.sync.Shared.with_mutex(state) { mut st =>
                     st.delete_errors = st.delete_errors.saturating_add(1u64)
                     if st.generation == generation {
-                        st.pending_deletes.push(move old)
+                        // Retry no sooner than this poll, behind the other due keys.
+                        st.pending_deletes.enqueue(old.object_key, now)
                     }
                 }
             },
@@ -2272,12 +2316,8 @@ priv fn archive_once_inner(
                 st.manifest_dirty = false
                 std.sync.Shared.with(manifest_dirty_atomic) { at => at.store(false, .Release) }
 
-                for old_k in superseded_keys {
-                    st.pending_deletes.push(PendingDelete {
-                        object_key: old_k.clone(),
-                        superseded_at_ns: now_commit_ns,
-                    })
-                }
+                let deadline = now_commit_ns.saturating_add(std.num.max(0i64, st.superseded_grace_ns))
+                for old_k in superseded_keys { st.pending_deletes.enqueue(old_k, deadline) }
             }
 
             st.archived.for_each { _sid, ast =>
@@ -2551,6 +2591,77 @@ priv fn list_sorted_wal_seg_ids(data_dir: str) -> Vec<u64> needs { std.sys.Fs } 
     ids
 }
 
+test "WAL pin survives engine restart and a flush before the archiver attaches" {
+    provide { std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let base = "/tmp/hemefox_wal_pin_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let arch_dir = "${base}/c3_arch"
+        let src_dir = "${base}/c3_src"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-c3")
+        defer client.close()
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer posix.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let config = zdb_server.config.ServerConfig { archive_bucket: "local", backup_interval_sec: 60u64 }
+            assert config.archive_wal()
+            assert !zdb_server.config.ServerConfig.init_default().archive_wal()
+            let remote = zdb_server.config.ServerConfig { archive_endpoint: "file:///archive" }
+            assert remote.archive_wal()
+            let pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            for round in 0u64..2u64 {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                    wal_segment_bytes: 128u64,
+                    auto_compact_on_flush: false,
+                    pin_wal_for_archive: config.archive_wal(),
+                })?
+                defer lsm.close()
+                assert lsm.is_wal_archival_pin_enabled()
+                assert lsm.archived_wal_segment_id() == 0u64
+                for i in 0u64..3u64 {
+                    let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k$round-$i", pad)], [], true)?
+                }
+                lsm.flush()?
+                let ids = list_sorted_wal_seg_ids(src_dir)
+                assert ids.len() >= (round + 1u64) * 3u64
+                assert ids[0u64] == 1u64
+                if round == 1u64 {
+                    let epoch = lsm.stats().database_epoch
+                    let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                        node_id: "node-pin", lsm: .Some(lsm.share()),
+                    })?
+                    defer arch.close()
+                    let stats = arch.archive_once()?
+                    assert stats.segments_uploaded >= 6u64
+                    let man = WalArchiver.load_manifest_for_node(client, epoch, "node-pin")?
+                    assert man.segments[0u64].segment_id == 1u64
+                    assert man.segments[man.segments.len() - 1u64].max_seq == 6u64
+                    assert lsm.archived_wal_segment_id() > 0u64
+                }
+            }
+        }
+    }
+}
+
 test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unchanged active segments, and advances LSM WAL pin" {
     provide { std.os.Libc,
         std.sys.SystemFs,
@@ -2630,10 +2741,10 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
                 std.sync.Shared.with_mutex(arch1.state) { mut st =>
                     let f = st.verified_fence.unwrap_or(zdb_core.storage.wal.DurableArchiveFence {})
                     assert !idle_at(st, f, st.verified_ns + 30_000_000_000i64)
-                    let prior = std.mem.take(mut st.pending_deletes)
+                    let prior = std.mem.replace(mut st.pending_deletes, DeleteQueue {})
                     let grace = st.superseded_grace_ns
                     st.superseded_grace_ns = 10i64
-                    st.pending_deletes.push(PendingDelete { object_key: "later", superseded_at_ns: st.verified_ns })
+                    st.pending_deletes.enqueue("later", st.verified_ns + 10i64)
                     assert idle_at(st, f, st.verified_ns)
                     let growing = f
                     growing.seq = f.seq + 1u64
@@ -2648,7 +2759,7 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
                     growing.segment_id = f.segment_id + 1u64
                     assert !idle_at(st, growing, st.verified_ns, 101u64)
                     st.superseded_grace_ns = 10i64
-                    st.pending_deletes.push(PendingDelete { object_key: "retry", superseded_at_ns: st.verified_ns - 10i64 })
+                    st.pending_deletes.enqueue("retry", st.verified_ns)
                     assert idle_at(st, f, st.verified_ns) && has_due_delete(st, st.verified_ns)
                     st.pending_deletes = move prior
                     st.superseded_grace_ns = grace
@@ -3534,5 +3645,32 @@ test "WalArchiver cleanup deadlines do not shorten upload age after a burst and 
             assert last.segments.len() == 1u64 && last.segments[0].max_seq == 144u64
             assert arch.delete_errors_total() == 0u64
         }
+    }
+}
+
+test "WAL archive cleanup bounds retained keys and poll work through sustained delete failures" {
+    let q = DeleteQueue {}
+    for i in 0u64..max_pending_deletes { q.enqueue("object-$i", 100i64) }
+    for i in 0u64..2048u64 { q.enqueue("excess-$i", 0i64) }
+    assert q.heap.len() == max_pending_deletes && q.overflows == 2048u64
+    assert !q.due(99i64) && q.take_due(99i64).len() == 0u64
+    let visited = 0u64
+    while visited < max_pending_deletes {
+        let batch = q.take_due(100i64)
+        assert batch.len() == delete_poll_budget
+        for item in batch.view_of() {
+            assert item.object_key == "object-$visited"
+            visited = visited + 1u64
+            q.enqueue(item.object_key, 100i64)
+        }
+    }
+    assert q.heap.len() == max_pending_deletes && q.overflows == 2048u64
+    while q.due(100i64) { assert q.take_due(100i64).len() == delete_poll_budget }
+    assert q.heap.len() == 0u64
+    for i in 1u64..101u64 { q.enqueue("v$i", 101i64 - i.to_i64()) }
+    for i in 1u64..101u64 {
+        assert !q.due(i.to_i64() - 1i64)
+        let batch = q.take_due(i.to_i64())
+        assert batch.len() == 1u64 && batch[0u64].object_key == "v${101u64-i}"
     }
 }

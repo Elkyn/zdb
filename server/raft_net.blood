@@ -1545,7 +1545,8 @@ priv fn step_group_inner(
                         }
                         .Err(re) => {
                             std.sync.Shared.with_mutex(result) { mut r =>
-                                r.val = .Some(.Err(.RaftFailed(re)))
+                                r.val = if re == .StoragePaused { .Some(.Err(.WriteBusy)) }
+                                    else { .Some(.Err(.RaftFailed(re))) }
                             }
                             std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
                             std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
@@ -1558,7 +1559,8 @@ priv fn step_group_inner(
                 for item in move batch_items {
                     let PendingBatchSlot { done_flag, result, .. } = move item
                     std.sync.Shared.with_mutex(result) { mut r =>
-                        r.val = .Some(.Err(.RaftFailed(re)))
+                        r.val = if re == .StoragePaused { .Some(.Err(.WriteBusy)) }
+                            else { .Some(.Err(.RaftFailed(re))) }
                     }
                     std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
                     std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }

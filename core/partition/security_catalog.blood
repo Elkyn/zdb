@@ -11,6 +11,7 @@ pub const catalog_format_v1: u8 = 1u8
 pub enum SecurityCatalogError {
     CorruptCatalogEntry,
     StorageFailure,
+    WriteBusy,
     InvalidPolicy,
     InvalidBoundary,
 }
@@ -239,11 +240,60 @@ pub fn SecurityCatalog.stage_security_version(mut batch: zdb_core.storage.wal.Wr
     batch.put_owned(move key, move val)
 }
 
+priv fn commit_catalog_batch(lsm: zdb_core.storage.lsm.LsmEngine, batch: zdb_core.storage.wal.WriteBatch)
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SecurityCatalogError }
+{
+    try { let _ = lsm.apply_write_batch(batch, true)? } catch {
+        zdb_core.storage.lsm.LsmError.WriteStall => fail SecurityCatalogError.WriteBusy,
+        _ => fail SecurityCatalogError.StorageFailure,
+    }
+}
+
+pub struct MembershipGrant {
+    pub org_id: str,
+    pub uid: str,
+    pub role: str,
+}
+
 pub fn SecurityCatalog.persist_policy(
     lsm: zdb_core.storage.lsm.LsmEngine,
     mut rls: zdb_core.security.rls_compiler.RlsEngine,
     tracker: zdb_core.security.revocation.SecurityVersionTracker,
     raw: zdb_core.security.rls_parser.RawPolicy,
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { SecurityCatalogError }
+{
+    commit_policy(lsm, mut rls, tracker, raw, [])?
+}
+
+/// Embedded policy registration is one publication, including all initial grants.
+/// The caller holds the engine writer until the compiled policy and membership
+/// lookup agree with the persisted security version.
+pub fn SecurityCatalog.persist_policy_with_grants(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut rls: zdb_core.security.rls_compiler.RlsEngine,
+    tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    raw: zdb_core.security.rls_parser.RawPolicy,
+    store: zdb_core.security.revocation.MembershipStore,
+    grants: [MembershipGrant],
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { SecurityCatalogError }
+{
+    let version = commit_policy(lsm, mut rls, tracker, raw, grants)?
+    for grant in grants {
+        store.put_membership_silent(grant.org_id, grant.uid, grant.role)
+    }
+    version
+}
+
+priv fn commit_policy(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut rls: zdb_core.security.rls_compiler.RlsEngine,
+    tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    raw: zdb_core.security.rls_parser.RawPolicy,
+    grants: [MembershipGrant],
 ) -> u64
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { SecurityCatalogError }
@@ -261,13 +311,12 @@ pub fn SecurityCatalog.persist_policy(
     let mk = "$policy_prefix$pat"
     let key = zdb_core.codec.storage_codec.encode_meta_key(catalog_partition_id, mk)
     batch.put_owned(move key, move encoded)
+    for grant in grants {
+        SecurityCatalog.stage_membership(mut batch, grant.org_id, grant.uid, .Some(grant.role.clone()))
+    }
     SecurityCatalog.stage_security_version(mut batch, next_ver)
 
-    try {
-        let _ = lsm.apply_write_batch(batch, true)?
-    } catch {
-        _ => fail SecurityCatalogError.StorageFailure
-    }
+    commit_catalog_batch(lsm, batch)?
 
     rls.install_compiled(move compiled)
     tracker.observe(next_ver)
@@ -285,8 +334,7 @@ pub fn SecurityCatalog.persist_version_bump(
     let next = prev + 1u64
     let batch = zdb_core.storage.wal.WriteBatch.new()
     SecurityCatalog.stage_security_version(mut batch, next)
-    try { let _ = lsm.apply_write_batch(batch, true)? }
-        catch { _ => fail SecurityCatalogError.StorageFailure }
+    commit_catalog_batch(lsm, batch)?
     tracker.observe(next)
     next
 }
@@ -309,11 +357,7 @@ pub fn SecurityCatalog.persist_grant_membership(
     SecurityCatalog.stage_membership(mut batch, org_id, uid, .Some(role.clone()))
     SecurityCatalog.stage_security_version(mut batch, next_ver)
 
-    try {
-        let _ = lsm.apply_write_batch(batch, true)?
-    } catch {
-        _ => fail SecurityCatalogError.StorageFailure
-    }
+    commit_catalog_batch(lsm, batch)?
 
     store.observe_version(prev)
     let _ = store.grant_membership(org_id, uid, role)
@@ -338,11 +382,7 @@ pub fn SecurityCatalog.persist_revoke_membership(
     SecurityCatalog.stage_membership(mut batch, org_id, uid, .None)
     SecurityCatalog.stage_security_version(mut batch, next_ver)
 
-    try {
-        let _ = lsm.apply_write_batch(batch, true)?
-    } catch {
-        _ => fail SecurityCatalogError.StorageFailure
-    }
+    commit_catalog_batch(lsm, batch)?
 
     store.observe_version(prev)
     let _ = store.revoke_membership(org_id, uid)
@@ -481,11 +521,7 @@ pub fn SecurityCatalog.persist_boundary(
         bucket_var,
         bucket_count,
     )
-    try {
-        let _ = lsm.apply_write_batch(batch, true)?
-    } catch {
-        _ => fail SecurityCatalogError.StorageFailure
-    }
+    commit_catalog_batch(lsm, batch)?
 }
 
 pub fn SecurityCatalog.load_boundaries(
@@ -633,6 +669,44 @@ test "partition_security_catalog_persist_and_reload" {
         let loaded_ver3 = SecurityCatalog.load_security_catalog(lsm, mut rls3, store3, tracker3, .None)?
         assert loaded_ver3 == 4u64
         assert !store3.is_member("org1", "u1", .None)
+    }
+}
+
+test "security_catalog pressure rejects policy and grants together before submission" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(407u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = zdb_core.storage.lsm.LsmEngine.open("policy-stall", zdb_core.storage.lsm.LsmConfig {
+            background_compaction: false, auto_compact_on_flush: false,
+            max_memtable_bytes: 1u64, l0_stall_count: 2u64, l0_compaction_trigger: 2u64,
+        })?
+        defer db.close()
+        let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer tracker.close()
+        let store = zdb_core.security.revocation.MembershipStore.new(tracker)
+        defer store.close()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let rule = zdb_core.security.rls_parser.RawPolicy { pattern: "/things/$$id", can_get: .Some("true") }
+        let grants = [MembershipGrant { org_id: "org", uid: "u", role: "reader" }]
+        let path = zdb_core.model.path.Path.parse("/things/a")?
+        let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("a", "1")], [], true)?
+        let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("b", "2")], [], true)?
+        let before = db.latest_seq()
+        assert (try { SecurityCatalog.persist_policy_with_grants(db, mut rls, tracker, rule, store, grants)? }) is .Err(.WriteBusy)
+        assert (try { SecurityCatalog.persist_grant_membership(db, store, "org", "u", "reader")? }) is .Err(.WriteBusy)
+        assert (try { SecurityCatalog.persist_version_bump(db, tracker)? }) is .Err(.WriteBusy)
+        assert !db.is_poisoned() && db.latest_seq() == before
+        assert !store.has_membership("org", "u") && rls.find_policy_for_path(path) is .None
+        assert tracker.current_version() == 1u64
+        let _ = db.compact_step()?
+        assert SecurityCatalog.persist_policy_with_grants(db, mut rls, tracker, rule, store, grants)? == 2u64
+        assert store.has_membership("org", "u") && rls.find_policy_for_path(path) is .Some(_)
+        assert tracker.current_version() == 2u64
     }
 }
 

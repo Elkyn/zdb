@@ -576,6 +576,7 @@ priv fn open_error(reason: zdb_core.storage.lsm.LsmError) -> OpenError {
     }
 }
 
+pub const max_partition_bytes: u64 = 256u64
 pub const max_option_bytes: u64 = 65536u64
 pub const max_wire_bytes: u64 = zdb_core.codec.wire_codec.max_decoded_bytes
 
@@ -1460,13 +1461,14 @@ priv fn retire_index(eng: ZdbEngineInner, id: u32) -> zdb_core.model.record.Erro
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
 {
     if id == 0u32 { return .InvalidArgument }
+    if eng.pe.index_mgr.get_index(id) is .None { return .Ok }
     let dropped = try { eng.pe.index_mgr.drop_catalog_index(eng.lsm, id)? }
     if dropped is .Err(.WriteBusy) { return .WriteBusy }
     if dropped is .Err(_) { return if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError } }
     let gc = zdb_core.partition.gc.GcManager.new(eng.pe, zdb_core.partition.gc.GcConfig {})
     defer gc.close()
     let sweep = try {
-        gc.collect_dropped_indexes(zdb_core.partition.security_catalog.catalog_partition_id, 0u64)?
+        gc.collect_dropped_index(id)?
     }
     if sweep is .Err(.WriteBusy) { return .WriteBusy }
     if sweep is .Err(_) { return if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError } }
@@ -1979,43 +1981,20 @@ pub fn register_policy(
     std.sync.Shared.with_mutex(sh) { mut eng =>
             eng.access.lock_exclusive_drained(eng.lsm)
             defer eng.access.unlock_exclusive()
+            let grants: Vec<zdb_core.partition.security_catalog.MembershipGrant> = Vec.new()
             if parsed.get_view("memberships") is .Some(mv) {
-                if mv.is_array() {
-                    let mi: u64 = 0u64
-                    let mlen = mv.len()
-                    while mi < mlen {
-                        if mv.at_view(mi) is .Some(item) {
-                            if item.is_object() {
-                                let oid_opt: Option<str> = match item.get_view("org_id") {
-                                    .Some(v) => v.as_str(),
-                                    .None => .None,
-                                }
-                                let uid_opt: Option<str> = match item.get_view("uid") {
-                                    .Some(v) => v.as_str(),
-                                    .None => .None,
-                                }
-                                let role_opt: Option<str> = match item.get_view("role") {
-                                    .Some(v) => v.as_str(),
-                                    .None => .None,
-                                }
-                                if oid_opt is .Some(oid) && uid_opt is .Some(uid) && role_opt is .Some(role) {
-                                    let mr: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> = try {
-                                        zdb_core.partition.security_catalog.SecurityCatalog.persist_grant_membership(
-                                            eng.lsm,
-                                            eng.membership,
-                                            oid,
-                                            uid,
-                                            role,
-                                        )?
-                                    }
-                                    if mr is .Err(_) {
-                                        return .InternalError
-                                    }
-                                }
-                            }
-                        }
-                        mi = mi + 1u64
-                    }
+                if !mv.is_array() { return .InvalidArgument }
+                for i in 0u64..mv.len() {
+                    let item = mv.at_view(i) ?? { return .InvalidArgument }
+                    if !item.is_object() { return .InvalidArgument }
+                    let oid = item.get_view("org_id") ?? { return .InvalidArgument }
+                    let uid = item.get_view("uid") ?? { return .InvalidArgument }
+                    let role = item.get_view("role") ?? { return .InvalidArgument }
+                    grants.push(zdb_core.partition.security_catalog.MembershipGrant {
+                        org_id: oid.as_str() ?? { return .InvalidArgument },
+                        uid: uid.as_str() ?? { return .InvalidArgument },
+                        role: role.as_str() ?? { return .InvalidArgument },
+                    })
                 }
             }
 
@@ -2033,15 +2012,16 @@ pub fn register_policy(
             let pr: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> =
                 std.sync.Shared.with_mutex(eng.pe.rls_shared) { mut rls =>
                     try {
-                        zdb_core.partition.security_catalog.SecurityCatalog.persist_policy(
-                            eng.lsm, mut rls, eng.security_tracker, raw_pol,
+                        zdb_core.partition.security_catalog.SecurityCatalog.persist_policy_with_grants(
+                            eng.lsm, mut rls, eng.security_tracker, raw_pol, eng.membership, grants.view_of(),
                         )?
                     }
                 }
             match pr {
                 .Ok(_) => .Ok,
                 .Err(.InvalidPolicy) => .InvalidArgument,
-                .Err(_) => .InternalError,
+                .Err(.WriteBusy) => .WriteBusy,
+                .Err(_) => if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError },
             }
     }
 }
@@ -2060,7 +2040,7 @@ pub fn pull_changes_with_auth(
             frame: encode_err_frame(0u32, .InvalidArgument, "partition ID cannot be empty", ""),
         }
     }
-    if partition_id.len() > 256u64 || auth_too_large(auth_raw) { return oversized_frame() }
+    if partition_id.len() > max_partition_bytes || auth_too_large(auth_raw) { return oversized_frame() }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -2741,7 +2721,8 @@ pub fn zdb_pull_changes_checked(
             .None => return status_int(.InvalidArgument),
         }
         let n = auth_len.to_u64()
-        if pid_cstr.len() > max_option_bytes || n > max_option_bytes || (auth_ctx_or_null is .None && n > 0u64) {
+        let pid_len = pid_cstr.len()
+        if pid_len == 0u64 || pid_len > max_partition_bytes || n > max_option_bytes || (auth_ctx_or_null is .None && n > 0u64) {
             return status_int(.InvalidArgument)
         }
         let auth_vec: Vec<u8> = Vec.new()
@@ -3039,6 +3020,21 @@ test "C ABI index drop resumes bounded cleanup across partitions after reopen an
                     if round == 0u64 {
                         assert def is .Some(_)
                         assert value is .Ok(.Some(_))
+                        let ck = zdb_core.codec.storage_codec.encode_meta_key(
+                            zdb_core.partition.security_catalog.catalog_partition_id, "gc_index_position:21",
+                        )
+                        let before = eng.lsm.latest_seq()
+                        let pos = try { eng.lsm.get(ck.view_of(), .None)? }
+                        assert pos is .Ok(.Some(_))
+                        assert retire_index(eng, 23u32) == .Ok
+                        assert eng.lsm.latest_seq() == before
+                        let unchanged = try { eng.lsm.get(ck.view_of(), .None)? }
+                        assert unchanged == pos
+                        let gc = zdb_core.partition.gc.GcManager.new(eng.pe, zdb_core.partition.gc.GcConfig {})
+                        defer gc.close()
+                        let sweep = try { gc.collect_dropped_index(23u32)? }
+                        assert sweep is .Ok(stats) && stats.len() == 0u64
+                        assert eng.lsm.latest_seq() == before
                     } else {
                         assert def is .None
                         assert value is .Ok(.None)

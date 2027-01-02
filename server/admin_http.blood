@@ -171,8 +171,27 @@ pub fn HttpResponseData.write_bounded(
     }
 }
 
-priv fn admission_failed() -> HttpResponseData {
-    HttpResponseData.error_json(503u16, "unavailable", "write admission failed")
+// On success the caller owns the exclusive gate. No WAL submission
+// has taken place for a rejected operation, even if an older write failed.
+priv fn admit_writer(rt: zdb_server.http_ws.ServerRuntime) -> Option<HttpResponseData> {
+    match try { rt.acquire_write_gate()? } {
+        .Ok(_) => .None,
+        .Err(.WriteStall) => .Some(proposal_error(.WriteBusy)),
+        .Err(_) => .Some(HttpResponseData.error_json(503u16, "unavailable", "write admission failed")),
+    }
+}
+
+priv fn security_write_failed(
+    rt: zdb_server.http_ws.ServerRuntime,
+    error: zdb_core.partition.security_catalog.SecurityCatalogError,
+) -> HttpResponseData {
+    defer rt.engine_lock.unlock_exclusive()
+    match error {
+        .WriteBusy => proposal_error(.WriteBusy),
+        .InvalidPolicy => HttpResponseData.error_json(400u16, "invalid_argument", "invalid policy"),
+        .InvalidBoundary => HttpResponseData.error_json(400u16, "invalid_argument", "invalid boundary"),
+        _ => catalog_failure(rt),
+    }
 }
 
 priv fn catalog_failure(rt: zdb_server.http_ws.ServerRuntime) -> HttpResponseData {
@@ -659,10 +678,7 @@ priv fn finish_security_update(
 ) -> HttpResponseData needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let version = match persisted {
         .Ok(v) => v,
-        .Err(_) => {
-            rt.engine_lock.unlock_exclusive()
-            return withheld_reply(true)
-        }
+        .Err(error) => return security_write_failed(rt, error),
     }
     provide { zdb_server.http_ws.PartitionRealtimeHostLayer(rt.prh_state_handle()) } {
         std.sync.Shared.with_mutex(rt.realtime) { mut realtime =>
@@ -706,7 +722,7 @@ priv fn handle_admin_security(
             })
             return submit_security(ref_r, move cmd)
         } else if rt.partition_engine.membership is .Some(ms) {
-            if !rt.lock_exclusive_for_write() { return admission_failed() }
+            if admit_writer(rt) is .Some(error) { return move error }
             let previous = ms.current_version()
             let new_sv = try {
                 zdb_core.partition.security_catalog.SecurityCatalog.persist_grant_membership(
@@ -717,10 +733,7 @@ priv fn handle_admin_security(
                     role,
                 )?
             } catch {
-                _ => {
-                    rt.engine_lock.unlock_exclusive()
-                    return withheld_reply(true)
-                }
+                error => return security_write_failed(rt, error),
             }
             let prh = std.sync.Shared.share(rt.prh_state)
             provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
@@ -758,7 +771,7 @@ priv fn handle_admin_security(
             })
             return submit_security(ref_r, move cmd)
         } else if rt.partition_engine.membership is .Some(ms) {
-            if !rt.lock_exclusive_for_write() { return admission_failed() }
+            if admit_writer(rt) is .Some(error) { return move error }
             let previous = ms.current_version()
             let new_sv = try {
                 zdb_core.partition.security_catalog.SecurityCatalog.persist_revoke_membership(
@@ -768,10 +781,7 @@ priv fn handle_admin_security(
                     uid.clone(),
                 )?
             } catch {
-                _ => {
-                    rt.engine_lock.unlock_exclusive()
-                    return withheld_reply(true)
-                }
+                error => return security_write_failed(rt, error),
             }
             let prh = std.sync.Shared.share(rt.prh_state)
             provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
@@ -843,7 +853,7 @@ priv fn handle_admin_security(
             return submit_security(ref_r, move cmd)
         }
 
-        if !rt.lock_exclusive_for_write() { return admission_failed() }
+        if admit_writer(rt) is .Some(error) { return move error }
         let previous = rt.partition_engine.current_security_version()
         let persisted: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> = match rt.partition_engine.security_tracker {
             .Some(tracker) => std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { mut rls =>
@@ -858,7 +868,7 @@ priv fn handle_admin_security(
         if rt.raft is .Some(group) {
             return submit_security(group, .BumpSecurityVersion)
         }
-        if !rt.lock_exclusive_for_write() { return admission_failed() }
+        if admit_writer(rt) is .Some(error) { return move error }
         let previous = rt.partition_engine.current_security_version()
         let persisted: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> = match rt.partition_engine.security_tracker {
             .Some(tracker) => try { zdb_core.partition.security_catalog.SecurityCatalog.persist_version_bump(rt.lsm, tracker)? },
@@ -2603,7 +2613,7 @@ priv fn drop_index_http(
         let cmd = zdb_core.consensus.raft.RaftCommand.DropIndex(zdb_core.consensus.raft.DropIndexCmd { index_id: index_id })
         if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
     } else {
-        if !rt.lock_exclusive_for_write() { return admission_failed() }
+        if admit_writer(rt) is .Some(error) { return move error }
         let res = try { rt.partition_engine.index_mgr.drop_catalog_index(rt.lsm, index_id)? }
         rt.engine_lock.unlock_exclusive()
         if res is .Err(.WriteBusy) { return catalog_index_error(.WriteBusy) }
@@ -2905,7 +2915,7 @@ priv fn handle_admin_index_http(
     }
 
     let should_wake_builder = false
-    if !rt.lock_exclusive_for_write() { return admission_failed() }
+    if admit_writer(rt) is .Some(error) { return move error }
     let probe = zdb_core.model.schema.IndexDef {
         id: 0u32,
         name: req_name.clone(),
@@ -3017,12 +3027,12 @@ priv fn handle_admin_boundaries_http(
         })
         if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
     } else {
-        if !rt.lock_exclusive_for_write() { return admission_failed() }
+        if admit_writer(rt) is .Some(error) { return move error }
         if rt.partition_engine.boundary_registration(pat, psrc, is_lit, bvar, bcount) is .Conflict {
             rt.engine_lock.unlock_exclusive()
             return boundary_conflict()
         }
-        let persist_ok = try {
+        try {
             zdb_core.partition.security_catalog.SecurityCatalog.persist_boundary(
                 rt.lsm,
                 pat,
@@ -3031,13 +3041,8 @@ priv fn handle_admin_boundaries_http(
                 bvar,
                 bcount,
             )?
-            true
         } catch {
-            _ => false
-        }
-        if !persist_ok {
-            rt.engine_lock.unlock_exclusive()
-            return withheld_reply(true)
+            error => return security_write_failed(rt, error),
         }
         let add_ok = try {
             rt.partition_engine.add_boundary_rule(pat, psrc, is_lit, bvar, bcount)?
@@ -3092,7 +3097,7 @@ priv fn handle_admin_schema_rules_http(
             if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
             removed = true
         } else {
-            if !rt.lock_exclusive_for_write() { return admission_failed() }
+            if admit_writer(rt) is .Some(error) { return move error }
             removed = try {
                 rt.partition_engine.delete_schema_rule(target_col)?
             } catch {
@@ -3133,7 +3138,7 @@ priv fn handle_admin_schema_rules_http(
             if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
             removed = true
         } else {
-            if !rt.lock_exclusive_for_write() { return admission_failed() }
+            if admit_writer(rt) is .Some(error) { return move error }
             removed = try {
                 rt.partition_engine.delete_schema_rule(pat)?
             } catch {
@@ -3217,7 +3222,7 @@ priv fn handle_admin_schema_rules_http(
         let cmd = zdb_core.consensus.raft.RaftCommand.PutSchema(move rule)
         if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
     } else {
-        if !rt.lock_exclusive_for_write() { return admission_failed() }
+        if admit_writer(rt) is .Some(error) { return move error }
         let put_ok = try {
             rt.partition_engine.put_schema_rule(rule)?
             true
@@ -3396,6 +3401,17 @@ priv fn handle_admin_restore_http(
             }
         }
     }
+    // Empty selects the producer recorded in the checkpoint descriptor.
+    // This runtime can be a different node with an independent WAL history.
+    let source = if root.get_view("node_id") is .Some(field) {
+        let name = field.as_str() ?? {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "node_id must be a string")
+        }
+        if !zdb_server.archive.wal_archiver.is_safe_node_id(name) {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid source node_id")
+        }
+        move name
+    } else { "" }
     let backup_id = j_str(root, "backup_id") ?? j_str(root, "backup") ?? {
         return HttpResponseData.error_json(400u16, "missing_backup_id", "missing backup_id")
     }
@@ -3470,7 +3486,7 @@ priv fn handle_admin_restore_http(
                     .None,
                     .None,
                     j_bool(root, "replay_wal") ?? false,
-                    rt.config.node_id,
+                    source,
                 )?)
             } catch {
                 e => .Err(e)
@@ -3485,7 +3501,7 @@ priv fn handle_admin_restore_http(
             signing_key: if rt.config.archive_signing_key.len() > 0u64 { .Some(rt.config.archive_signing_key.clone()) } else { .None },
             bearer_token: if rt.config.archive_bearer_token.len() > 0u64 { .Some(rt.config.archive_bearer_token.clone()) } else { .None },
             replay_wal: j_bool(root, "replay_wal") ?? false,
-            node_id: rt.config.node_id.clone(),
+            node_id: source.clone(),
             allow_legacy_lineage: j_bool(root, "allow_legacy_lineage") ?? false,
         }
         try {
@@ -3766,9 +3782,9 @@ priv fn run_manual_gc(
             }
         }
 
-        if !rt.lock_exclusive_for_write() {
+        if admit_writer(rt) is .Some(error) {
             if completed > 0u64 || replicated { return withheld_reply(true) }
-            return admission_failed()
+            return move error
         }
         defer rt.engine_lock.unlock_exclusive()
         let committed = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? }
@@ -3784,9 +3800,16 @@ priv fn run_manual_gc(
         if !replicated { rt.gc_manager.set_config(apply_gc_config_overrides(saved, retain_opt, retention_sec_opt)) }
         let step = try { rt.gc_manager.run_cycle_step(pid, if replicated { .Some(committed) } else { explicit_floor_opt }, replicated)? }
         if !replicated { rt.gc_manager.set_config(saved) }
+        if step is .Err(.WriteBusy) {
+            return HttpResponseData.error_json(503u16, "write_busy",
+                "storage paused before the next batch, retry to resume from the saved GC position")
+        }
         let sw = match move step {
             .Ok(cycle) => move cycle,
-            .Err(_) => return HttpResponseData.error_json(500u16, "gc_failed", "gc sweep failed"),
+            .Err(_) => {
+                if rt.lsm.is_poisoned() { return withheld_reply(true) }
+                return HttpResponseData.error_json(500u16, "gc_failed", "gc sweep failed")
+            }
         }
         if sw.has_more { has_more = true }
         scanned = scanned + sw.scanned
@@ -4475,6 +4498,107 @@ test "durable search catchup visits each changed partition once and skips receip
             let vi = rt.partition_engine.vector_for("p33")
             defer vi.close()
             assert ft.indexed_revision() == 2u64 && vi.indexed_revision() == 2u64
+        }
+    }
+}
+
+test "HTTP security and GC reply write_busy before submission under immutable pressure" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(8932u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core_posix.real_clock.RealClock } {
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                zdb_server.config.ServerConfig { data_dir: "", allow_anonymous_dev: true },
+                zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(), .None,
+                zdb_server.http_ws.RuntimeOptions { max_memtable_bytes: 1u64, max_immutable_memtables: 1u64 },
+            )?
+            defer rt.close()
+            for i in 0u64..3u64 {
+                if rt.lsm.write_capacity_blocked() { break }
+                let _ = rt.lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k$i", "v")], [], true)?
+            }
+            assert rt.lsm.write_capacity_blocked()
+            rt.lsm.stop_background_worker()
+            let seq = rt.lsm.latest_seq()
+            let version = rt.partition_engine.current_security_version()
+            for choice in 0u64..4u64 {
+                let reply = match choice {
+                    0u64 => handle_admin_security(rt, r#"{"action":"bump_security_version"}"#),
+                    1u64 => handle_admin_security(rt, r#"{"action":"register_policy","pattern":"/t/$id","can_get":"true"}"#),
+                    2u64 => handle_admin_security(rt, r#"{"action":"grant_membership","org_id":"o","uid":"u","role":"reader"}"#),
+                    _ => handle_admin_gc_http(rt, r#"{"partition_id":"default"}"#),
+                }
+                assert reply.status == 503u16
+                if parse_json_body(reply.body.view_of()) is .Some(parsed) {
+                    assert j_str(parsed, "error") == .Some("write_busy")
+                } else { assert false }
+                assert !rt.lsm.is_poisoned() && rt.lsm.latest_seq() == seq
+                assert rt.partition_engine.current_security_version() == version
+            }
+        }
+    }
+}
+
+test "HTTP restore replays a remote checkpoint producer's WAL when the receiver has a different node ID" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_restore_source_")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let src = "$base/source"
+        let root = "$base/recovered"
+        let live = "$base/receiver"
+        let archive = "$base/archive"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.Fs.make_dir_all(root)?
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(archive, "test-db")
+        defer client.close()
+        {
+            let files = zdb_core_posix.posix_io.PosixStorageIo.new(src)
+            defer files.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(files.handle()), zdb_core_posix.real_clock.RealClock } {
+                let db = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig { pin_wal_for_archive: true })?
+                defer db.close()
+                let arch = zdb_server.archive.wal_archiver.WalArchiver.init_with_options(
+                    src, client, db.stats().database_epoch,
+                    zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("producer"),
+                )?
+                defer arch.close()
+                arch.attach_lsm(db.share())
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("base", "ok")], [], true)?
+                let _ = zdb_server.archive.backup_restore.BackupManager.backup_to_store_with_options(
+                    db, client, "origin", zdb_server.archive.backup_restore.BackupOptions { node_id: "producer" },
+                )?
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("after", "from-producer")], [], true)?
+                let _ = arch.archive_once()?
+            }
+        }
+        {
+            let files = zdb_core_posix.posix_io.PosixStorageIo.new(live)
+            defer files.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(files.handle()), zdb_core_posix.real_clock.RealClock } {
+                let rt = zdb_server.http_ws.ServerRuntime.init(
+                    zdb_server.config.ServerConfig {
+                        data_dir: live.clone(), allow_anonymous_dev: true, node_id: "receiver",
+                        restore_root: root.clone(), archive_bucket: "test-db", archive_endpoint: archive.clone(),
+                    },
+                    zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(),
+                )?
+                defer rt.close()
+                assert rt.lsm.is_wal_archival_pin_enabled()
+                let reply = handle_admin_restore_http(rt,
+                    "{\"backup_id\":\"origin\",\"target_dir\":\"$root/check\",\"replay_wal\":true}")
+                assert reply.status == 200u16
+                assert rt.lsm.get("after", .None)? is .None
+            }
+        }
+        let restored = zdb_core_posix.posix_io.PosixStorageIo.new("$root/check")
+        defer restored.close()
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(restored.handle()), zdb_core_posix.real_clock.RealClock } {
+            let db = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+            defer db.close()
+            let post = db.get("after", .None)?
+            assert post is .Some(v) && std.bytes.eq(v.view_of(), "from-producer")
         }
     }
 }

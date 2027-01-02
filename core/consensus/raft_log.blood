@@ -493,7 +493,7 @@ pub fn RaftLog.append_entries(
     while j < entries.len() {
         let k = encode_log_key(rl.group_id, entries[j].index)
         let v = encode_log_entry_value(entries[j])
-        wb.put(k.view_of(), v.view_of())
+        wb.put_owned(move k, move v)
         owned.push(entries[j].duplicate())
         j = j + 1u64
     }
@@ -524,7 +524,7 @@ pub fn RaftLog.truncate_from(
     let i = offset
     while i < rl.entries.len() {
         let k = encode_log_key(rl.group_id, rl.entries[i].index)
-        wb.delete(k.view_of())
+        wb.delete_owned(move k)
         i = i + 1u64
     }
     try {
@@ -581,7 +581,7 @@ pub fn RaftLog.append_from_leader(
         let j = offset
         while j < rl.entries.len() {
             let k = encode_log_key(rl.group_id, rl.entries[j].index)
-            wb.delete(k.view_of())
+            wb.delete_owned(move k)
             j = j + 1u64
         }
         keep_len = offset
@@ -592,7 +592,7 @@ pub fn RaftLog.append_from_leader(
     while p < entries.len() {
         let k = encode_log_key(rl.group_id, entries[p].index)
         let v = encode_log_entry_value(entries[p])
-        wb.put(k.view_of(), v.view_of())
+        wb.put_owned(move k, move v)
         owned.push(entries[p].duplicate())
         p = p + 1u64
     }
@@ -635,7 +635,7 @@ pub fn RaftLog.stage_compact_up_to(
     let i: u64 = 0u64
     while i < drop_count {
         let k = encode_log_key(rl.group_id, rl.entries[i].index)
-        wb.delete(k.view_of())
+        wb.delete_owned(move k)
         i = i + 1u64
     }
 

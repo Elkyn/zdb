@@ -136,6 +136,11 @@ pub fn ServerConfig.init_default() -> ServerConfig {
     ServerConfig {}
 }
 
+pub fn ServerConfig.archive_wal(cfg: ServerConfig) -> bool {
+    cfg.archive_endpoint.len() > 0u64 ||
+        (cfg.backup_interval_sec > 0u64 && cfg.archive_bucket.len() > 0u64)
+}
+
 pub fn ServerConfig.effective_gateway_secret(cfg: ServerConfig) -> str {
     if cfg.gateway_secret.len() > 0u64 { cfg.gateway_secret.clone() } else { cfg.cluster_secret.clone() }
 }

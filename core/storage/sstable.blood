@@ -601,15 +601,17 @@ pub fn SstableBuilder.finish(
     } catch {
         e => fail wrap_io(e)
     }
-    zdb_core.io.storage_io.StorageIo.close(b.handle)
-    b.finished = true
-
+    // Keep ownership until the directory entry is durable. On a failed
+    // barrier close() will still release the handle and unlink this file.
     let pdir = parent_dir(b.path)
     try {
         zdb_core.io.storage_io.StorageIo.sync_dir(pdir)?
     } catch {
         e => fail wrap_io(e)
     }
+
+    zdb_core.io.storage_io.StorageIo.close(b.handle)
+    b.finished = true
 
     SstableBuildStats {
         file_size: b.offset,
@@ -2280,5 +2282,22 @@ test "SstableReader concurrent refcount retain and mark_for_deletion removes fil
             },
             .Err(e) => assert e is .Io(.FileNotFound),
         }
+    }
+}
+
+test "SstableBuilder removes the unpublished table after a directory barrier fails" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(799u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+        {
+            let b = SstableBuilder.init("sst/unpublished.sst", SstableConfig {})?
+            defer b.close()
+            b.add_entry_slices("k", 1u64, .Put, "v")?
+            sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_dir_sync_after: .Some(sim.dir_sync_count()) })
+            assert (try { b.finish()? }) is .Err(_)
+            assert !b.finished
+        }
+        assert zdb_core.io.storage_io.StorageIo.list_dir("sst")?.len() == 0u64
     }
 }
