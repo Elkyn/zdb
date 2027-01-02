@@ -14,6 +14,58 @@ pub enum RestoreCliError {
     Io(std.sys.IoError),
 }
 
+pub struct RestoreDiagnostic {
+    pub message: str,
+    pub path: Option<str> = .None,
+}
+
+pub fn diagnostic(e: RestoreCliError, target: str) -> RestoreDiagnostic {
+    let message = match e {
+        .BackupFailed(.RestoredCleanupRequired(path)) => return RestoreDiagnostic {
+            message: "RestoredCleanupRequired. Verify cleanup before starting the restored database.",
+            path: .Some(path.clone()),
+        },
+        .BackupFailed(.RestoreRollbackIncomplete) | .BackupFailed(.DirSyncFailed) => return RestoreDiagnostic {
+            message: "Restore outcome unknown. Keep the target offline and check its restore markers.",
+            path: .Some(target.clone()),
+        },
+        .BackupFailed(.DestinationRead(_)) =>
+            "Could not read the destination manifest. Check permissions and disk health.",
+        .BackupFailed(.InvalidDestinationManifest) =>
+            "Preserve the damaged manifest. Verify the highest served epoch and restore to a new directory with --last-served-epoch.",
+        .BackupFailed(.RestoreEpochExhausted) =>
+            "No higher database epoch is available. Keep the destination offline and check the source and destination epochs.",
+        .BackupFailed(.MissingWalArchive) | .BackupFailed(.WalArchive(.ObjectStore(.NotFound))) =>
+            "WAL history was not found. Check the requested node and archive.",
+        .BackupFailed(.BackupBudgetExceeded) | .BackupFailed(.WalArchive(.ArchiveBudgetExceeded)) |
+        .BackupFailed(.WalArchive(.SegmentTooLarge { bytes: _, limit: _ })) =>
+            "The snapshot or requested WAL data exceeds a restore limit.",
+        .BackupFailed(.WalArchive(.InvalidWalSignature)) | .BackupFailed(.WalArchive(.InvalidWalManifest)) |
+        .BackupFailed(.WalArchive(.CorruptWalArchive)) | .BackupFailed(.WalArchive(.CorruptWalSegment)) |
+        .BackupFailed(.WalArchive(.LineageMismatch)) | .BackupFailed(.WalArchive(.MissingDurabilityFence)) |
+        .BackupFailed(.BackupIntegrityMismatch) | .BackupFailed(.InvalidWalSignature) |
+        .BackupFailed(.InvalidBackupSignature) | .BackupFailed(.LineageMismatch) =>
+            "Restore integrity check failed. Verify the descriptor, objects, lineage and signing key.",
+        _ => "Restore failed (${e}).",
+    }
+    RestoreDiagnostic { message }
+}
+
+test "restore_cli distinguishes installation, prior destination and missing or damaged backup data" {
+    let cleanup = diagnostic(.BackupFailed(.RestoredCleanupRequired("/old")), "/data")
+    assert cleanup.path == .Some("/old") && cleanup.message.contains("RestoredCleanupRequired")
+    let rollback = diagnostic(.BackupFailed(.RestoreRollbackIncomplete), "/data")
+    assert rollback.path == .Some("/data") && rollback.message.contains("outcome unknown")
+    assert diagnostic(.BackupFailed(.DirSyncFailed), "/data").path == .Some("/data")
+    assert diagnostic(.BackupFailed(.DestinationRead(.InputOutput)), "/data").message.contains("permissions")
+    assert diagnostic(.BackupFailed(.InvalidDestinationManifest), "/data").message.contains("--last-served-epoch")
+    assert diagnostic(.BackupFailed(.RestoreEpochExhausted), "/data").message.contains("offline")
+    assert diagnostic(.BackupFailed(.WalArchive(.ObjectStore(.NotFound))), "/data").message.contains("WAL history")
+    assert diagnostic(.BackupFailed(.WalArchive(.InvalidWalSignature)), "/data").message.contains("integrity")
+    assert diagnostic(.BackupFailed(.WalArchive(.ArchiveBudgetExceeded)), "/data").message.contains("limit")
+    assert diagnostic(.InvalidTimestamp, "/data").message.contains("InvalidTimestamp")
+}
+
 @derive(Eq)
 pub struct RestoreCliArgs {
     pub backup_id_or_path: str = "",

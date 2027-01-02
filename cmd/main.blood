@@ -987,22 +987,11 @@ pub fn run() -> u8 needs {
                         let log = zdb_server.logger.Logger.default()
                         defer log.close()
                         log_recovery_issue(log)
-                        if e is .BackupFailed(.RestoredCleanupRequired(path)) {
-                            log.err("restore", "RestoredCleanupRequired. Verify cleanup before starting the restored database.", [
-                                zdb_server.logger.Field.str("path", path),
-                            ])
-                        } else if e is .BackupFailed(.DestinationRead(_)) {
-                            log.err("restore", "could not read the destination manifest. Check permissions and disk health.", [])
-                        } else if e is .BackupFailed(.InvalidDestinationManifest) {
-                            log.err("restore", "preserve the damaged manifest. Verify the highest served epoch and restore to a new directory with --last-served-epoch.", [])
-                        } else if e is .BackupFailed(.RestoreEpochExhausted) {
-                            log.err("restore", "no higher database epoch is available. Keep the destination offline and check the source and destination epochs.", [])
-                        } else if e is .BackupFailed(.RestoreRollbackIncomplete) || e is .BackupFailed(.DirSyncFailed) {
-                            log.err("restore", "restore outcome unknown, keep the target offline and check its restore markers", [
-                                zdb_server.logger.Field.str("path", parsed_dir),
-                            ])
+                        let problem = zdb_server.restore_cli.diagnostic(e, parsed_dir)
+                        if problem.path is .Some(path) {
+                            log.err("restore", problem.message, [zdb_server.logger.Field.str("path", path)])
                         } else {
-                            log.err("restore", "restore failed: ${e}", [])
+                            log.err("restore", problem.message, [])
                         }
                         return 1u8
                     }

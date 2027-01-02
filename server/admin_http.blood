@@ -3620,8 +3620,9 @@ priv fn restore_response(
         .Err(.InvalidRestoreCredentials) => HttpResponseData.error_json(
             400u16, "invalid_argument", "SigV4 restore requires complete archive credentials and lineage metadata.",
         ),
-        .Err(.BackupBudgetExceeded) => HttpResponseData.error_json(
-            413u16, "backup_too_large", "A backup file or the complete snapshot exceeds the restore limit",
+        .Err(.BackupBudgetExceeded) | .Err(.WalArchive(.ArchiveBudgetExceeded)) |
+        .Err(.WalArchive(.SegmentTooLarge { bytes: _, limit: _ })) => HttpResponseData.error_json(
+            413u16, "backup_too_large", "The snapshot or requested WAL data exceeds a restore limit.",
         ),
         .Err(.RestoreWriteStalled) => HttpResponseData.error_json(
             503u16, "restore_write_stalled", "Staging compaction could not admit a write. The destination is unchanged.",
@@ -3656,6 +3657,9 @@ priv fn restore_response(
             500u16, "restored_cleanup_required",
             "Restored data is installed. Verify cleanup before starting the database. Inspect ${path}",
         ),
+        .Err(.MissingWalArchive) | .Err(.WalArchive(.ObjectStore(.NotFound))) => HttpResponseData.error_json(
+            404u16, "wal_not_found", "Check the requested WAL history, node and archive.",
+        ),
         .Err(.ObjectStore(.NotFound)) => HttpResponseData.error_json(
             404u16, "backup_not_found", "Check the backup ID and object names.",
         ),
@@ -3668,7 +3672,10 @@ priv fn restore_response(
         ),
         .Err(.CorruptBackupMeta) | .Err(.InvalidBackupPath) | .Err(.DuplicateBackupPath) |
         .Err(.BackupIntegrityMismatch) | .Err(.InvalidBackupSignature) | .Err(.InvalidWalSignature) |
-        .Err(.LineageMismatch) => HttpResponseData.error_json(
+        .Err(.LineageMismatch) | .Err(.WalArchive(.LineageMismatch)) |
+        .Err(.WalArchive(.InvalidWalSignature)) | .Err(.WalArchive(.CorruptWalArchive)) |
+        .Err(.WalArchive(.CorruptWalSegment)) | .Err(.WalArchive(.InvalidWalManifest)) |
+        .Err(.WalArchive(.MissingDurabilityFence)) => HttpResponseData.error_json(
             400u16, "restore_integrity_failed", "Verify the descriptor, objects, lineage and signing key before retrying.",
         ),
         .Err(_) => HttpResponseData.error_json(
@@ -4691,6 +4698,25 @@ test "HTTP restore distinguishes archive, size and local storage errors and repo
     assert invalid.status == 400u16
     let large = restore_response(.Err(.BackupBudgetExceeded), "target")
     assert large.status == 413u16 && std.bytes.to_str(large.body.view_of())?.contains("backup_too_large")
+    for cause in [zdb_server.archive.wal_archiver.WalArchiveError.SegmentTooLarge { bytes: 11u64, limit: 10u64 },
+                  zdb_server.archive.wal_archiver.WalArchiveError.ArchiveBudgetExceeded] {
+        let response = restore_response(.Err(.WalArchive(cause.clone())), "target")
+        assert response.status == 413u16 && std.bytes.to_str(response.body.view_of())?.contains("backup_too_large")
+    }
+    for cause in [zdb_server.archive.wal_archiver.WalArchiveError.InvalidWalSignature,
+                  zdb_server.archive.wal_archiver.WalArchiveError.CorruptWalArchive,
+                  zdb_server.archive.wal_archiver.WalArchiveError.CorruptWalSegment,
+                  zdb_server.archive.wal_archiver.WalArchiveError.InvalidWalManifest,
+                  zdb_server.archive.wal_archiver.WalArchiveError.LineageMismatch,
+                  zdb_server.archive.wal_archiver.WalArchiveError.MissingDurabilityFence] {
+        let response = restore_response(.Err(.WalArchive(cause.clone())), "target")
+        assert response.status == 400u16 && std.bytes.to_str(response.body.view_of())?.contains("restore_integrity_failed")
+    }
+    for cause in [zdb_server.archive.backup_restore.BackupError.MissingWalArchive,
+                  zdb_server.archive.backup_restore.BackupError.WalArchive(.ObjectStore(.NotFound))] {
+        let response = restore_response(.Err(cause.clone()), "target")
+        assert response.status == 404u16 && std.bytes.to_str(response.body.view_of())?.contains("wal_not_found")
+    }
     for cause in [zdb_server.archive.local_object_store.ObjectStoreError.RequestTimedOut,
                   zdb_server.archive.local_object_store.ObjectStoreError.HttpError] {
         let response = restore_response(.Err(.WalArchive(.ObjectStore(cause))), "target")

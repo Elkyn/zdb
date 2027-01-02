@@ -134,7 +134,9 @@ Each manifest or page must fit within 8 MiB and the configured object response l
 
 Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.
 
-Restore uses the server’s 64 MiB level-one target. If compaction debt blocks writes, it compacts the private staging copy before replaying another group or writing epochs. A stalled step that cannot move data stops the restore. Before publication the engine sets a new epoch on the database and every restored partition. It reads the destination manifest under the publication lock. A corrupt or unreadable manifest, one above the 64 MiB file limit, or an exhausted epoch requires a fresh destination. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.
+Restore uses the server’s 64 MiB level-one target. If compaction debt blocks writes, it compacts the private staging copy before replaying another group or writing epochs. A stalled step that cannot move data stops the restore. Before publication the engine sets a new epoch on the database and every restored partition. It reads the destination manifest under the publication lock. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.
+
+If the manifest cannot be read, check permissions and disk health. Preserve a corrupt, oversized or non-file manifest and restore to a new directory with a verified `last_served_epoch`. The manifest limit is 64 MiB. If the source or highest served epoch is already the maximum 64-bit integer, changing directories cannot produce a higher epoch. Keep the destination offline.
 
 ### Choosing a restore destination
 
@@ -170,13 +172,14 @@ Each restore adds a random positive increment of up to 2⁴⁸ to the largest kn
 | HTTP status | Code | Next step |
 | --- | --- | --- |
 | 404 | `backup_not_found` | Check the identifier, bucket and referenced objects. |
+| 404 | `wal_not_found` | Check the requested WAL history, node ID and archive. |
 | 409 | `directory_busy` | Stop the process using the destination or wait for another publication to finish. |
 | 400 | `restore_integrity_failed` | Verify the descriptor, file hashes, lineage and signing key. |
 | 400 | `restore_failed` | Check restore arguments and the requested WAL history. |
 | 409 | `invalid_destination_manifest` | Preserve the old directory. Check the damaged, non-file or oversized manifest (64 MiB limit). Restore to a new directory with a verified `last_served_epoch`. |
 | 409 | `restore_epoch_exhausted` | No higher epoch fits in 64 bits. Keep the destination offline. Check the source and destination epochs before planning recovery. |
 | 409 | `interrupted_restore` | Inspect the staging and previous directories before proceeding. |
-| 413 | `backup_too_large` | Check the 4 MiB descriptor limit, per-object limit and total budget. |
+| 413 | `backup_too_large` | Check the 4 MiB descriptor limit, WAL segment sizes, per-object limit and total budget. |
 | 500 | `restore_storage_failed` | Inspect free space, file permissions and server logs. |
 | 500 | `outcome_unknown` | A directory sync or rollback failed. The target may have changed. Keep it offline and inspect the reported path. |
 | 500 | `restored_cleanup_required` | The new directory is durable. Check the remaining files and the parent directory before starting the service. |
@@ -313,7 +316,19 @@ The background worker alternates between flushing immutable tables and compactin
 
 `POST /admin/raft/compact` advances each group's log snapshot independently. `compacted_groups` counts the groups that advanced. `snapshot_index` is the final group's position. HTTP 503 with `write_busy` indicates storage pressure. HTTP 500 with `compaction_failed` calls for checking storage health. Earlier groups can already have advanced. Repeating the operation skips completed work.
 
-A Raft proposal group can span multiple WAL frames. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes. Each changed record and its applied position share a WAL frame. A group of committed commands can sync those frames together. Only the applying job can read the pending writes. Search indexes and listener channels receive changes after the barrier. The engine ends a batch after 256 record commands, at a 4 MiB target for pending events and index updates, or before a foreground MemTable rotation. It finishes a whole command even if that command exceeds the target. If apply pauses, the engine syncs the accepted prefix before reporting results. A rejected command, a replay or a no-op still needs a durable applied position. See [single-voter measurements](BENCHMARKS.md#durable-raft-groups). Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
+### Raft apply and storage pressure
+
+Each changed record shares a WAL frame with its applied position. A group of committed commands can sync several frames together. Only the applying job can read the pending writes. The engine updates search indexes and notifies listeners after the sync. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes.
+
+The engine ends a group after 256 log positions, at a 4 MiB target for pending events and index updates, or before a foreground MemTable rotation. It finishes the current command even if that command exceeds the target. Rejections, replays and no-ops also require a durable position. See the [single-voter measurements](BENCHMARKS.md#durable-raft-groups).
+
+If apply pauses, the engine syncs the accepted prefix before reporting results. A later failed sync preserves the last confirmed position. The node steps down and reports an unknown outcome until recovery. Use the original client and mutation IDs to resolve uncertain writes.
+
+Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term.
+
+### Background compaction
+
+If manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
 
 When using the Blood LSM directly with `background_compaction=true`, start `run_background_worker_loop` before serving writes and call `stop_background_worker` on shutdown. Without a worker a caller waiting for capacity may block indefinitely. Finish any outstanding group before retrying.
 
