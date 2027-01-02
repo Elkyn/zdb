@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { checkDelivery, deliveryArgs, summarizeDelivery } from "./run_delivery.mjs";
-import { expectedDelivery, readSummary } from "./check_workloads.mjs";
+import { checkEmbedded, expectedDelivery, readSummary } from "./check_workloads.mjs";
 import { checkSample, schedule, summarize } from "./run_paired.mjs";
 import { median, verifyQuiet } from "./pair_host.mjs";
 
@@ -104,4 +104,29 @@ test("missing counters, wrong durations and extra summaries invalidate embedded 
   assert.throws(() => checkSample(data, run, false));
   const log = "=== JSON SUMMARY ===\n{}\n=== END JSON SUMMARY ===";
   assert.throws(() => readSummary(log + log));
+});
+
+test("W10 requires the exact sync count for the recorded MemTable layout", () => {
+  for (const legacy of [true, false]) for (const separate of [true, false]) {
+    const automatic = legacy ? 8 : 7;
+    const metrics = {
+      w10_automatic_wal_syncs: automatic, w10_explicit_wal_syncs: 1,
+      w10_watermark_syncs: separate ? automatic + 1 : 0,
+      setup_physical_bytes: 0, measured_physical_bytes: 0, measured_logical_bytes: 0,
+      write_amplification: null, block_cache_hits: 0, block_cache_misses: 0, cache_hit_ratio: null,
+      commit_latency_samples: 0, commit_latency_p50: null, commit_latency_p95: null,
+      commit_latency_p99: null, commit_latency_p999: null,
+    };
+    const data = {
+      io_backend: "posix", wal_sync_durable_meta_per_commit: separate, index_sweep: [],
+      observability_metrics: metrics, config: { offline_mutations: 1000 },
+      file_barriers: { primary: automatic + 1 + metrics.w10_watermark_syncs, fallback: 0, failed: 0 },
+      workloads: [{ id: 10, durability_tier: "async_apply_with_barriers", ops: 1000,
+        ops_per_sec: 100, p50_us: 10, p95_us: 50, p99_us: 80, p999_us: 100 }],
+    };
+    assert.equal(checkEmbedded(data, { legacy }), 1);
+    assert.throws(() => checkEmbedded(data, { legacy: !legacy }));
+    metrics.w10_watermark_syncs++;
+    assert.throws(() => checkEmbedded(data, { legacy }));
+  }
 });

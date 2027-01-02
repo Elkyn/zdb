@@ -176,9 +176,11 @@ export function checkEmbedded(data, options = {}) {
     assert(Number.isSafeInteger(metrics.w10_automatic_wal_syncs) && metrics.w10_automatic_wal_syncs >= 0)
     assert(Number.isSafeInteger(metrics.w10_watermark_syncs) && metrics.w10_watermark_syncs >= 0)
     if (rows.get(10).ops === 1000) {
-      // The fixed 64 KiB MemTable and deterministic 50-task dataset.
-      assert.equal(metrics.w10_automatic_wal_syncs, 7)
-      assert.equal(metrics.w10_watermark_syncs, data.wal_sync_durable_meta_per_commit ? 8 : 0)
+      // The archived, unversioned release report used unpacked MemTable nodes.
+      // Each layout has one exact count for this 64 KiB, 50-task fixture.
+      const automatic = options.legacy ? 8 : 7
+      assert.equal(metrics.w10_automatic_wal_syncs, automatic)
+      assert.equal(metrics.w10_watermark_syncs, data.wal_sync_durable_meta_per_commit ? automatic + 1 : 0)
     } else if (rows.get(10).ops > 1000) assert(metrics.w10_automatic_wal_syncs > 0)
     if (data.wal_sync_durable_meta_per_commit) {
       assert(metrics.w10_watermark_syncs > 0)
