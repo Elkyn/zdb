@@ -3,6 +3,7 @@ namespace zdb_server.config
 @derive(Copy, Eq, Show)
 pub enum ConfigError {
     InvalidMode,
+    InvalidNodeId,
     InvalidFlag,
     MissingFlagValue,
     InvalidPort,
@@ -148,6 +149,7 @@ pub fn ServerConfig.effective_raft_secret_prev(cfg: ServerConfig) -> str {
 }
 
 pub fn ServerConfig.validate(cfg: ServerConfig) fails { ConfigError } {
+    if !zdb_server.archive.wal_archiver.is_safe_node_id(cfg.node_id) { fail .InvalidNodeId }
     if cfg.allow_anonymous_dev && !cfg.unsafe_dev_bind && !is_loopback_listen_addr(cfg.listen) {
         fail .UnsafeDevBind
     }

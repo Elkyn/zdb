@@ -34,6 +34,7 @@ pub enum PartitionError {
     NotFound,
     CorruptData,
     StorageFailure,
+    WriteBusy,
     JournalRetentionExpired,
     IdempotencyConflict,
 }
@@ -58,6 +59,7 @@ pub fn PartitionError.to_error_code(e: PartitionError) -> zdb_core.model.record.
         .NotFound => .NotFound,
         .CorruptData => .InternalError,
         .StorageFailure => .InternalError,
+        .WriteBusy => .BatchLimitExceeded,
         .JournalRetentionExpired => .CursorExpired,
         .IdempotencyConflict => .InvalidArgument,
     }
@@ -3858,7 +3860,8 @@ pub fn PartitionEngine.mutate_with_schema_version(
     let applied_seq = try {
         apply_batch_for_engine(pe, batch)?
     } catch {
-        _ => fail PartitionError.StorageFailure
+        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
+        _ => fail PartitionError.StorageFailure,
     }
 
     if rev == 1u64 { pe.index_mgr.note_partition_created() }
@@ -4165,7 +4168,8 @@ pub fn PartitionEngine.delete_subtree(
     let applied_seq = try {
         apply_batch_for_engine(pe, batch)?
     } catch {
-        _ => fail PartitionError.StorageFailure
+        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
+        _ => fail PartitionError.StorageFailure,
     }
 
     if rev == 1u64 { pe.index_mgr.note_partition_created() }

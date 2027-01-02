@@ -578,7 +578,7 @@ test "gc: GcManager tombstone sweep preserves generation watermark on recreation
 }
 
 test "gc: GcManager via POST /admin/gc purges dropped index keys and expired journal entries" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_w3_gc_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -713,7 +713,7 @@ test "gc: GcManager via POST /admin/gc purges dropped index keys and expired jou
 }
 
 test "index: OnlineIndexBuilder async building-to-ready background build and index_jobs in GET /admin/schema" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_w3_online_idx_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -852,7 +852,7 @@ test "index: OnlineIndexBuilder async building-to-ready background build and ind
 }
 
 test "fulltext: online fulltext index scheduling and concurrent multi-threaded fulltext queries and writes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_w5_ft_conc_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()

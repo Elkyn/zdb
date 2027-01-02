@@ -43,7 +43,7 @@ pub fn start_local_object_store_server(
     root_path: str,
     bind_addr: str,
 ) -> zdb_server.archive.local_object_store.LocalObjectStoreServer
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll }
     fails { zdb_server.archive.local_object_store.ObjectStoreError }
 {
     zdb_server.archive.local_object_store.LocalObjectStoreServer.start(root_path, bind_addr)?
@@ -71,8 +71,9 @@ pub fn init_wal_archiver(
     database_epoch: u64,
 ) -> zdb_server.archive.wal_archiver.WalArchiver
     needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { zdb_server.archive.wal_archiver.WalArchiveError }
 {
-    zdb_server.archive.wal_archiver.WalArchiver.init(data_dir, client, database_epoch)
+    zdb_server.archive.wal_archiver.WalArchiver.init(data_dir, client, database_epoch)?
 }
 
 pub fn init_wal_archiver_with_options(
@@ -82,13 +83,14 @@ pub fn init_wal_archiver_with_options(
     move options: zdb_server.archive.wal_archiver.WalArchiverOptions,
 ) -> zdb_server.archive.wal_archiver.WalArchiver
     needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { zdb_server.archive.wal_archiver.WalArchiveError }
 {
     zdb_server.archive.wal_archiver.WalArchiver.init_with_options(
         data_dir,
         client,
         database_epoch,
         move options,
-    )
+    )?
 }
 
 pub fn backup_to_store(
@@ -96,7 +98,7 @@ pub fn backup_to_store(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     backup_id: str,
 ) -> zdb_server.archive.backup_restore.BackupSummary
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { zdb_server.archive.backup_restore.BackupError }
 {
     zdb_server.archive.backup_restore.BackupManager.backup_to_store(lsm, client, backup_id)?
@@ -108,7 +110,7 @@ pub fn backup_to_store_with_options(
     backup_id: str,
     options: zdb_server.archive.backup_restore.BackupOptions,
 ) -> zdb_server.archive.backup_restore.BackupSummary
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { zdb_server.archive.backup_restore.BackupError }
 {
     zdb_server.archive.backup_restore.BackupManager.backup_to_store_with_options(
@@ -124,7 +126,7 @@ pub fn restore_from_store(
     backup_id: str,
     target_data_dir: str,
 ) -> zdb_server.archive.backup_restore.RestoreSummary
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { zdb_server.archive.backup_restore.BackupError }
 {
     zdb_server.archive.backup_restore.BackupManager.restore_from_store(client, backup_id, target_data_dir)?
@@ -133,7 +135,7 @@ pub fn restore_from_store(
 pub fn restore_from_archive(
     opts: zdb_server.archive.backup_restore.RestoreFromArchiveOptions,
 ) -> zdb_server.archive.backup_restore.RestoreSummary
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { zdb_server.archive.backup_restore.BackupError }
 {
     zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?
@@ -200,7 +202,7 @@ priv fn read_u64_be_slice(raw: [u8]) -> u64 {
 // ============================================================================
 
 test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager restore database_epoch increment" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -250,9 +252,18 @@ test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager res
             }
 
             let client = init_http_object_store_client(endpoint, "zdb-backups")?
+            defer client.close()
 
             // Test PUT/HEAD/GET/LIST/DELETE over real localhost HTTP
             client.ensure_bucket()?
+            let raw_key = "dir/raw ?100%#item"
+            client.create_object(raw_key, "special")?
+            assert client.head_object(raw_key)? == .Some(7u64)
+            assert std.bytes.eq(client.get_object(raw_key)?.view_of(), "special")
+            let special_keys = client.list_objects("dir/raw ?")?
+            assert special_keys.len() == 1u64 && special_keys[0u64] == raw_key
+            client.delete_object(raw_key)?
+            assert client.head_object(raw_key)? is .None
             client.put_object("smoke/hello.txt", "world-data")?
             let h1 = client.head_object("smoke/hello.txt")?
             assert h1 == .Some(10u64)
@@ -341,7 +352,7 @@ test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager res
 }
 
 test "WalArchiver continuous incremental WAL archiving and true PITR restore to target_seq and target_time_ns" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -362,6 +373,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
         let dst_bad_dir = "${base}/pitr_dst_bad"
 
         let client = init_local_object_store_client(arch_dir, "zdb-pitr")
+        defer client.close()
         std.sys.Fs.make_dir_all(src_dir)?
 
         let sim_clock = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
@@ -406,7 +418,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
                     .None,
                 )?
 
-                let archiver = init_wal_archiver(src_dir, client, base_epoch)
+                let archiver = init_wal_archiver(src_dir, client, base_epoch)?
                 defer archiver.close()
                 archiver.attach_lsm(lsm.share())
 
@@ -510,7 +522,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
                 )?
 
                 // Reload the paged manifest before extending it.
-                let restarted = init_wal_archiver(src_dir, client, base_epoch)
+                let restarted = init_wal_archiver(src_dir, client, base_epoch)?
                 defer restarted.close()
                 restarted.attach_lsm(lsm.share())
                 let a3 = restarted.archive_once()?
@@ -645,7 +657,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
 }
 
 test "Immutable versioned segment objects stay intact when manifest PUT fails, and mismatched remote lineage fails closed" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -665,6 +677,7 @@ test "Immutable versioned segment objects stay intact when manifest PUT fails, a
         let dst_dir = "${base}/g4_wal_dst"
 
         let client = init_local_object_store_client(arch_dir, "zdb-g4")
+        defer client.close()
         std.sys.Fs.make_dir_all(src_dir)?
         std.sys.Fs.make_dir_all(other_dir)?
 
@@ -697,7 +710,7 @@ test "Immutable versioned segment objects stay intact when manifest PUT fails, a
                 client,
                 epoch,
                 zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(node_id),
-            )
+            )?
             defer arch.close()
             arch.attach_lsm(lsm.share())
             expected_lineage = arch.lineage_id()
@@ -773,7 +786,7 @@ test "Immutable versioned segment objects stay intact when manifest PUT fails, a
                 client,
                 epoch,
                 zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(node_id),
-            )
+            )?
             defer rogue_arch.close()
             assert rogue_arch.lineage_id() != expected_lineage
             let rogue_res: Result<zdb_server.archive.wal_archiver.WalArchiveStats, zdb_server.archive.wal_archiver.WalArchiveError> = try {
@@ -785,7 +798,7 @@ test "Immutable versioned segment objects stay intact when manifest PUT fails, a
 }
 
 test "WalArchiver HMAC-SHA256 manifest + segment SHA-256 verification refuses tampered and unsigned WAL during PITR" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -808,6 +821,7 @@ test "WalArchiver HMAC-SHA256 manifest + segment SHA-256 verification refuses ta
 
         let signing_key = "zdb-pitr-hmac-signing-key-256bits!!"
         let client = init_local_object_store_client(arch_dir, "zdb-signed-pitr")
+        defer client.close()
         client.set_signing_key(signing_key)
 
         std.sys.Fs.make_dir_all(src_dir)?
@@ -846,7 +860,7 @@ test "WalArchiver HMAC-SHA256 manifest + segment SHA-256 verification refuses ta
                     .None,
                 )?
 
-                let archiver = init_wal_archiver(src_dir, client, base_epoch)
+                let archiver = init_wal_archiver(src_dir, client, base_epoch)?
                 defer archiver.close()
                 archiver.attach_lsm(lsm.share())
 
@@ -989,7 +1003,7 @@ test "WalArchiver HMAC-SHA256 manifest + segment SHA-256 verification refuses ta
 }
 
 test "Archive refuses a missing flushed frame and restores through a complete sealed segment after verified restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         for strict in [false, true] {
             let tmp = std.r#test.TempDir.with_prefix("archive-restart-")?
             defer { let _ = try { tmp.close()? } }
@@ -998,6 +1012,7 @@ test "Archive refuses a missing flushed frame and restores through a complete se
             let dst = "${root}/dst"
             let archive_dir = "${root}/archive"
             let client = init_local_object_store_client(archive_dir, "restore")
+            defer client.close()
             let cfg = zdb_core.storage.lsm.LsmConfig {
                 wal_segment_bytes: 256u64, wal_sync_durable_meta_per_commit: strict,
             }
@@ -1009,7 +1024,7 @@ test "Archive refuses a missing flushed frame and restores through a complete se
                 {
                     let db = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
                     defer db.close()
-                    let arch = init_wal_archiver(src, client, db.database_epoch())
+                    let arch = init_wal_archiver(src, client, db.database_epoch())?
                     defer arch.close()
                     arch.attach_lsm(db.share())
                     assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("x", "first")], [], true)? == 1u64
@@ -1037,7 +1052,7 @@ test "Archive refuses a missing flushed frame and restores through a complete se
                 {
                     let db = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
                     defer db.close()
-                    let arch = init_wal_archiver(src, client, db.database_epoch())
+                    let arch = init_wal_archiver(src, client, db.database_epoch())?
                     defer arch.close()
                     arch.attach_lsm(db.share())
                     let pad = Vec.filled(300u64, 88u8)

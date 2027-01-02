@@ -658,7 +658,8 @@ pub fn is_safe_node_id(node_id: str) -> bool {
     if node_id == "." || node_id == ".." { return false }
     for i in 0..node_id.len() {
         let c = node_id.byte(i)
-        if c == '/' || c == '\\' || c == 0u8 || c < 0x20u8 || c == 0x7Fu8 { return false }
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.') { return false }
     }
     true
 }
@@ -1194,8 +1195,8 @@ pub fn WalArchiver.init(
     data_dir: str,
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     database_epoch: u64,
-) -> WalArchiver needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo } {
-    WalArchiver.init_with_options(data_dir, client, database_epoch, WalArchiverOptions {})
+) -> WalArchiver needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo } fails { WalArchiveError } {
+    WalArchiver.init_with_options(data_dir, client, database_epoch, WalArchiverOptions {})?
 }
 
 pub fn WalArchiver.init_with_options(
@@ -1203,7 +1204,7 @@ pub fn WalArchiver.init_with_options(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     database_epoch: u64,
     move opts: WalArchiverOptions,
-) -> WalArchiver needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo } {
+) -> WalArchiver needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo } fails { WalArchiveError } {
     let WalArchiverOptions {
         node_id,
         lsm,
@@ -1214,11 +1215,18 @@ pub fn WalArchiver.init_with_options(
         superseded_grace_ns,
     } = move opts
 
-    let effective_node = if is_safe_node_id(node_id) { node_id.clone() } else { default_node_id.clone() }
-    let lineage_res: Result<str, WalArchiveError> = try { load_or_create_lineage_id(data_dir)? }
-    let lineage_init: str = match lineage_res {
-        .Ok(s) => s,
-        .Err(_) => "",
+    let validated: Result<str, WalArchiveError> = try {
+        if !is_safe_node_id(node_id) { fail WalArchiveError.InvalidNodeId }
+        load_or_create_lineage_id(data_dir)?
+    }
+    let lineage_init = match move validated {
+        .Ok(lid) => lid,
+        .Err(e) => {
+            if move lsm is .Some(db) { db.close() }
+            if move wal is .Some(log) { log.close() }
+            if move last_sealed_atomic is .Some(last) { std.sync.Shared.release_atomic(move last) }
+            fail e
+        }
     }
 
     if lsm is .Some(ref_l) {
@@ -1227,7 +1235,7 @@ pub fn WalArchiver.init_with_options(
 
     let state = WalArchiverState {
         data_dir: data_dir.clone(),
-        node_id: move effective_node,
+        node_id: move node_id,
         lineage_id: move lineage_init,
         client: client.duplicate(),
         database_epoch: database_epoch,
@@ -1268,7 +1276,7 @@ pub fn WalArchiver.share(a: WalArchiver) -> WalArchiver {
 
 pub fn WalArchiver.close(
     move a: WalArchiver,
-) needs { zdb_core.io.storage_io.StorageIo } {
+) needs { std.os.Libc, zdb_core.io.storage_io.StorageIo } {
     a.stop_background()
     let WalArchiver {
         archive_lock,
@@ -1290,6 +1298,7 @@ pub fn WalArchiver.close(
     }
 
     std.sync.Shared.release_mutex_with(move state) { move st =>
+        st.client.close()
         if move st.last_sealed_atomic is .Some(ls) {
             std.sync.Shared.release_atomic(move ls)
         }
@@ -1481,7 +1490,7 @@ priv fn check_manifest_length(client: zdb_server.archive.local_object_store.Obje
 priv fn store_page(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     epoch: u64, node: str, bytes: [u8], first: u64, last: u64, segment: u64,
-) -> PageRef needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+) -> PageRef needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
     check_manifest_length(client, bytes.len)?
     if first == 0u64 || first > last || segment == 0u64 { fail .InvalidWalManifest }
     let digest = archive_digest(bytes)
@@ -1493,7 +1502,7 @@ priv fn store_page(
 priv fn read_page(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     epoch: u64, node: str, page: PageRef,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+) -> Vec<u8> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
     check_manifest_length(client, page.byte_len)?
     if !is_safe_node_id(node) { fail .InvalidNodeId }
     let key = archive_page_key(epoch, node, page.digest)
@@ -1511,7 +1520,7 @@ priv fn read_page(
 priv fn spill_timeline(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     epoch: u64, node: str, mut seg: WalSegmentMeta,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
     if seg.spans.len() <= spans_per_page { return }
     let first = 0u64
     let previous = if seg.timeline.len() == 0u64 { seg.min_seq - 1u64 }
@@ -1556,7 +1565,7 @@ pub fn TimelineReader.new() -> TimelineReader { TimelineReader {} }
 pub fn TimelineReader.timestamp(
     mut reader: TimelineReader, client: zdb_server.archive.local_object_store.ObjectStoreClient,
     epoch: u64, node: str, seg: WalSegmentMeta, seq: u64, mut budget: u64,
-) -> i64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+) -> i64 needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
     while reader.page < seg.timeline.len() {
         let ref = seg.timeline[reader.page]
         if seq > ref.last_seq {
@@ -1633,7 +1642,7 @@ priv fn check_history_boundary(history: [PageRef], tail: [WalSegmentMeta]) fails
 priv fn roll_history(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     mut manifest: WalArchiveManifest,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
     let active: Vec<WalSegmentMeta> = Vec.new()
     let weight = 0u64
     let previous = last_archived_id(manifest.history.view_of())
@@ -1672,7 +1681,7 @@ priv fn roll_history(
 pub fn read_history(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     epoch: u64, node: str, lineage: str, page: PageRef,
-) -> Vec<WalSegmentMeta> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+) -> Vec<WalSegmentMeta> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
     let bytes = read_page(client, epoch, node, page)?
     let part = WalArchiveManifest.decode_json_verified(bytes.view_of(), client.signing_key)?
     if part.database_epoch != epoch || part.node_id != node || part.lineage_id != lineage ||
@@ -1750,7 +1759,7 @@ priv fn archive_once_shared(
     on_sealed_archived: Option<fn(u64)>,
     archive_errors_total: std.sync.Shared<std.sync.Atomic<u64>>,
     manifest_dirty_atomic: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> WalArchiveStats needs {
+) -> WalArchiveStats needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1789,7 +1798,7 @@ priv fn archive_once_inner(
     wal_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.wal.Wal>>>,
     on_sealed_archived: Option<fn(u64)>,
     manifest_dirty_atomic: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> WalArchiveStats needs {
+) -> WalArchiveStats needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1833,6 +1842,7 @@ priv fn archive_once_inner(
             st.last_observed_ns,
         )
     }
+    defer client.close()
 
     // 1. Ensure lineage ID exists on disk
     if lineage_id.len() == 0u64 {
@@ -2305,7 +2315,7 @@ priv fn archive_once_inner(
 
 pub fn WalArchiver.archive_once(
     a: WalArchiver,
-) -> WalArchiveStats needs {
+) -> WalArchiveStats needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2363,7 +2373,7 @@ priv fn idle_at(
 
 pub fn WalArchiver.archive_if_changed(
     a: WalArchiver, min_bytes: u64 = 0u64,
-) -> bool needs {
+) -> bool needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2403,7 +2413,7 @@ pub fn WalArchiver.archive_if_changed(
 pub fn WalArchiver.run_background_loop(
     a: WalArchiver,
     interval_ms: u64,
-) needs {
+) needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2439,7 +2449,7 @@ pub fn WalArchiver.load_manifest_for_node(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     database_epoch: u64,
     node_id: str,
-) -> WalArchiveManifest needs {
+) -> WalArchiveManifest needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2485,7 +2495,7 @@ pub fn WalArchiver.load_manifest_for_node(
 pub fn WalArchiver.load_manifest(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     database_epoch: u64,
-) -> WalArchiveManifest needs {
+) -> WalArchiveManifest needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2514,7 +2524,7 @@ priv fn list_sorted_wal_seg_ids(data_dir: str) -> Vec<u64> needs { std.sys.Fs } 
 }
 
 test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unchanged active segments, and advances LSM WAL pin" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2534,6 +2544,7 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-c3")
+        defer client.close()
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
         defer posix.close()
         let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
@@ -2561,7 +2572,7 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
                     node_id: "node-alpha",
                     lsm: .Some(lsm.share()),
                     last_sealed_atomic: .Some(last_sealed_at.share()),
-                })
+                })?
                 defer arch1.close()
 
                 assert lsm.is_wal_archival_pin_enabled()
@@ -2624,7 +2635,7 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
                 let arch2 = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                     node_id: "node-alpha",
                     lsm: .Some(lsm.share()),
-                })
+                })?
                 defer arch2.close()
 
                 clk.advance_ns(5_000_000_000i64)
@@ -2663,7 +2674,7 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
             client.put_object(bad_key, "{corrupt-json")?
             let arch_bad = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                 node_id: "node-corrupt",
-            })
+            })?
             defer arch_bad.close()
             let bad_res: Result<WalArchiveStats, WalArchiveError> = try { arch_bad.archive_once()? }
             assert bad_res is .Err(.InvalidWalManifest)
@@ -2673,7 +2684,7 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
 }
 
 test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and retries cleanly on next cycle" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2693,6 +2704,7 @@ test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and r
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-f5")
+        defer client.close()
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
         defer posix.close()
         let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
@@ -2716,7 +2728,7 @@ test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and r
             let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                 node_id: node_id.clone(),
                 lsm: .Some(lsm.share()),
-            })
+            })?
             defer arch.close()
 
             assert arch.lineage_id().len() == wal_lineage_hex_len
@@ -2777,7 +2789,7 @@ test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and r
 }
 
 test "strict legacy lineage seeding fails closed by default and superseded _v*.wal objects are deleted after manifest commit" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2797,6 +2809,7 @@ test "strict legacy lineage seeding fails closed by default and superseded _v*.w
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-h4")
+        defer client.close()
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
         defer posix.close()
         let clk = zdb_core.io.clock.SimClock.new(1_780_000_000_000_000_000i64)
@@ -2832,7 +2845,7 @@ test "strict legacy lineage seeding fails closed by default and superseded _v*.w
             {
                 let strict_arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                     node_id: node_id.clone(),
-                })
+                })?
                 defer strict_arch.close()
                 assert strict_arch.lineage_id().len() > 0u64
                 let r1: Result<WalArchiveStats, WalArchiveError> = try { strict_arch.archive_once()? }
@@ -2846,7 +2859,7 @@ test "strict legacy lineage seeding fails closed by default and superseded _v*.w
                 allow_legacy_lineage_adopt: true,
                 lsm: .Some(lsm.share()),
                 superseded_grace_ns: 0,
-            })
+            })?
             defer arch.close()
 
             let st1 = arch.archive_once()?
@@ -2875,7 +2888,7 @@ test "strict legacy lineage seeding fails closed by default and superseded _v*.w
 }
 
 test "WalArchiver enforces ownership validation and 60s restore grace window before deleting superseded WAL segments" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2904,6 +2917,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-i3")
+        defer client.close()
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
         defer posix.close()
         let clk = zdb_core.io.clock.SimClock.new(1_790_000_000_000_000_000i64)
@@ -2929,7 +2943,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                 let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                     node_id: node_id.clone(),
                     lsm: .Some(lsm.share()),
-                })
+                })?
                 defer arch.close()
                 assert arch.superseded_grace_ns() == 60_000_000_000
 
@@ -3015,7 +3029,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                     node_id: node_id.clone(),
                     superseded_grace_ns: 0,
                     lsm: .Some(lsm.share()),
-                })
+                })?
                 defer arch.close()
                 let st = arch.archive_once()?
                 assert st.segments_uploaded == 1u64
@@ -3052,7 +3066,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                     node_id: node_id.clone(),
                     superseded_grace_ns: 0,
                     lsm: .Some(lsm.share()),
-                })
+                })?
                 defer arch.close()
                 let st = arch.archive_once()?
                 assert st.segments_uploaded == 1u64
@@ -3063,7 +3077,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
 }
 
 test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS page-cache frames" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -3083,6 +3097,7 @@ test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS pa
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-k6")
+        defer client.close()
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
         defer posix.close()
         let clk = zdb_core.io.clock.SimClock.new(1_800_000_000_000_000_000i64)
@@ -3106,12 +3121,12 @@ test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS pa
             let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                 node_id: node_id.clone(),
                 lsm: .Some(lsm.share()),
-            })
+            })?
             defer arch.close()
 
             let seq1 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "durable-v1")], [], true)?
             {
-                let unattached = WalArchiver.init(src_dir, client, epoch)
+                let unattached = WalArchiver.init(src_dir, client, epoch)?
                 defer unattached.close()
                 let rejected: Result<WalArchiveStats, WalArchiveError> = try { unattached.archive_once()? }
                 assert rejected is .Err(.MissingDurabilityFence)
@@ -3167,7 +3182,7 @@ test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS pa
 }
 
 test "WalArchiver verifies sealed coverage through empty active fence and never replaces a longer archive" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         for strict in [false, true] {
             for prepublished in [false, true] {
                 let tmp = std.r#test.TempDir.with_prefix("archive-interval-")?
@@ -3178,6 +3193,7 @@ test "WalArchiver verifies sealed coverage through empty active fence and never 
                 let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src)
                 defer posix.close()
                 let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir("${base}/out", "archive")
+                defer client.close()
                 provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
                     let db = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
                         wal_segment_bytes: 256u64, wal_sync_durable_meta_per_commit: strict,
@@ -3187,7 +3203,7 @@ test "WalArchiver verifies sealed coverage through empty active fence and never 
                     let node = "member"
                     let arch = WalArchiver.init_with_options(src, client, epoch, WalArchiverOptions {
                         node_id: node.clone(), lsm: .Some(db.share()), superseded_grace_ns: 0i64,
-                    })
+                    })?
                     defer arch.close()
                     assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("one", "first")], [], true)? == 1u64
                     let short = db.durable_archive_fence().byte_offset
@@ -3236,7 +3252,7 @@ test "WalArchiver verifies sealed coverage through empty active fence and never 
 }
 
 test "WalArchiver resumes the contiguous live suffix after independently persisted prune unlinks" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -3256,6 +3272,7 @@ test "WalArchiver resumes the contiguous live suffix after independently persist
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-c3")
+        defer client.close()
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
         defer posix.close()
         let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
@@ -3275,7 +3292,7 @@ test "WalArchiver resumes the contiguous live suffix after independently persist
                 defer lsm.close()
                 let arch = WalArchiver.init_with_options(src_dir, client, lsm.stats().database_epoch, WalArchiverOptions {
                     node_id: "node-a", lsm: .Some(lsm.share()),
-                })
+                })?
                 defer arch.close()
                 for i in 1u64..5u64 {
                     let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k$i", pad)], [], true)?
@@ -3302,7 +3319,7 @@ test "WalArchiver resumes the contiguous live suffix after independently persist
             assert recovered.durable_archive_fence().first_segment_id == 4u64
             let arch = WalArchiver.init_with_options(src_dir, client, recovered.stats().database_epoch, WalArchiverOptions {
                 node_id: "node-a", lsm: .Some(recovered.share()),
-            })
+            })?
             defer arch.close()
             let _ = recovered.apply_batch([zdb_core.storage.wal.BatchEntry.put("k5", pad)], [], true)?
             let pass = arch.archive_once()?
@@ -3316,13 +3333,14 @@ test "WalArchiver resumes the contiguous live suffix after independently persist
 }
 
 test "WalArchiver signs a paged timeline larger than the manifest limit and reads exact timestamps" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
     } {
         let base = "/tmp/hemefox_timeline_${std.sys.Clock.now()}"
         defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(base, "timeline")
+        defer client.close()
         client.set_signing_key("archive-test-key")
         client.ensure_bucket()?
         let epoch = 17u64
@@ -3412,5 +3430,31 @@ test "concurrent first checkpoints agree on one persistent lineage and reject co
         let invalid = try { load_or_create_lineage_id(path)? }
         assert invalid is .Err(.CorruptWalArchive)
         assert std.bytes.eq(std.sys.Fs.read(id_path)?.view_of(), "bad/id")
+    }
+}
+
+test "archive node and backup identifiers reject ambiguous components before opening a lineage" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hf-invalid-node-")?
+        defer tmp.close_quiet()
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        defer posix.close()
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(tmp.path(), "bucket")
+        defer client.close()
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()) } {
+            for name in ["", "..", "/", "bad?key", "bad%2Fkey", "a#b", "bad name", "café"] {
+                assert !is_safe_node_id(name)
+                assert !zdb_server.archive.backup_restore.is_safe_backup_name(name)
+                let cfg = zdb_server.config.ServerConfig { node_id: name.clone() }
+                assert (try { cfg.validate()? }) is .Err(.InvalidNodeId)
+                let result = try { WalArchiver.init_with_options(tmp.path(), client, 1u64, WalArchiverOptions.for_node(name))? }
+                match move result {
+                    .Ok(arch) => { arch.close(); assert false }
+                    .Err(e) => assert e is .InvalidNodeId,
+                }
+            }
+            assert std.sys.Fs.list(tmp.path())?.len() == 0u64
+            assert is_safe_node_id("eu.01-node_A")
+        }
     }
 }

@@ -90,7 +90,7 @@ priv fn ws_auth(fd: std.os.Fd, mut rx: std.bytes.Bytes, req_id: u32, tok: str)
 // ============================================================================
 
 test "server: sync_pull wire trailing pagination with after_ordinal, has_more, and last_ordinal" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_sync_ord_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -240,7 +240,7 @@ test "server: sync_pull wire trailing pagination with after_ordinal, has_more, a
 // ============================================================================
 
 test "server: Studio lossless typed JSON roundtrip, CAS 409 conflict, and /admin/query filters, cursor, suggested_index.kind, and impersonate" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_studio_v2_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -437,7 +437,7 @@ test "server: Studio lossless typed JSON roundtrip, CAS 409 conflict, and /admin
 // ============================================================================
 
 test "server: auto-boundary discovery in /admin/schema, SchemaRegistry strict/warn/delete, lock-free /readyz, and /admin/backup restore" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_schema_readyz_")?
         defer { let _ = try { tmp.close()? } }
         let root_path = tmp.path()
@@ -594,7 +594,7 @@ test "server: auto-boundary discovery in /admin/schema, SchemaRegistry strict/wa
 // ============================================================================
 
 test "server: binary wire auto-ID admin_index_req ensureIndex, OR/fulltext query flags, single-lookup exact_get, and subscribe trailing query spec" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_wire_ext_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -840,7 +840,7 @@ priv fn conc_reader_worker(
 }
 
 test "server: concurrent MVCC readers and group-commit writers through ServerRuntime with LsmStats in /metrics" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_conc_rpc_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1078,7 +1078,7 @@ test "server: concurrent MVCC readers and group-commit writers through ServerRun
 // ============================================================================
 
 test "server: HTTP/1.1 Keep-Alive serves 5 sequential requests over a single TCP socket and shuts down cleanly" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_keepalive_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1174,7 +1174,7 @@ test "server: HTTP/1.1 Keep-Alive serves 5 sequential requests over a single TCP
 // ============================================================================
 
 test "http: parser rejects Transfer-Encoding, duplicate Content-Length, obs-fold, and bare LF with 400 and Connection: close" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_smuggle_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1269,7 +1269,7 @@ test "http: parser rejects Transfer-Encoding, duplicate Content-Length, obs-fold
 // ============================================================================
 
 test "server: dev loopback enforcement, PORT loopback, ZDB_RAFT_ENABLED=false, Admin CSRF, confined /admin/restore, and HTTPS-only JWKS" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_c10_")?
         defer { let _ = try { tmp.close()? } }
         let base_dir = tmp.path()
@@ -1454,7 +1454,7 @@ test "server: dev loopback enforcement, PORT loopback, ZDB_RAFT_ENABLED=false, A
 // ============================================================================
 
 test "server: Studio CAS expected_revision and expected_generation return 409 with lossless $f64 and >2^53 $ts roundtrip" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_c11_studio_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1551,7 +1551,7 @@ test "server: Studio CAS expected_revision and expected_generation return 409 wi
 // ============================================================================
 
 test "server: persisted SchemaRegistry rules survive full ServerRuntime restart and deletion" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_schema_restart_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1651,7 +1651,7 @@ test "server: persisted SchemaRegistry rules survive full ServerRuntime restart 
 // ============================================================================
 
 test "server: Class C count_only wire subscription and FulltextIndex inverted-index execution via ServerRuntime" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_c8_d4_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1758,7 +1758,7 @@ test "server: Class C count_only wire subscription and FulltextIndex inverted-in
 // ============================================================================
 
 test "http: WebSocket cross-origin Origin and DNS-rebinding Host rejected with 403 on /ws and /admin/query in dev mode" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_cors_dev_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1835,7 +1835,7 @@ test "http: WebSocket cross-origin Origin and DNS-rebinding Host rejected with 4
 // ============================================================================
 
 test "server: Studio DELETE with stale expected_revision returns 409 Conflict and preserves newer doc" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_del_cas_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1920,7 +1920,7 @@ test "server: Studio DELETE with stale expected_revision returns 409 Conflict an
 // ============================================================================
 
 test "server: atomic lsm.isPoisoned immediately flips /readyz to 503 ready=false" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_poison_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -1976,7 +1976,7 @@ priv fn build_raw_http_bytes(hdrs: str, body: [u8]) -> Vec<u8> {
 }
 
 test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and non-binary Content-Type; Gateway HTTP/1.1 rejects missing Host" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_rpc_guard_")?
         defer { let _ = try { tmp.close()? } }
         let base_dir = tmp.path()
@@ -2148,7 +2148,7 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
 // ============================================================================
 
 test "ws: malformed and truncated WebSocket and Wire FrameHeader inputs cause zero crash and leave HttpWsServer healthy" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_ws_fuzz_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2225,7 +2225,7 @@ test "ws: malformed and truncated WebSocket and Wire FrameHeader inputs cause ze
 // ============================================================================
 
 test "http: /admin/query and /admin/boundaries reject u32 overflow cleanly without panic" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_u32_ov_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2273,7 +2273,7 @@ test "server: Studio HTML has no dynamic inline onclick XSS and Gateway CoreSubK
 // ============================================================================
 
 test "ws: slow direct WS subscriber does not block broadcastPendingDeltas" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_slow_ws_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2349,7 +2349,7 @@ test "ws: slow direct WS subscriber does not block broadcastPendingDeltas" {
 // ============================================================================
 
 test "http: split HTTP POST with large body growth does not trigger header-slice use-after-free" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_http_uaf_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2422,7 +2422,7 @@ test "http: split HTTP POST with large body growth does not trigger header-slice
 // ============================================================================
 
 test "http: allowed_origins permits configured cross-origin SPA while rejecting evil origins, and /admin/query enforces clause caps" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_allowed_orig_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2574,7 +2574,7 @@ test "http_ws: sameAuthIdentity preserves subscriptions on ephemeral JWT refresh
     assert !zdb_core.realtime.engine.RealtimeEngine.auth_claims_equivalent(.Some(a1), .Some(a3))
 
     // 2. Live WS Class B subscription test
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_claim_downgrade_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2719,7 +2719,7 @@ priv fn send_class_a_sub(
 }
 
 test "http_ws: per-principal realtime subscription tenant isolation prevents Alice from exhausting Bob's quota (CWE-863/CWE-770)" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_tenant_iso_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2811,7 +2811,7 @@ priv fn do_sync_pull_auth(
 }
 
 test "security: sync_pull redacts truncated unauthorized scans (>2048 events) and suppresses unauthorized cursor_expired probes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_sync_redact_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -2947,7 +2947,7 @@ test "security: sync_pull redacts truncated unauthorized scans (>2048 events) an
 // ============================================================================
 
 test "security: empty authenticated WS subscriptions redact cursor.revision and /admin/query enforces fulltext caps and empty snapshot_revision redaction" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_ws_sub_redact_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -3070,7 +3070,7 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
 // ============================================================================
 
 test "security.http: unauthenticated /readyz in auth mode omits epoch/seq/raft metadata while metrics/admin auth sees full details" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_readyz_redact_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -3137,7 +3137,7 @@ test "security.http: unauthenticated /readyz in auth mode omits epoch/seq/raft m
 // ============================================================================
 
 test "security.http: deterministic OOM allocation-failure sweep across all admin_http ownership sites leaks 0 bytes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_admin_sweep_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()

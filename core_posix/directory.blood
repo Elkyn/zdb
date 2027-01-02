@@ -39,6 +39,25 @@ priv fn check_names(parent: str, leaf: str, allow: str) needs { std.sys.Fs } fai
     for item in names.view_of() {
         if item.name == allow { continue }
         if item.name.starts_with(prev) || item.name.starts_with(stage) { fail .IncompleteRestore }
+        // A missing target cannot be canonicalized. Ask the parent filesystem
+        // whether the requested spelling plus this exact suffix names a marker.
+        // This also handles case folding and Unicode normalization on APFS.
+        if leaf.len() == 0u64 || !item.name.contains(".restore_") { continue }
+        let offset = item.name.len()
+        while offset > 0u64 {
+            offset = offset - 1u64
+            if item.name.byte(offset) != '.' { continue }
+            let tail = item.name[offset..item.name.len()]
+            if !tail.starts_with(".restore_prev.") && !tail.starts_with(".restore_staging.") { continue }
+            let candidate = "${leaf}${tail}"
+            if candidate != allow {
+                match try { std.sys.Fs.lstat("${parent}/${candidate}")? } {
+                    .Ok(_) => fail .IncompleteRestore,
+                    .Err(e) => if e.kind != .NotFound { fail .Io(move e) },
+                }
+            }
+            break
+        }
     }
 }
 
@@ -179,6 +198,14 @@ test "restore rename gaps and in-place fragments block startup before manifest c
                 let marker = "${target}${suffix}"
                 std.sys.Fs.make_dir_all(marker)?
                 expect_refusal("db", .InterruptedRestore)
+                if std.sys.Fs.exists("${root}/DB${suffix}")? {
+                    expect_refusal("DB", .InterruptedRestore)
+                    expect_refusal("./Db/.", .InterruptedRestore)
+                } else {
+                    // Case-sensitive filesystems must permit distinct names.
+                    std.sys.Fs.close_quiet(acquire("${root}/DB")?)
+                    std.sys.Fs.remove_tree("${root}/DB")?
+                }
                 assert !std.sys.Fs.exists(target)?
                 std.sys.Fs.make_dir_all(target)?
                 expect_refusal("db", .InterruptedRestore)

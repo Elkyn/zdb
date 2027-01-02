@@ -379,7 +379,7 @@ pub fn open_archive_client(
     cfg: zdb_server.config.ServerConfig,
     bucket: str,
 ) -> zdb_server.archive.local_object_store.ObjectStoreClient
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { WorkerError }
 {
     let client = if cfg.archive_endpoint.len() > 0u64 {
@@ -408,7 +408,7 @@ pub fn open_archive_client(
                 local_root,
                 bucket,
             )
-            try { c.ensure_bucket()? } catch { _ => fail WorkerError.ArchiveInitFailed }
+            try { c.ensure_bucket()? } catch { _ => { c.close(); fail WorkerError.ArchiveInitFailed } }
             c
         } else if contains_scheme_sep(cfg.archive_endpoint) {
             fail WorkerError.InvalidEndpoint
@@ -417,7 +417,7 @@ pub fn open_archive_client(
                 cfg.archive_endpoint,
                 bucket,
             )
-            try { c.ensure_bucket()? } catch { _ => fail WorkerError.ArchiveInitFailed }
+            try { c.ensure_bucket()? } catch { _ => { c.close(); fail WorkerError.ArchiveInitFailed } }
             c
         }
     } else {
@@ -426,10 +426,11 @@ pub fn open_archive_client(
             local_arch,
             bucket,
         )
-        try { c.ensure_bucket()? } catch { _ => fail WorkerError.ArchiveInitFailed }
+        try { c.ensure_bucket()? } catch { _ => { c.close(); fail WorkerError.ArchiveInitFailed } }
         c
     }
 
+    errdefer client.close()
     if cfg.archive_signing_key.len() > 0u64 {
         client.set_signing_key(cfg.archive_signing_key)
     }
@@ -467,7 +468,7 @@ pub fn open_archive_client(
 pub fn start_wal_archiver(
     rt: WorkerRuntime,
 ) -> zdb_server.archive.wal_archiver.WalArchiver
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { WorkerError }
 {
     let client = match (try { open_archive_client(rt.config, rt.config.archive_bucket)? }) {
@@ -479,14 +480,17 @@ pub fn start_wal_archiver(
             fail e
         }
     }
+    defer client.close()
 
     let epoch = rt.lsm.stats().database_epoch
-    let arch = zdb_server.archive.wal_archiver.WalArchiver.init_with_options(
-        rt.config.data_dir,
-        client,
-        epoch,
-        zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(rt.config.node_id),
-    )
+    let arch = try {
+        zdb_server.archive.wal_archiver.WalArchiver.init_with_options(
+            rt.config.data_dir,
+            client,
+            epoch,
+            zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(rt.config.node_id),
+        )?
+    } catch { _ => fail WorkerError.ArchiveInitFailed }
     arch.attach_lsm(rt.lsm.share())
     rt.lsm.enable_wal_archival_pin(true)
     arch
@@ -510,7 +514,7 @@ priv fn archive_error_class(error: zdb_server.archive.wal_archiver.WalArchiveErr
 
 priv fn archive_tick(
     rt: WorkerRuntime, arch: zdb_server.archive.wal_archiver.WalArchiver, mut next_report: u64, min_bytes: u64,
-) needs {
+) needs { std.os.Libc,
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
 } {
@@ -536,7 +540,7 @@ pub fn wal_archiver_loop_for_runtime(
     rt: WorkerRuntime,
     arch: zdb_server.archive.wal_archiver.WalArchiver,
     interval_ms: u64,
-) needs {
+) needs { std.os.Libc,
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Net,
@@ -590,7 +594,7 @@ pub fn wal_archiver_loop_for_runtime(
 pub fn wal_archiver_loop(
     arch: zdb_server.archive.wal_archiver.WalArchiver,
     interval_ms: u64,
-) needs {
+) needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1192,7 +1196,7 @@ pub fn realtime_tick_loop(
 pub fn run_scheduled_backup_once(
     rt: WorkerRuntime,
     seq: u64,
-) needs {
+) needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1233,6 +1237,7 @@ pub fn run_scheduled_backup_once(
             return
         }
     }
+    defer client.close()
 
     // Other tasks own all pending tickets. Keep out the next writer just
     // until we have pinned a checkpoint and then release before streaming.
@@ -1302,7 +1307,7 @@ pub fn run_scheduled_backup_once(
 
 pub fn scheduled_backup_loop(
     rt: WorkerRuntime,
-) needs {
+) needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1453,7 +1458,7 @@ priv layer MockClusterHostLayer(st: std.sync.Shared<std.sync.Mutex<MockClusterHo
 }
 
 test "open_archive_client handles http, file://, bare path, default data_dir/archive, invalid schemes, and credentials" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -1477,6 +1482,7 @@ test "open_archive_client handles http, file://, bare path, default data_dir/arc
             archive_region: "",
         }
         let c1 = open_archive_client(cfg1, "bkt1")?
+        defer c1.close()
         assert c1.signing_key == .Some("sig-key-123")
         assert c1.authorization == .Some("Bearer tok-abc")
         assert c1.sigv4_creds is .Some(_)
@@ -1488,6 +1494,7 @@ test "open_archive_client handles http, file://, bare path, default data_dir/arc
             archive_endpoint: "file://${base}/file_arch",
         }
         let c2 = open_archive_client(cfg2, "bkt2")?
+        defer c2.close()
         c2.put_object("k", "v")?
         assert std.bytes.eq(c2.get_object("k")?.view_of(), "v")
 
@@ -1496,14 +1503,20 @@ test "open_archive_client handles http, file://, bare path, default data_dir/arc
         let r_bad_file: Result<zdb_server.archive.local_object_store.ObjectStoreClient, WorkerError> = try {
             open_archive_client(bad_file, "bkt")?
         }
-        assert r_bad_file is .Err(.InvalidEndpoint)
+        match move r_bad_file {
+            .Ok(unexpected) => { unexpected.close(); assert false }
+            .Err(e) => assert e is .InvalidEndpoint,
+        }
 
         // 4. Unknown scheme fails closed
         let bad_scheme = zdb_server.config.ServerConfig { archive_endpoint: "ftp://example.com/archive" }
         let r_bad_scheme: Result<zdb_server.archive.local_object_store.ObjectStoreClient, WorkerError> = try {
             open_archive_client(bad_scheme, "bkt")?
         }
-        assert r_bad_scheme is .Err(.InvalidEndpoint)
+        match move r_bad_scheme {
+            .Ok(unexpected) => { unexpected.close(); assert false }
+            .Err(e) => assert e is .InvalidEndpoint,
+        }
 
         // 5. Empty endpoint defaults to <data_dir>/archive
         let cfg5 = zdb_server.config.ServerConfig {
@@ -1511,6 +1524,7 @@ test "open_archive_client handles http, file://, bare path, default data_dir/arc
             archive_endpoint: "",
         }
         let c5 = open_archive_client(cfg5, "bkt5")?
+        defer c5.close()
         c5.put_object("d", "1")?
         assert std.sys.Fs.exists("${base}/node_data/archive/bkt5/d")?
     }
@@ -1772,7 +1786,7 @@ test "index_builder_loop cooperates with wake/stop, builds index to Ready in sta
 }
 
 test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup_once enforce leader/active checks and lock-free streaming" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -1875,6 +1889,7 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
             assert metrics.snapshot().backup_success_total == 1u64
 
             let client = open_archive_client(rt.config, rt.config.archive_bucket)?
+            defer client.close()
             let entries = std.sys.Fs.list("${arch_dir}/wkr-bkt/backups")?
             assert entries.len() == 1u64
             let name = entries[0].name

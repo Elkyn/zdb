@@ -36,6 +36,7 @@ pub enum BackupError {
     TargetTimeNotReached,
     TargetBeforeCheckpoint,
     LineageMismatch,
+    PreparationSyncFailed,
     DirSyncFailed,
     RestoreRollbackIncomplete,
     RestoredCleanupRequired(str),
@@ -295,13 +296,7 @@ priv fn push_i64_str(mut out: std.bytes.Bytes, v: i64) {
 }
 
 pub fn is_safe_backup_name(name: str) -> bool {
-    if name.len() == 0u64 || name.len() > 128u64 { return false }
-    if name == "." || name == ".." { return false }
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if c == '/' || c == '\\' || c == 0u8 || c < 0x20u8 || c == 0x7Fu8 { return false }
-    }
-    true
+    zdb_server.archive.wal_archiver.is_safe_node_id(name)
 }
 
 pub fn is_safe_backup_entry_path(path: str, required_prefix: str) -> bool {
@@ -374,19 +369,54 @@ priv struct ChunkedReadResult {
     pub sha256: [u8; 32],
 }
 
+// The same transfer limit applies on both sides of publication. Check all
+// lengths before reserving MANIFEST, without reading table data into memory.
+priv struct BackupBudget {
+    per_object: u64,
+    remaining: u64 = default_max_total_backup_bytes,
+    metadata: u64 = meta_min_header_bytes,
+}
+
+priv fn BackupBudget.new(limit: u64, node: str, lineage: str) -> BackupBudget fails { BackupError } {
+    if !zdb_server.archive.wal_archiver.is_safe_node_id(node) { fail .InvalidNodeId }
+    if lineage.len() > 0u64 && !zdb_server.archive.wal_archiver.is_safe_lineage_id(lineage) { fail .LineageMismatch }
+    // Reserve the optional timestamp and signature even for unsigned backups.
+    BackupBudget {
+        per_object: std.num.min(limit, zdb_server.archive.local_object_store.default_max_response_body_bytes),
+        metadata: meta_min_header_bytes + 16u64 + node.len() + lineage.len() + hmac_tag_bytes,
+    }
+}
+
+priv fn BackupBudget.add(mut b: BackupBudget, size: u64, path_len: u64) fails { BackupError } {
+    if size > b.remaining || size > b.per_object { fail .BackupBudgetExceeded }
+    if path_len != 0u64 { b.metadata = b.metadata + (meta_min_entry_bytes - 1u64) + path_len }
+    if b.metadata > std.num.min(max_backup_meta_bytes, b.per_object) { fail .BackupBudgetExceeded }
+    b.remaining = b.remaining - size
+}
+
 priv fn check_snapshot_size(
-    cp: zdb_core.storage.lsm.Checkpoint,
-) -> () fails { BackupError } {
+    cp: zdb_core.storage.lsm.Checkpoint, limit: u64, node: str, lineage: str,
+) fails { BackupError } {
     if cp.segment_paths.len() + 1u64 > max_backup_files { fail .CorruptBackupMeta }
     if cp.segment_paths.len() != cp.pinned_readers.len() { fail .BackupIntegrityMismatch }
-    let available = default_max_total_backup_bytes - 16u64
-    if cp.manifest_bytes.len() > available { fail .BackupBudgetExceeded }
-    available = available - cp.manifest_bytes.len()
+    let budget = BackupBudget.new(limit, node, lineage)?
+    budget.add(cp.manifest_bytes.len(), 0u64)?
+    let (wal_path, _) = zdb_core.storage.wal.checkpoint_segment(cp.wal_min_segment)
+    budget.add(16u64, wal_path.len())?
     for i in 0..cp.segment_paths.len() {
         if !is_safe_backup_entry_path(cp.segment_paths[i], "sst/") { fail .InvalidBackupPath }
-        let sz = cp.pinned_readers[i].file_size()
-        if sz > available { fail .BackupBudgetExceeded }
-        available = available - sz
+        budget.add(cp.pinned_readers[i].file_size(), cp.segment_paths[i].len())?
+    }
+}
+
+priv fn check_prepared_files(
+    files: [PreparedFile], prefix: str, mut budget: BackupBudget, mut seen: std.Map<str, u8>,
+) fails { BackupError } {
+    for file in files {
+        if !is_safe_backup_entry_path(file.rel_path, prefix) { fail .InvalidBackupPath }
+        if seen.contains(file.rel_path) { fail .DuplicateBackupPath }
+        seen.insert(file.rel_path.clone(), 1u8)
+        budget.add(file.bytes.len(), file.rel_path.len())?
     }
 }
 
@@ -767,7 +797,7 @@ priv fn load_wal_manifest_mapped(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     base_epoch: u64,
     node_id: str,
-) -> zdb_server.archive.wal_archiver.WalArchiveManifest needs {
+) -> zdb_server.archive.wal_archiver.WalArchiveManifest needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -850,7 +880,7 @@ priv fn segment_window(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     manifest: zdb_server.archive.wal_archiver.WalArchiveManifest,
     after: u64, mut budget: u64,
-) -> (Vec<zdb_server.archive.wal_archiver.WalSegmentMeta>, bool) needs {
+) -> (Vec<zdb_server.archive.wal_archiver.WalSegmentMeta>, bool) needs { std.os.Libc,
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
 } fails { BackupError } {
     let refs = manifest.history.view_of()
@@ -885,7 +915,7 @@ priv fn replay_archived_wal_for_pitr(
     target_seq: Option<u64>,
     mut remaining_budget: u64,
     allow_legacy_lineage: bool,
-) -> (PitrReplayResult, u64) needs {
+) -> (PitrReplayResult, u64) needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1102,7 +1132,7 @@ priv fn download_and_verify_staged_file(
     expected_size: u64,
     expected_sha256: [u8; 32],
     remaining_budget: u64,
-) -> u64 needs {
+) -> u64 needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1112,7 +1142,7 @@ priv fn download_and_verify_staged_file(
     std.sys.TlsRoots,
     tls.Tls,
 } fails { BackupError } {
-    if expected_size > remaining_budget { fail .BackupBudgetExceeded }
+    if expected_size > remaining_budget || expected_size > client.max_body_bytes { fail .BackupBudgetExceeded }
 
     let target_path = "${staging_path}/${rel_path}"
     let tmp_path = "${target_path}.tmp"
@@ -1225,6 +1255,9 @@ priv fn collect_known_partitions(
 
 @derive(Copy, Eq, Show)
 pub enum RestoreFaultPoint {
+    MarkerSyncFail,
+    PreviousSyncFail,
+    SubdirLookupFail,
     ExistingDirRenameFail,
     StagingPromoteFail,
     ParentDirFsyncFail,
@@ -1252,7 +1285,7 @@ priv fn fsync_dir_path(path: str) needs { std.sys.Fs } fails { BackupError } {
     try {
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
     } catch {
-        _ => fail BackupError.DirSyncFailed
+        _ => fail BackupError.PreparationSyncFailed
     }
 }
 
@@ -1502,15 +1535,19 @@ pub fn replace_dir_in_place_internal(
         fail .DirSyncFailed
     }
     let ts_res: Result<(), BackupError> = try { fsync_dir_path(target_path)? }
-    if move ts_res is .Err(e) {
+    if ts_res is .Err(_) {
         preserve_stage = true
-        fail e
+        fail .DirSyncFailed
     }
     let subdirs = ["sst", "wal"]
     for sub_name in subdirs {
         let sub_path = "${target_path}/${sub_name}"
+        if fault_point == .Some(.SubdirLookupFail) {
+            preserve_stage = true
+            fail .DirSyncFailed
+        }
         let exists = try { std.sys.Fs.exists(sub_path)? } catch {
-            e => { preserve_stage = true; fail wrap_sys_io(move e) }
+            _ => { preserve_stage = true; fail .DirSyncFailed }
         }
         if exists {
             let sub_sync_res: Result<(), BackupError> = if fault_point == .Some(.SubdirFsyncFail) {
@@ -1520,9 +1557,9 @@ pub fn replace_dir_in_place_internal(
                     fsync_dir_path(sub_path)?
                 }
             }
-            if move sub_sync_res is .Err(e) {
+            if sub_sync_res is .Err(_) {
                 preserve_stage = true
-                fail e
+                fail .DirSyncFailed
             }
         }
     }
@@ -1536,6 +1573,25 @@ pub fn replace_dir_in_place_internal(
     if move prior is .Err(e) { fail e }
     if move local is .Err(e) { fail e }
     if move outer is .Err(e) { fail e }
+}
+
+priv fn publish_verified_stage(
+    marker: str, target: str, fault: Option<RestoreFaultPoint>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BackupError } {
+    try {
+        if fault == .Some(.MarkerSyncFail) { fail BackupError.PreparationSyncFailed }
+        fsync_parent_dir_path(marker)?
+        commit_staged_directory_internal(marker, target, fault)?
+    } catch {
+        err => {
+            // Preserve recovery evidence if publication has started and the
+            // final namespace or the durability of rollback is uncertain.
+            if !(err is .RestoredCleanupRequired(_)) && !(err is .RestoreRollbackIncomplete) && !(err is .DirSyncFailed) {
+                try { cleanup_after_restore(marker, .None)? } catch { _ => fail BackupError.InterruptedRestore }
+            }
+            fail err
+        }
+    }
 }
 
 pub fn commit_staged_directory_internal(
@@ -1555,9 +1611,23 @@ pub fn commit_staged_directory_internal(
     }
 
     if !target_exists {
-        try { std.sys.Fs.rename(staging_path, target_path)? } catch { e => fail wrap_sys_io(move e) }
+        // The rename consumes the stage and there is no previous directory.
+        // Keep a separate, durable refusal marker until the parent barrier.
+        let guard = "${target_path}.restore_staging.publish_${make_random_suffix()}"
+        try { std.sys.Fs.create_dir(guard)? } catch { e => fail wrap_sys_io(move e) }
+        try {
+            fsync_parent_dir_path(guard)?
+            if fault_point == .Some(.StagingPromoteFail) { fail BackupError.RestoreFaultInjected }
+            try { std.sys.Fs.rename(staging_path, target_path)? } catch { e => fail wrap_sys_io(move e) }
+        } catch {
+            e => {
+                try { cleanup_after_restore(guard, .None)? } catch { _ => fail BackupError.InterruptedRestore }
+                fail e
+            }
+        }
         if fault_point == .Some(.ParentDirFsyncFail) { fail .DirSyncFailed }
-        fsync_parent_dir_path(target_path)?
+        try { fsync_parent_dir_path(target_path)? } catch { _ => fail .DirSyncFailed }
+        cleanup_after_restore(guard, fault_point)?
         return
     }
 
@@ -1582,7 +1652,11 @@ pub fn commit_staged_directory_internal(
         fail wrap_sys_io(move err)
     }
 
-    let p_sync1: Result<(), BackupError> = try { fsync_parent_dir_path(target_path)? }
+    let p_sync1: Result<(), BackupError> = if fault_point == .Some(.PreviousSyncFail) {
+        .Err(.PreparationSyncFailed)
+    } else {
+        try { fsync_parent_dir_path(target_path)? }
+    }
     if move p_sync1 is .Err(sync_err) {
         let rb1: Result<(), std.sys.IoError> = try { std.sys.Fs.rename(prev_path, target_path)? }
         if rb1 is .Err(_) { fail .RestoreRollbackIncomplete }
@@ -1615,7 +1689,7 @@ pub fn commit_staged_directory_internal(
     if fault_point == .Some(.ParentDirFsyncFail) {
         fail .DirSyncFailed
     }
-    fsync_parent_dir_path(target_path)?
+    try { fsync_parent_dir_path(target_path)? } catch { _ => fail .DirSyncFailed }
     cleanup_after_restore(prev_path, fault_point)?
 }
 
@@ -1637,7 +1711,7 @@ pub fn BackupManager.prepare_backup_snapshot_with_options(
 ) -> PreparedBackup needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { BackupError } {
     if !is_safe_backup_name(backup_name) { fail .InvalidBackupName }
 
-    let effective_node = if opts.node_id.len() > 0u64 { opts.node_id } else { zdb_server.archive.wal_archiver.default_node_id }
+    let effective_node = opts.node_id
     if !zdb_server.archive.wal_archiver.is_safe_node_id(effective_node) { fail .InvalidNodeId }
 
     let cp = try { lsm.create_checkpoint()? } catch { e => fail wrap_lsm(e) }
@@ -1655,7 +1729,7 @@ pub fn BackupManager.prepare_backup_snapshot_with_options(
         },
     }
 
-    check_snapshot_size(cp)?
+    check_snapshot_size(cp, zdb_server.archive.local_object_store.default_max_response_body_bytes, effective_node, lineage_str)?
     let sst_files: Vec<PreparedFile> = Vec.with_capacity(cp.segment_paths.len())
     for i in 0..cp.segment_paths.len() {
         let rel = cp.segment_paths[i]
@@ -1695,7 +1769,7 @@ pub fn BackupManager.prepare_backup_snapshot_with_options(
 priv fn create_backup_object(
     client: zdb_server.archive.local_object_store.ObjectStoreClient, key: str, body: [u8],
     descriptor: bool = false,
-) needs {
+) needs { std.os.Libc,
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, tls.Tls,
 } fails { BackupError } {
@@ -1711,7 +1785,7 @@ priv fn create_backup_object(
 pub fn BackupManager.upload_backup_snapshot(
     prep: PreparedBackup,
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
-) -> BackupSummary needs {
+) -> BackupSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1723,6 +1797,16 @@ pub fn BackupManager.upload_backup_snapshot(
 } fails { BackupError } {
     if !is_safe_backup_name(prep.backup_name) { fail .InvalidBackupName }
     if prep.sst_files.len() + prep.wal_files.len() > max_backup_files { fail .CorruptBackupMeta }
+    let effective_node = if prep.source_node_id.len() > 0u64 {
+        prep.source_node_id
+    } else {
+        zdb_server.archive.wal_archiver.default_node_id
+    }
+    let budget = BackupBudget.new(client.max_body_bytes, effective_node, prep.lineage_id)?
+    budget.add(prep.manifest_bytes.len(), 0u64)?
+    let seen: std.Map<str, u8> = std.Map.new()
+    check_prepared_files(prep.sst_files.view_of(), "sst/", mut budget, mut seen)?
+    check_prepared_files(prep.wal_files.view_of(), "wal/", mut budget, mut seen)?
 
     try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
     let total_bytes: u64 = 0u64
@@ -1764,11 +1848,6 @@ pub fn BackupManager.upload_backup_snapshot(
         })
     }
 
-    let effective_node = if prep.source_node_id.len() > 0u64 {
-        prep.source_node_id
-    } else {
-        zdb_server.archive.wal_archiver.default_node_id
-    }
     let desc_bytes = encode_backup_meta_full(
         prep.database_epoch,
         prep.checkpoint_seq,
@@ -1812,7 +1891,7 @@ pub fn BackupManager.stream_backup_from_checkpoint(
     cp: zdb_core.storage.lsm.Checkpoint,
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     backup_name: str,
-) -> BackupSummary needs {
+) -> BackupSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1833,7 +1912,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     backup_name: str,
     opts: BackupOptions,
-) -> BackupSummary needs {
+) -> BackupSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1847,11 +1926,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
 } fails { BackupError } {
     if !is_safe_backup_name(backup_name) { fail .InvalidBackupName }
 
-    let effective_node = if opts.node_id.len() > 0u64 {
-        opts.node_id
-    } else {
-        zdb_server.archive.wal_archiver.default_node_id
-    }
+    let effective_node = opts.node_id
     if !zdb_server.archive.wal_archiver.is_safe_node_id(effective_node) { fail .InvalidNodeId }
 
     let effective_lineage: str = match opts.lineage_id {
@@ -1866,7 +1941,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         },
     }
 
-    check_snapshot_size(cp)?
+    check_snapshot_size(cp, client.max_body_bytes, effective_node, effective_lineage)?
 
     try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
     let total_bytes: u64 = 0u64
@@ -1951,7 +2026,7 @@ pub fn BackupManager.backup_to_store(
     lsm: zdb_core.storage.lsm.LsmEngine,
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     backup_name: str,
-) -> BackupSummary needs {
+) -> BackupSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1971,7 +2046,7 @@ pub fn BackupManager.backup_to_store_with_options(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     backup_name: str,
     opts: BackupOptions,
-) -> BackupSummary needs {
+) -> BackupSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1993,7 +2068,7 @@ pub fn BackupManager.restore_from_store(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     backup_name: str,
     target_data_dir: str,
-) -> RestoreSummary needs {
+) -> RestoreSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2018,7 +2093,7 @@ pub fn BackupManager.restore_from_store_with_budget(
     backup_name: str,
     target_data_dir: str,
     max_total_bytes: u64,
-) -> RestoreSummary needs {
+) -> RestoreSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2049,7 +2124,7 @@ pub fn BackupManager.restore_from_store_pitr(
     target_time_ns: Option<i64>,
     target_seq: Option<u64>,
     replay_wal: bool,
-) -> RestoreSummary needs {
+) -> RestoreSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2082,7 +2157,7 @@ pub fn BackupManager.restore_from_store_pitr_for_node(
     target_seq: Option<u64>,
     replay_wal: bool,
     node_id: str,
-) -> RestoreSummary needs {
+) -> RestoreSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2117,7 +2192,7 @@ priv fn restore_from_store_pitr_for_node_internal(
     replay_wal: bool,
     node_id: str,
     allow_legacy_lineage: bool,
-) -> RestoreSummary needs {
+) -> RestoreSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2323,15 +2398,7 @@ priv fn restore_from_store_pitr_for_node_internal(
     let marker = "${clean_target}.restore_staging.${ts_ms}_${rand_hex}"
     try { std.sys.Fs.rename(staging_path, marker)? } catch { e => fail wrap_sys_io(move e) }
     remove_stage = false
-    fsync_parent_dir_path(marker)?
-    try { commit_staged_directory_internal(marker, clean_target, .None)? } catch {
-        err => {
-            if !(err is .RestoredCleanupRequired(_)) && !(err is .RestoreRollbackIncomplete) && !(err is .DirSyncFailed) {
-                try { cleanup_after_restore(marker, .None)? } catch { _ => fail BackupError.InterruptedRestore }
-            }
-            fail err
-        }
-    }
+    publish_verified_stage(marker, clean_target, .None)?
 
     RestoreSummary {
         backup_name: backup_name.clone(),
@@ -2348,7 +2415,7 @@ priv fn restore_from_store_pitr_for_node_internal(
 
 pub fn BackupManager.restore_from_archive(
     opts: RestoreFromArchiveOptions,
-) -> RestoreSummary needs {
+) -> RestoreSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2406,6 +2473,7 @@ pub fn BackupManager.restore_from_archive(
             fail .InvalidBackupPath
         }
 
+    defer client.close()
     if opts.signing_key is .Some(sk) {
         if sk.len() > 0u64 {
             client.set_signing_key(sk)
@@ -2594,7 +2662,7 @@ priv fn make_test_pe(
 }
 
 test "in-place restore removes higher-numbered post-backup WAL and unlisted files so LsmEngine never resurrects post-backup writes" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2612,6 +2680,7 @@ test "in-place restore removes higher-numbered post-backup WAL and unlisted file
         std.sys.Fs.make_dir_all(live_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "bak")
+        defer client.close()
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             wal_segment_bytes: 256u64,
             max_memtable_bytes: 64u64 * 1024u64,
@@ -2736,7 +2805,7 @@ test "in-place restore removes higher-numbered post-backup WAL and unlisted file
 }
 
 test "tampered backup objects and invalid HMAC signatures fail restore without corrupting target_dir" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2756,6 +2825,7 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
         std.sys.Fs.make_dir_all(dst_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "bak")
+        defer client.close()
         client.set_signing_key("super-secret-archive-hmac-key")
 
         {
@@ -2803,6 +2873,7 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
             // Wrong signing key fails with InvalidBackupSignature
             {
                 let wrong_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "bak")
+                defer wrong_client.close()
                 wrong_client.set_signing_key("wrong-key")
                 let r: Result<RestoreSummary, BackupError> = try {
                     BackupManager.restore_from_store(wrong_client, "signed-snap", dst_dir)?
@@ -2813,6 +2884,7 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
             // Missing signing key fails with InvalidBackupSignature
             {
                 let unsigned_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "bak")
+                defer unsigned_client.close()
                 let r: Result<RestoreSummary, BackupError> = try {
                     BackupManager.restore_from_store(unsigned_client, "signed-snap", dst_dir)?
                 }
@@ -2860,7 +2932,7 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
 }
 
 test "generateImmutableBackupId produces collision-resistant safe IDs and restoreFromArchive restores by ID or path" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2898,6 +2970,7 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "hemefox-backups")
+        defer client.close()
         {
             let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
             defer posix.close()
@@ -2990,7 +3063,7 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
 }
 
 test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNotReached" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -3009,6 +3082,7 @@ test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNo
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-fc")
+        defer client.close()
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             wal_segment_bytes: 160u64,
             max_memtable_bytes: 64u64 * 1024u64,
@@ -3035,7 +3109,7 @@ test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNo
                     client,
                     base_epoch,
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("node-fc"),
-                )
+                )?
                 defer arch.close()
                 arch.attach_lsm(lsm.share())
 
@@ -3204,7 +3278,7 @@ priv layer FailReplaySync(
 }
 
 test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-default node archive, and enforces LineageMismatch, TargetBeforeCheckpoint, TargetTimeNotReached" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -3224,6 +3298,7 @@ test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-d
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-f5-pitr")
+        defer client.close()
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             wal_segment_bytes: 256u64,
             max_memtable_bytes: 64u64 * 1024u64,
@@ -3252,7 +3327,7 @@ test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-d
                     client,
                     base_epoch,
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("zdb-core-2"),
-                )
+                )?
                 defer arch.close()
                 arch.attach_lsm(lsm.share())
                 expected_lineage = arch.lineage_id()
@@ -3408,7 +3483,7 @@ test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-d
 }
 
 test "Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rejects target_time < checkpoint_ts_ns, and rejects lineage-less manifest" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -3428,6 +3503,7 @@ test "Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rej
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-g4-bak")
+        defer client.close()
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             wal_segment_bytes: 256u64,
             max_memtable_bytes: 64u64 * 1024u64,
@@ -3456,7 +3532,7 @@ test "Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rej
                     client,
                     base_epoch,
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("node-cut"),
-                )
+                )?
                 defer arch.close()
                 arch.attach_lsm(lsm.share())
 
@@ -3578,7 +3654,7 @@ test "Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rej
 }
 
 test "restoreFromArchive rejects mixed lineage-less/lineage-bearing states unless allow_legacy_lineage = true" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -3598,6 +3674,7 @@ test "restoreFromArchive rejects mixed lineage-less/lineage-bearing states unles
         std.sys.Fs.make_dir_all(src_dir)?
 
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-h4-bak")
+        defer client.close()
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             wal_segment_bytes: 256u64,
             max_memtable_bytes: 64u64 * 1024u64,
@@ -3634,7 +3711,7 @@ test "restoreFromArchive rejects mixed lineage-less/lineage-bearing states unles
                     client,
                     base_epoch,
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(node_id),
-                )
+                )?
                 defer arch.close()
                 arch.attach_lsm(lsm.share())
 
@@ -3758,7 +3835,7 @@ priv fn serve_mock_manifest_retry(
     second_manifest: str,
     manifest_gets: std.sync.Shared<std.sync.Atomic<u64>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let listen_fd = std.os.from_raw(listen_raw)
     defer { let _ = std.os.into_raw(move listen_fd) }
     let poller = match try { std.sys.Poll.open()? } {
@@ -3827,7 +3904,7 @@ priv fn serve_mock_manifest_retry(
 }
 
 test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fails closed if still missing" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -3849,6 +3926,7 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
 
         let bucket = "zdb-i3-pitr"
         let local_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, bucket)
+        defer local_client.close()
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             wal_segment_bytes: 64u64 * 1024u64,
             max_memtable_bytes: 64u64 * 1024u64,
@@ -3877,7 +3955,7 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
                     local_client,
                     base_epoch,
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node_with_grace(node_id, 0),
-                )
+                )?
                 defer arch.close()
                 arch.attach_lsm(lsm.share())
 
@@ -3928,9 +4006,11 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
                     defer std.sync.Shared.release_atomic(move g_w)
                     let s_w = stop.share()
                     defer std.sync.Shared.release_atomic(move s_w)
+                    let source = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, bucket)
+                    defer source.close()
                     serve_mock_manifest_retry(
                         raw_srv,
-                        local_client,
+                        source,
                         bucket_prefix,
                         man_rel,
                         stale_man_json,
@@ -3991,9 +4071,11 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
                     defer std.sync.Shared.release_atomic(move g_w)
                     let s_w = stop.share()
                     defer std.sync.Shared.release_atomic(move s_w)
+                    let source = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, bucket)
+                    defer source.close()
                     serve_mock_manifest_retry(
                         raw_srv,
-                        local_client,
+                        source,
                         bucket_prefix,
                         man_rel,
                         stale_man_json,
@@ -4018,7 +4100,7 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
                             backup_id_or_path: "i3-snap",
                             target_data_dir: dst_err_dir,
                             archive_endpoint: "http://127.0.0.1:${port}",
-                            archive_bucket: bucket,
+                            archive_bucket: bucket.clone(),
                             replay_wal: true,
                         })?
                     }
@@ -4031,7 +4113,7 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
 }
 
 test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refreshed manifest" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -4052,6 +4134,7 @@ test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refr
 
         let bucket = "zdb-pitr-horizon"
         let local_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, bucket)
+        defer local_client.close()
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             wal_segment_bytes: 64u64 * 1024u64,
             max_memtable_bytes: 64u64 * 1024u64,
@@ -4083,7 +4166,7 @@ test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refr
                     local_client,
                     base_epoch,
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node_with_grace(node_id, 0),
-                )
+                )?
                 defer arch.close()
                 arch.attach_lsm(lsm.share())
 
@@ -4167,9 +4250,11 @@ test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refr
                     defer std.sync.Shared.release_atomic(move g_w)
                     let s_w = stop.share()
                     defer std.sync.Shared.release_atomic(move s_w)
+                    let source = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, bucket)
+                    defer source.close()
                     serve_mock_manifest_retry(
                         raw_srv,
-                        local_client,
+                        source,
                         bucket_prefix,
                         man_rel,
                         first_man_json,
@@ -4221,9 +4306,11 @@ test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refr
                     defer std.sync.Shared.release_atomic(move g_w)
                     let s_w = stop.share()
                     defer std.sync.Shared.release_atomic(move s_w)
+                    let source = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, bucket)
+                    defer source.close()
                     serve_mock_manifest_retry(
                         raw_srv,
-                        local_client,
+                        source,
                         bucket_prefix,
                         man_rel,
                         first_man_json,
@@ -4308,6 +4395,35 @@ test "restore durability faults preserve recovery files and report post-publicat
         let base_dir = "/tmp/zdb_bak_fi_${std.sys.Clock.now()}"
         std.sys.Fs.make_dir_all(base_dir)?
         defer { let _ = try { std.sys.Fs.remove_tree(base_dir)? } }
+
+        {
+            let case_dir = "${base_dir}/fresh"
+            let target = "${case_dir}/target"
+            let stage = "${target}.restore_staging.0"
+            create_populated_test_db(stage, "k", "new")?
+            let failed = try { publish_verified_stage(stage, target, .Some(.ParentDirFsyncFail))? }
+            assert failed is .Err(.DirSyncFailed)
+            assert !std.sys.Fs.exists(stage)?
+            assert std.sys.Fs.exists(target)?
+            assert find_prefix_entry(case_dir, "target.restore_staging.publish_")? is .Some(_)
+            assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
+        }
+        for fault in [RestoreFaultPoint.MarkerSyncFail, RestoreFaultPoint.PreviousSyncFail, RestoreFaultPoint.SubdirLookupFail] {
+            let case_dir = "${base_dir}/cutover_${make_random_suffix()}"
+            let target = "${case_dir}/target"
+            let stage = "${target}.restore_staging.0"
+            create_populated_test_db(target, "k", "orig")?
+            create_populated_test_db(stage, "k", "new")?
+            if fault == .SubdirLookupFail {
+                assert (try { replace_dir_in_place_internal(stage, target, .Some(fault))? }) is .Err(.DirSyncFailed)
+                assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
+            } else {
+                assert (try { publish_verified_stage(stage, target, .Some(fault))? }) is .Err(.PreparationSyncFailed)
+                assert !std.sys.Fs.exists(stage)?
+                assert find_prefix_entry(case_dir, "target.restore_prev.")? is .None
+                assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "orig")
+            }
+        }
 
         // 1. ExistingDirRenameFail
         {
@@ -4526,20 +4642,25 @@ priv fn competing_snapshot(name: str, owner: str) -> PreparedBackup {
 }
 
 test "backup name reservation across writers preserves the winning descriptor and all objects" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let base = "/tmp/hf-immutable-${std.sys.Clock.now()}"
         std.sys.Fs.make_dir_all(base)?
         defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(base, "bucket")
+        defer client.close()
         client.ensure_bucket()?
         for n in 1..9u64 {
             let name = "name-$n"
             let first = competing_snapshot(name, "first")
             let second = competing_snapshot(name, "second")
-            let one = client.duplicate()
             let two = client.duplicate()
+            defer two.close()
             scope {
-                let task = fork { try { BackupManager.upload_backup_snapshot(first, one)? } }
+                let task = fork {
+                    let worker_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(base, "bucket")
+                    defer worker_client.close()
+                    try { BackupManager.upload_backup_snapshot(first, worker_client)? }
+                }
                 let b = try { BackupManager.upload_backup_snapshot(second, two)? }
                 let a = std.tasks.Task.join_ok(move task)
                 let owner = if a is .Ok(_) {
@@ -4574,13 +4695,16 @@ test "backup name reservation across writers preserves the winning descriptor an
 priv fn checked_destination(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     raw: str,
-) -> str needs { std.sys.Fs } fails { BackupError } {
+) -> str needs { std.os.Libc, std.sys.Fs } fails { BackupError } {
     let target = try { zdb_server.archive.paths.destination(raw)? } catch {
         _ => fail BackupError.InvalidTargetDir
     }
     if client.mode is .LocalDir { root_path, .. } {
         let both = try {
-            let root = zdb_server.archive.paths.canonical(root_path, false)?
+            let pin = try { client.local_identity()? } catch { _ => fail zdb_server.archive.paths.PathError.Invalid }
+            let root = zdb_server.archive.paths.canonical(root_path, true)?
+            let meta = try { std.sys.Fs.stat(root)? } catch { _ => fail zdb_server.archive.paths.PathError.Invalid }
+            if meta.file_id() != .Some(pin) { fail zdb_server.archive.paths.PathError.Invalid }
             zdb_server.archive.paths.overlap(root, target)?
         } catch { _ => fail BackupError.InvalidTargetDir }
         if both { fail .InvalidTargetDir }
@@ -4600,13 +4724,15 @@ priv fn claim_restore_destination(
 }
 
 test "restore checks active ownership before download and scratch never counts as an interrupted cutover" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, zdb_core_posix.real_clock.RealClock } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, zdb_core_posix.real_clock.RealClock } {
         let base = std.r#test.TempDir.with_prefix("hemefox_restore_owner_")?
         defer { let _ = try { base.close()? } }
         let target = "${base.path()}/data"
         let scratch = "${target}.restore_download.1"
         let marker = "${target}.restore_staging.1"
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir("${base.path()}/archive", "none")
+        defer client.close()
+        client.ensure_bucket()?
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
         defer posix.close()
         provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()) } {
@@ -4624,5 +4750,29 @@ test "restore checks active ownership before download and scratch never counts a
             let missing = try { BackupManager.restore_from_store(client, "not-present", target)? }
             assert missing is .Err(.ObjectStore(.NotFound))
         }
+    }
+}
+
+test "backup transfer limit is checked for every table before reserving the ID" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("hf-budget-")?
+        defer tmp.close_quiet()
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(tmp.path(), "bucket")
+        defer client.close()
+        client.ensure_bucket()?
+        let cap = zdb_server.archive.local_object_store.default_max_response_body_bytes
+        let budget = BackupBudget.new(cap, "node-1", "")?
+        budget.add(cap, 16u64)?
+        assert (try { budget.add(cap + 1u64, 16u64)? }) is .Err(.BackupBudgetExceeded)
+        assert budget.remaining == default_max_total_backup_bytes - cap
+        let prep = competing_snapshot("limited", "origin")
+        for i in 0..2048u64 { prep.sst_files[0u64].bytes.push((i & 0xffu64).to_u8()) }
+        client.max_body_bytes = 2048u64
+        assert (try { BackupManager.upload_backup_snapshot(prep, client)? }) is .Err(.BackupBudgetExceeded)
+        assert client.list_objects("backups/limited/")?.len() == 0u64
+        client.max_body_bytes = prep.sst_files[0u64].bytes.len()
+        let _ = BackupManager.upload_backup_snapshot(prep, client)?
+        assert client.get_object("backups/limited/sst/sst_00000001.sst")? == prep.sst_files[0u64].bytes
+        assert client.get_object("backups/limited/backup_meta.bin")?.len() > 0u64
     }
 }

@@ -498,11 +498,80 @@ priv fn execute_mutate_single_node_moved(
             move taken
         }
     }
+    let (batch_results, committed_delta) = commit_direct_group(rt, batch)
+
+    let my_res_opt: Option<Result<zdb_core.partition.partition_engine.MutateOutcome, WireHandlerError>> = .None
+    let wi: u64 = 0u64
+    let successful = false
+    let touched: Vec<str> = Vec.new()
+    let (has_ft, has_vec) = rt.partition_engine.index_mgr.active_search_kinds()
+    let end_ns = std.sys.Clock.now()
+    for entry in move batch {
+        let (request, ch) = zdb_server.http_ws.GroupCommitEntry.into_parts(move entry)
+        let result = std.mem.replace(mut batch_results[wi], .Err(.Timeout))
+        if result is .Ok(out) {
+            if (has_ft || has_vec) && committed_delta != 0u64 && !out.replayed && out.status == .Ok &&
+                rt.partition_engine.index_mgr.touches_search(request.env) {
+                touched.push(out.partition_id.clone())
+            }
+            successful = true
+            rt.metrics.record_commit(end_ns.saturating_sub(request.start_ns) / 1000u64)
+        }
+        if request.id == my_id {
+            my_res_opt = .Some(move result)
+        } else {
+            std.sync.Shared.with(ch) { c =>
+                let _ = c.try_send(.Done(std.mem.replace(mut result, .Err(.Timeout))))
+            }
+        }
+        std.sync.Shared.release_with(move ch) { move c =>
+            std.sync.Channel.close_drain(move c) { move _ => {} }
+        }
+        wi = wi + 1u64
+    }
+
+    // Hand off leadership immediately to the next queued batch head (zero thundering herd).
+    std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
+        if st.queue.len() > 0u64 {
+            st.leader_active = true
+            std.sync.Shared.with(st.queue[0u64].reply_ch) { ch =>
+                let _ = ch.try_send(.BecomeLeader)
+            }
+        } else {
+            st.leader_active = false
+        }
+    }
+
+    std.sync.Shared.release_with(move reply_ch) { move c =>
+        std.sync.Channel.close_drain(move c) { move _ => {} }
+    }
+
+    if successful {
+        rt.catchup_secondary_indexes_after_durable(touched.view_of())
+        let has_active_subs = std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() > 0u64 }
+        if has_active_subs { zdb_server.http_ws.broadcast_pending_deltas(rt) }
+    }
+    match move my_res_opt {
+        .Some(.Ok(out)) => out,
+        .Some(.Err(error)) => fail error,
+        .None => fail .Timeout,
+    }
+}
+
+// A write that hits capacity has no sequence or receipt. Sync the accepted
+// prefix before returning, and let clients retry the unsubmitted suffix.
+priv fn commit_direct_group(
+    rt: zdb_server.http_ws.ServerRuntime, batch: Vec<zdb_server.http_ws.GroupCommitEntry>,
+) -> (Vec<Result<zdb_core.partition.partition_engine.MutateOutcome, WireHandlerError>>, u64)
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
     let batch_len = batch.len()
     let batch_results: Vec<Result<zdb_core.partition.partition_engine.MutateOutcome, WireHandlerError>> = Vec.with_capacity(batch_len)
 
-    let (wal_ticket_opt, detach_failed, before_seq, committed_delta) = if !rt.lock_exclusive_for_write() {
-        for i in 0u64..batch_len { batch_results.push(.Err(.StorageFailed)) }
+    let admission = try { rt.acquire_write_gate()? }
+    let (wal_ticket_opt, detach_failed, before_seq, committed_delta) = if admission is .Err(reason) {
+        let code = if reason == .WriteStall { WireHandlerError.WriteBusy } else { WireHandlerError.StorageFailed }
+        for i in 0u64..batch_len { batch_results.push(.Err(code)) }
         (Option<zdb_core.storage.lsm.LsmFlushTicket>.None, false, 0u64, 0u64)
     } else {
         let prev_defer = rt.partition_engine.is_defer_wal_sync()
@@ -512,24 +581,25 @@ priv fn execute_mutate_single_node_moved(
         let before_seq = rt.lsm.latest_seq()
 
         let bi: u64 = 0u64
-        while bi < batch_len {
+        let stalled = false
+        while bi < batch_len && !stalled {
             let exact_v: Option<u64> = if batch[bi].has_exact_schema_version || batch[bi].min_schema_version > 0u64 {
                 .Some(batch[bi].min_schema_version)
             } else {
                 .None
             }
-            let mres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            let mres: Result<zdb_core.partition.partition_engine.MutateOutcome, WireHandlerError> = try {
                 .Ok(rt.partition_engine.mutate_with_schema_version(batch[bi].env, batch[bi].auth, exact_v)?)
             } catch {
-                pe => .Err(pe)
+                zdb_core.partition.partition_engine.PartitionError.WriteBusy => .Err(.WriteBusy),
+                pe => .Err(wire_err_from_error_code(pe.to_error_code())),
             }
-            match move mres {
-                .Ok(o) => batch_results.push(.Ok(move o)),
-                .Err(pe) => batch_results.push(.Err(wire_err_from_error_code(pe.to_error_code()))),
-            }
+            stalled = mres is .Err(.WriteBusy)
+            batch_results.push(move mres)
             bi = bi + 1u64
         }
 
+        while batch_results.len() < batch_len { batch_results.push(.Err(.WriteBusy)) }
         let after_seq = rt.lsm.latest_seq()
         let committed_delta = if after_seq > before_seq { after_seq - before_seq } else { 0u64 }
         let (ticket, failed): (Option<zdb_core.storage.lsm.LsmFlushTicket>, bool) =
@@ -590,62 +660,7 @@ priv fn execute_mutate_single_node_moved(
         }
     }
 
-    let my_res_opt: Option<Result<zdb_core.partition.partition_engine.MutateOutcome, WireHandlerError>> = .None
-    let wi: u64 = 0u64
-    let successful = false
-    let touched: Vec<str> = Vec.new()
-    let (has_ft, has_vec) = rt.partition_engine.index_mgr.active_search_kinds()
-    let end_ns = std.sys.Clock.now()
-    for entry in move batch {
-        let (request, ch) = zdb_server.http_ws.GroupCommitEntry.into_parts(move entry)
-        let result = std.mem.replace(mut batch_results[wi], .Err(.Timeout))
-        if result is .Ok(out) {
-            if (has_ft || has_vec) && committed_delta != 0u64 && !out.replayed && out.status == .Ok &&
-                rt.partition_engine.index_mgr.touches_search(request.env) {
-                touched.push(out.partition_id.clone())
-            }
-            successful = true
-            rt.metrics.record_commit(end_ns.saturating_sub(request.start_ns) / 1000u64)
-        }
-        if request.id == my_id {
-            my_res_opt = .Some(move result)
-        } else {
-            std.sync.Shared.with(ch) { c =>
-                let _ = c.try_send(.Done(std.mem.replace(mut result, .Err(.Timeout))))
-            }
-        }
-        std.sync.Shared.release_with(move ch) { move c =>
-            std.sync.Channel.close_drain(move c) { move _ => {} }
-        }
-        wi = wi + 1u64
-    }
-
-    // Hand off leadership immediately to the next queued batch head (zero thundering herd).
-    std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
-        if st.queue.len() > 0u64 {
-            st.leader_active = true
-            std.sync.Shared.with(st.queue[0u64].reply_ch) { ch =>
-                let _ = ch.try_send(.BecomeLeader)
-            }
-        } else {
-            st.leader_active = false
-        }
-    }
-
-    std.sync.Shared.release_with(move reply_ch) { move c =>
-        std.sync.Channel.close_drain(move c) { move _ => {} }
-    }
-
-    if successful && !sync_failed {
-        rt.catchup_secondary_indexes_after_durable(touched.view_of())
-        let has_active_subs = std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() > 0u64 }
-        if has_active_subs { zdb_server.http_ws.broadcast_pending_deltas(rt) }
-    }
-    match move my_res_opt {
-        .Some(.Ok(out)) => out,
-        .Some(.Err(error)) => fail error,
-        .None => fail .Timeout,
-    }
+    (move batch_results, committed_delta)
 }
 
 pub fn execute_mutate(
@@ -2079,8 +2094,10 @@ priv fn handle_admin_index_req(
                 _ => return encode_error_frame(req_id, .InternalError, "index validation failed")
             }
         } else { .None }
-        if !rt.lock_exclusive_for_write() {
-            return encode_error_frame(req_id, .InternalError, "write admission failed")
+        match try { rt.acquire_write_gate()? } {
+            .Ok(_) => {}
+            .Err(.WriteStall) => return encode_error_frame(req_id, .BatchLimitExceeded, "write capacity reached, command not submitted"),
+            .Err(_) => return encode_error_frame(req_id, .InternalError, "write admission failed"),
         }
         if action == 0u8 {
             let final_id = id
@@ -2319,5 +2336,61 @@ pub fn handle_wire_frame(
         _ => WireDispatchResult {
             response_frame: encode_error_frame(hdr.request_id, .InvalidArgument, "unsupported message type"),
         },
+    }
+}
+
+test "direct write group barriers the admitted prefix and returns busy only for its unsubmitted suffix" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("hf-write-gate-")?
+        defer tmp.close_quiet()
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        defer posix.close()
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let cfg = zdb_server.config.ServerConfig { data_dir: tmp.path().clone(), allow_anonymous_dev: true }
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                cfg, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(),
+                .None, zdb_server.http_ws.RuntimeOptions { max_memtable_bytes: 1u64, max_immutable_memtables: 1u64 },
+            )?
+            defer rt.close()
+            let batch: Vec<zdb_server.http_ws.GroupCommitEntry> = Vec.with_capacity(4u64)
+            defer {
+                for entry in move batch {
+                    let (_, reply) = zdb_server.http_ws.GroupCommitEntry.into_parts(move entry)
+                    std.sync.Shared.release_with(move reply) { move ch =>
+                        std.sync.Channel.close_drain(move ch) { move _ => {} }
+                    }
+                }
+            }
+            for i in 0..4u64 {
+                let payload = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "seq", value: .Int64(i.to_i64()) },
+                ])?
+                let env = zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "busy", mutation_id: "m${i}", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p${i}")?, payload: move payload,
+                }
+                batch.push(zdb_server.http_ws.GroupCommitEntry.new(
+                    i, move env, .None, 0u64, false, 0u64, 32u64,
+                    std.sync.Shared.new(std.sync.Channel.new<zdb_server.http_ws.GroupCommitReply>(1u64)),
+                ))
+            }
+            let before = rt.lsm.latest_durable_seq()
+            let (out, count) = commit_direct_group(rt, batch)
+            assert count == 2u64 && out.len() == 4u64
+            assert out[0u64] is .Ok(_) && out[1u64] is .Ok(_)
+            assert out[2u64] is .Err(.WriteBusy) && out[3u64] is .Err(.WriteBusy)
+            assert rt.lsm.latest_durable_seq() == before + count
+            assert rt.lsm.latest_applied_seq() == rt.lsm.latest_durable_seq()
+            assert !rt.lsm.is_poisoned()
+            for i in 0..4u64 {
+                let doc = rt.partition_engine.get_with_metadata(batch[i].env.path, .None, .None)?
+                assert doc.found == (i < count)
+            }
+            let (flushed, _) = rt.lsm.step_background_work()?
+            assert flushed == 1u64
+            let retry = execute_mutate_single_node(rt, batch[2u64].env, .None)?
+            assert !retry.replayed && retry.status == .Ok
+            assert rt.lsm.latest_durable_seq() == before + count + 1u64
+        }
     }
 }

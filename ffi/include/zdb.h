@@ -80,8 +80,11 @@ void zdb_buffer_free(ZdbBuffer* buf);
  * can supply JSON identities. To require a token set allow_anonymous to false,
  * supply a secret, and configure the expected issuer and audience.
  * Unknown or duplicate keys, wrong types and empty JWT strings are rejected.
- * Issuer and audience require a secret. Configuration and auth inputs are
- * limited to 64 KiB each. Wire requests are limited to 16 MiB.
+ * HS256 secrets require at least 32 bytes. Issuer and audience require a secret.
+ * Configuration, auth, path, policy and partition strings allow 64 KiB each.
+ * Wire requests, encoded values and index definitions allow 16 MiB each.
+ * max_payload_bytes must be between 1 and 16777216, inclusive. The entire
+ * request including metadata and framing still has to fit the wire limit.
  * `config_json_or_null` may be NULL or a UTF-8 JSON object string supporting:
  *   { "allow_anonymous": true, "sync_wal": true,
  *     "max_payload_bytes": 262144, "jwt_hs256_secret": "...",
@@ -170,13 +173,25 @@ ZdbStatus zdb_register_policy(
 );
 
 /**
- * Pulls `ChangeEvent`s for `partition_id` strictly after `after_rev`.
+ * Pulls changes as an anonymous reader strictly after `after_rev`.
  * Writes a Wire Codec `SyncPullResp` frame (or `ErrorResp` on CURSOR_EXPIRED) to `out`.
  */
 ZdbStatus zdb_pull_changes(
     ZdbHandle* handle,
     const char* partition_id,
     uint64_t after_rev,
+    ZdbBuffer* out
+);
+
+/**
+ * Authenticated pull. Identity bytes use the same encoding as zdb_mutate_auth.
+ */
+ZdbStatus zdb_pull_changes_auth(
+    ZdbHandle* handle,
+    const char* partition_id,
+    uint64_t after_rev,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
     ZdbBuffer* out
 );
 
@@ -216,7 +231,7 @@ ZdbStatus zdb_value_compare(
 );
 
 /**
- * Deterministic 64-bit FNV-1a bucket hash modulo `n`, identical across Zig, TS, Swift, Kotlin.
+ * Deterministic 64-bit FNV-1a bucket hash modulo `n`, shared by the engine and client libraries.
  */
 uint32_t zdb_bucket_fnv1a(const char* id, size_t id_len, uint32_t n);
 

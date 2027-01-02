@@ -2276,9 +2276,9 @@ priv fn prepare_space_for_write_locked(
         if active_full {
             let max_imm = std.num.max(1u64, eng.config.max_immutable_memtables)
             if atomic_load_u64(eng.imm_mem_count) >= max_imm {
-                // A detached ticket can still be held by this same job.
-                // Only the completed durability barrier permits waiting.
-                if oldest_needs_sync(eng) { fail LsmError.WriteStall }
+                // A group leader must release its gate and sync the staged
+                // prefix before waiting. No sequence exists for this request.
+                if pipe_open || oldest_needs_sync(eng) { fail LsmError.WriteStall }
                 wait_on_pressure(eng, .Some(max_imm))?
             }
             sync_async_before_rotation(eng)?
@@ -3691,13 +3691,25 @@ pub fn LsmEngine.flush(
     // must complete it before a synchronous flush can freeze its table.
     if eng.is_wal_pipeline_active() { fail LsmError.WriteStall }
     acquire_write_lock(eng)
+    {
+        defer release_write_lock(eng)
+        freeze_for_flush_locked(eng)?
+    }
+
+    acquire_bg_lock(eng)
+    defer release_bg_lock(eng)
+    finish_flush_locked(eng)?
+}
+
+// Requires the write gate. Freeze only after the active log is durable.
+priv fn freeze_for_flush_locked(
+    eng: LsmEngine,
+) needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
     let pipe_open = std.sync.Shared.with_mutex(eng.write_lock) { mut wl => wl.pipeline_batch_open }
     if eng.is_poisoned() {
-        release_write_lock(eng)
         fail LsmError.EnginePoisoned
     }
     if pipe_open || eng.is_wal_pipeline_active() {
-        release_write_lock(eng)
         fail LsmError.WriteStall
     }
 
@@ -3709,7 +3721,6 @@ pub fn LsmEngine.flush(
     }
     if sync_res is .Err(we) {
         poison_after_append(eng)
-        release_write_lock(eng)
         fail wrap_wal(we)
     }
 
@@ -3719,18 +3730,17 @@ pub fn LsmEngine.flush(
         std.sync.Shared.with_mutex(st.active_mem.mem.inner) { m => !m.is_empty() }
     }
     if nonempty {
-        try { reserve_immutable_slot_locked(eng)? } catch {
-            e => { release_write_lock(eng); fail e }
-        }
+        reserve_immutable_slot_locked(eng)?
     }
     std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
         rotate_active_mem_locked(eng, mut st)
     }
-    release_write_lock(eng)
+}
 
-    acquire_bg_lock(eng)
-    defer release_bg_lock(eng)
-
+// Requires the background work gate.
+priv fn finish_flush_locked(
+    eng: LsmEngine,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { LsmError } {
     while flush_one_imm_step(eng, false)? {}
 
     let should_compact = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
@@ -3765,7 +3775,16 @@ pub fn LsmEngine.create_checkpoint(
     let snap = eng.open_snapshot()
     defer eng.release_snapshot(snap)
 
-    eng.flush()?
+    // Keep the write gate for the complete cut. Otherwise a second writer
+    // can advance the log between flush and timestamp capture. The gate is
+    // released before any table upload, which uses the pinned readers.
+    if eng.is_wal_pipeline_active() { fail .WriteStall }
+    acquire_write_lock(eng)
+    defer release_write_lock(eng)
+    freeze_for_flush_locked(eng)?
+    acquire_bg_lock(eng)
+    defer release_bg_lock(eng)
+    finish_flush_locked(eng)?
 
     let ts_ns = zdb_core.io.clock.Clock.now_ns()
     let cp_res: Result<Checkpoint, Vec<zdb_core.storage.sstable.SstableReader>> =

@@ -35,7 +35,7 @@ priv fn parse_u64_from_decimal_str(s: str) -> Option<u64> {
 // ============================================================================
 
 test "archive: LocalObjectStoreServer HTTP backup and restore increments database_epoch and triggers client FORCE_RESYNC" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t1_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -72,6 +72,7 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
 
             // Path traversal rejection on LocalObjectStoreServer
             let obj_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_http(archive_ep, "zdb-bak")?
+            defer obj_client.close()
             let bad_put: Result<(), zdb_server.archive.local_object_store.ObjectStoreError> = try {
                 obj_client.put_object("../escape", "bad")?
                 .Ok(())
@@ -282,7 +283,7 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
 // ============================================================================
 
 test "archive: POST /admin/backup streams from pinned checkpoint with source_node_id and lineage_id without blocking traffic" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t2_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = "${tmp.path()}/w5_backup"
@@ -467,7 +468,7 @@ test "archive: POST /admin/backup streams from pinned checkpoint with source_nod
 // ============================================================================
 
 test "archive: explicit invalid archive_endpoint fails closed at ServerRuntime.create rather than silently disabling PITR" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t3_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -544,7 +545,7 @@ test "archive: explicit invalid archive_endpoint fails closed at ServerRuntime.c
 // ============================================================================
 
 test "archive: backup includes .log WALs and post-restore synced writes survive reopen when wal_min_segment > 1" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t4_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -583,6 +584,7 @@ test "archive: backup includes .log WALs and post-restore synced writes survive 
                 assert wal_min_seg > 1u64
 
                 let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "test-bak")
+                defer obj.close()
                 let bsum = zdb_server.archive.backup_restore.BackupManager.backup_to_store(lsm, obj, "snap-wal-min")?
                 assert bsum.wal_count >= 1u64
             }
@@ -594,6 +596,7 @@ test "archive: backup includes .log WALs and post-restore synced writes survive 
             defer tmp_px.close()
             provide { zdb_core_posix.posix_io.PosixStorageLayer(tmp_px.handle()), zdb_core_posix.real_clock.RealClock } {
                 let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "test-bak")
+                defer obj.close()
                 let rsum = zdb_server.archive.backup_restore.BackupManager.restore_from_store(obj, "snap-wal-min", dst_path)?
                 assert rsum.wal_count >= 1u64
             }
@@ -658,7 +661,7 @@ test "archive: backup includes .log WALs and post-restore synced writes survive 
 // ============================================================================
 
 test "restore CLI: --archive-signing-key-file verifies HMAC-signed backup and rejects wrong key file" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t5_")?
         defer { let _ = try { tmp.close()? } }
         let base = "${tmp.path()}/cli_keyfile"
@@ -687,6 +690,7 @@ test "restore CLI: --archive-signing-key-file verifies HMAC-signed backup and re
                 let _seq = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(k_s, v_s)], [], true)?
 
                 let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "hemefox-backups")
+                defer obj.close()
                 obj.set_signing_key(hmac_secret)
                 let _bsum = zdb_server.archive.backup_restore.BackupManager.backup_to_store(lsm, obj, "snap-signed-keyfile")?
             }

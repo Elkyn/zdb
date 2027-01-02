@@ -1,0 +1,262 @@
+namespace zdb_server.archive.local_object_store
+
+// All archive names below the initial / or cwd are single components. A
+// handle stays open across each next lookup, including publication and sync.
+priv fn map_posix(e: std.os.Errno) -> ObjectStoreError {
+    if e.code == std.os.ENOENT { return .NotFound }
+    if e.code == std.os.EEXIST { return .PathAlreadyExists }
+    if e.code == std.os.ELOOP { return .SymlinkNotAllowed }
+    if e.code == std.os.ENOTDIR { return .NotDir }
+    if e.code == std.os.EISDIR { return .IsDir }
+    .InputOutput
+}
+
+priv fn entry_kind(parent: std.os.DirFd, name: str) -> std.sys.FileKind
+    needs { std.os.Libc } fails { ObjectStoreError }
+{
+    let st = try { parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => fail map_posix(e) }
+    match std.sys.stat_mode(st) & 0xf000u16 {
+        0x8000u16 => .File,
+        0x4000u16 => .Dir,
+        0xa000u16 => .Symlink,
+        _ => fail .SymlinkNotAllowed,
+    }
+}
+
+priv fn open_component(
+    parent: std.os.DirFd, name: str, create: bool,
+) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+    if !is_safe_path_segment(name) || name.contains("/") { fail .InvalidPath }
+    match move try { parent.open_dir_at_nofollow(name)? } {
+        .Ok(dir) => return move dir,
+        .Err(e) => {
+            if e.code == std.os.ENOTDIR {
+                if entry_kind(parent, name)? == .Symlink { fail .SymlinkNotAllowed }
+            }
+            if e.code != std.os.ENOENT || !create { fail map_posix(e) }
+        }
+    }
+    try { parent.mkdir_at_bytes(name, 0o700u32)? } catch {
+        e => if e.code != std.os.EEXIST { fail map_posix(e) }
+    }
+    try { parent.sync()? } catch { e => fail map_posix(e) }
+    try { parent.open_dir_at_nofollow(name)? } catch { e => fail map_posix(e) }
+}
+
+priv fn walk_components(
+    move current: std.os.DirFd, path: str, create: bool,
+) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+    for part in path.split("/") {
+        if part.len() == 0u64 || part == "." { continue }
+        let next = try { open_component(current, part, create)? } catch {
+            e => { current.close_quiet(); fail e }
+        }
+        current.close_quiet()
+        current = move next
+    }
+    move current
+}
+
+// Darwin supplies two system aliases for temporary directories. Traverse
+// their fixed physical locations, without following a caller-provided link.
+priv fn physical_path(path: str) -> str {
+    if !std.os.linux() && (path == "/tmp" || path.starts_with("/tmp/") ||
+        path == "/var" || path.starts_with("/var/")) {
+        return "/private${path}"
+    }
+    path.clone()
+}
+
+priv fn open_root(path: str, create: bool) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+    if zdb_server.archive.paths.invalid(path) { fail .InvalidPath }
+    let base = if path.starts_with("/") { "/" } else { "." }
+    let anchor = try { std.os.DirFd.open_dir_nofollow(base)? } catch { e => fail map_posix(e) }
+    walk_components(move anchor, physical_path(path), create)?
+}
+
+// A restore destination may not exist yet. Check every component up to
+// the first missing name, leaving directory creation to the restore.
+pub fn check_directory_prefix(path: str) needs { std.os.Libc } fails { ObjectStoreError } {
+    match move try { open_root(path, false)? } {
+        .Ok(dir) => close_dir(move dir),
+        .Err(.NotFound) => {}
+        .Err(e) => fail e,
+    }
+}
+
+priv fn close_dir(move dir: std.os.DirFd) needs { std.os.Libc } {
+    dir.close_quiet()
+}
+
+priv fn reopen_dir(dir: std.os.DirFd) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+    try { dir.open_dir_at_nofollow(".")? } catch { e => fail map_posix(e) }
+}
+
+priv fn ensure_dir_chain_nofollow(
+    root: std.os.DirFd, path: str, create: bool,
+) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+    if !is_safe_relative_path(path) { fail .InvalidPath }
+    walk_components(reopen_dir(root)?, path, create)?
+}
+
+priv fn check_bucket(root: std.os.DirFd, bucket: str, create: bool) needs { std.os.Libc } fails { ObjectStoreError } {
+    close_dir(ensure_dir_chain_nofollow(root, bucket, create)?)
+}
+
+priv fn resolve_parent_nofollow(
+    root: std.os.DirFd, path: str, create: bool,
+) -> (std.os.DirFd, str) needs { std.os.Libc } fails { ObjectStoreError } {
+    if !is_safe_relative_path(path) { fail .InvalidPath }
+    let i = path.len()
+    while i > 0u64 && path.byte(i - 1u64) != '/' { i = i - 1u64 }
+    let parent = if i == 0u64 { reopen_dir(root)? } else {
+        ensure_dir_chain_nofollow(root, path[0u64..(i - 1u64)], create)?
+    }
+    (move parent, path[i..path.len()].clone())
+}
+
+priv fn require_regular(
+    parent: std.os.DirFd, name: str,
+) needs { std.os.Libc } fails { ObjectStoreError } {
+    match entry_kind(parent, name)? {
+        .File => {}
+        .Dir => fail .IsDir,
+        _ => fail .SymlinkNotAllowed,
+    }
+}
+
+priv fn open_file_nofollow(
+    root: std.os.DirFd, path: str,
+) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { ObjectStoreError } {
+    let (parent, leaf) = resolve_parent_nofollow(root, path, false)?
+    defer close_dir(move parent)
+    require_regular(parent, leaf)?
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = try { parent.open_at_bytes(leaf, flags, 0u32)? } catch { e => fail map_posix(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let meta = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail map_fs_err(e) }
+    if meta.kind != .File { fail .SymlinkNotAllowed }
+    move fd
+}
+
+priv fn delete_file_nofollow(
+    root: std.os.DirFd, path: str,
+) needs { std.os.Libc } fails { ObjectStoreError } {
+    let (parent, leaf) = resolve_parent_nofollow(root, path, false)?
+    defer close_dir(move parent)
+    require_regular(parent, leaf)?
+    try { parent.unlink_at(leaf, 0i32)? } catch { e => fail map_posix(e) }
+    try { parent.sync()? } catch { e => fail map_posix(e) }
+}
+
+priv fn new_temp(
+    parent: std.os.DirFd, leaf: str,
+) -> (std.os.Fd, str) needs { std.sys.Fs, std.os.Libc } fails { ObjectStoreError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    for attempt in 0..64 {
+        let name = ".hemefox-${pid}-${seed}-${attempt}.tmp"
+        match move try { parent.open_at_bytes(name, flags, 0o600u32)? } {
+            .Ok(fd) => return (move fd, move name),
+            .Err(e) => if e.code != std.os.EEXIST { fail map_posix(e) },
+        }
+    }
+    fail .InputOutput
+}
+
+priv fn write_file_atomic_nofollow(
+    root: std.os.DirFd, path: str, data: [u8], create_only: bool = false,
+) needs { std.sys.Fs, std.os.Libc } fails { ObjectStoreError } {
+    let (parent, leaf) = resolve_parent_nofollow(root, path, true)?
+    defer close_dir(move parent)
+    match try { require_regular(parent, leaf)? } {
+        .Ok(_) => if create_only { fail .PathAlreadyExists },
+        .Err(.NotFound) => {}
+        .Err(e) => fail e,
+    }
+    // The sibling .tmp namespace is reserved for file uploads. Never follow
+    // or replace a link or a directory there, even from another client.
+    // Orphan regular files neither reserve a key nor belong to this writer.
+    if !create_only && leaf.len() <= 251u64 {
+        match try { require_regular(parent, "${leaf}.tmp")? } {
+            .Ok(_) | .Err(.NotFound) => {}
+            .Err(e) => fail e,
+        }
+    }
+    let (fd, temp) = new_temp(parent, leaf)?
+    let clean = true
+    defer { if clean { let _ = try { parent.unlink_at(temp, 0i32)? } } }
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        try { std.sys.Fs.write_all(fd, data)? } catch { e => fail map_fs_err(e) }
+        try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail map_fs_err(e) }
+    }
+    if create_only {
+        try { parent.link_at_bytes(temp, parent, leaf, 0i32)? } catch { e => fail map_posix(e) }
+        let removed = try { parent.unlink_at(temp, 0i32)? }
+        clean = false
+        // A published link must cross its barrier even on cleanup error.
+        try { parent.sync()? } catch { _ => fail ObjectStoreError.InputOutput }
+        if removed is .Err(_) { fail .InputOutput }
+    } else {
+        try { parent.rename_at_bytes(temp, parent, leaf)? } catch { e => fail map_posix(e) }
+        clean = false
+        try { parent.sync()? } catch { e => fail map_posix(e) }
+    }
+}
+
+priv fn read_file_all_bounded_nofollow(
+    base_dir: std.os.DirFd,
+    rel_path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { ObjectStoreError } {
+    let fd = open_file_nofollow(base_dir, rel_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sz = try { std.sys.Fs.size(fd)? } catch { e => fail map_fs_err(e) }
+    if sz > max_bytes { fail .ResponseTooLarge }
+    let out: Vec<u8> = Vec.with_capacity(sz)
+    let chunk = std.bytes.Bytes.with_capacity(stream_chunk_bytes)
+    let offset: u64 = 0u64
+    while offset < sz {
+        let want = std.num.min(stream_chunk_bytes, sz - offset)
+        chunk.clear()
+        let n = try { std.sys.Fs.read_at(fd, offset, want, mut chunk)? } catch { e => fail map_fs_err(e) }
+        if n == 0u64 { fail .UnexpectedEof }
+        out.push_bytes(chunk.view_of()[0u64..n])
+        offset = offset + n
+    }
+    out
+}
+
+priv fn walk_dir_recursive_nofollow(
+    dir: std.os.DirFd, rel: str, prefix: str, depth: u64, mut out: Vec<str>,
+) needs { std.os.Libc } fails { ObjectStoreError } {
+    if depth > 64u64 { fail .InvalidPath }
+    let entries = try { dir.list_dir()? } catch { e => fail map_posix(e) }
+    for entry in entries {
+        if entry.name.ends_with(".tmp") || !is_safe_path_segment(entry.name) { continue }
+        let key = if rel.len() == 0u64 { entry.name.clone() } else { "${rel}/${entry.name}" }
+        match try { entry_kind(dir, entry.name)? } {
+            .Ok(.Dir) => {
+                if !key.starts_with(prefix) && !prefix.starts_with(key) { continue }
+                let child = open_component(dir, entry.name, false)?
+                defer child.close_quiet()
+                walk_dir_recursive_nofollow(child, key, prefix, depth + 1u64, mut out)?
+            }
+            .Ok(.File) => if key.starts_with(prefix) { out.push(move key) },
+            .Ok(_) | .Err(.NotFound) | .Err(.SymlinkNotAllowed) => {}
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn list_bucket_objects_nofollow(
+    root: std.os.DirFd, bucket: str, prefix: str,
+) -> Vec<str> needs { std.os.Libc } fails { ObjectStoreError } {
+    let dir = ensure_dir_chain_nofollow(root, bucket, false)?
+    defer close_dir(move dir)
+    let keys: Vec<str> = Vec.new()
+    walk_dir_recursive_nofollow(dir, "", prefix, 0u64, mut keys)?
+    keys.sort_by { (a: str, b: str) -> Ordering => std.bytes.cmp(a, b) }
+    keys
+}

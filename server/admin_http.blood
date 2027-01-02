@@ -3323,7 +3323,7 @@ pub fn capture_backup_checkpoint(
 priv fn handle_admin_backup_http(
     rt: zdb_server.http_ws.ServerRuntime,
     body: [u8],
-) -> HttpResponseData needs {
+) -> HttpResponseData needs { std.os.Libc,
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
 } {
@@ -3337,6 +3337,7 @@ priv fn handle_admin_backup_http(
     } catch {
         _ => return HttpResponseData.error_json(400u16, "archive_unconfigured", "backup archive endpoint not configured")
     }
+    defer client.close()
     let eff_id = if backup_id.len() > 0u64 {
         backup_id
     } else {
@@ -3396,6 +3397,10 @@ priv fn handle_admin_backup_http(
             b.push_str("}")
             HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
         }
+        .Err(.BackupBudgetExceeded) => {
+            rt.metrics.record_backup_failure()
+            HttpResponseData.error_json(413u16, "backup_too_large", "A backup file or the complete snapshot exceeds the restore limit")
+        }
         .Err(.BackupAlreadyExists) => {
             rt.metrics.record_backup_failure()
             HttpResponseData.error_json(409u16, "backup_exists", "backup ID already reserved, use a new ID")
@@ -3414,7 +3419,7 @@ priv fn handle_admin_backup_http(
 priv fn handle_admin_restore_http(
     rt: zdb_server.http_ws.ServerRuntime,
     body: [u8],
-) -> HttpResponseData needs {
+) -> HttpResponseData needs { std.os.Libc,
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
 } {
@@ -3464,9 +3469,11 @@ priv fn handle_admin_restore_http(
         _ => return HttpResponseData.error_json(500u16, "internal_error", "failed to canonicalize live data_dir")
     }
     let canon_target = try { zdb_server.archive.paths.destination(target_dir)? } catch {
+        zdb_server.archive.paths.PathError.Linked => return HttpResponseData.error_json(403u16, "forbidden", "Use a restore path without symbolic links"),
         _ => return HttpResponseData.error_json(400u16, "invalid_argument", "failed to canonicalize target_data_dir")
     }
-    if !zdb_server.archive.paths.strictly_inside(canon_target, canon_root) {
+    let contained = try { zdb_server.archive.paths.strictly_inside(canon_target, canon_root)? } catch { _ => false }
+    if !contained {
         return HttpResponseData.error_json(403u16, "forbidden", "target_data_dir must be strictly inside configured restore_root")
     }
     let overlaps_live = try { zdb_server.archive.paths.overlap(canon_target, canon_data)? } catch {
@@ -3481,6 +3488,16 @@ priv fn handle_admin_restore_http(
         rt.config.archive_endpoint.clone()
     } else {
         "${rt.config.data_dir}/archive"
+    }
+    if !effective_ep.starts_with("http://") && !effective_ep.starts_with("https://") {
+        let folder = if effective_ep.starts_with("file://") { effective_ep[7u64..effective_ep.len()].clone() } else { effective_ep.clone() }
+        let conflict = try {
+            let archive = zdb_server.archive.paths.canonical(folder, false)?
+            zdb_server.archive.paths.overlap(archive, canon_root)?
+        } catch { _ => true }
+        if conflict {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "Configure separate archive and restore roots.")
+        }
     }
     let use_sigv4 = rt.config.archive_access_key_id.len() > 0u64 &&
         rt.config.archive_secret_access_key.len() > 0u64 &&
@@ -3498,6 +3515,7 @@ priv fn handle_admin_restore_http(
         match move client_res {
             .Err(_) => .Err(.ObjectStore(.InvalidEndpoint)),
             .Ok(client) => try {
+                defer client.close()
                 .Ok(zdb_server.archive.backup_restore.BackupManager.restore_from_store_pitr_for_node(
                     client,
                     backup_id,
@@ -3532,6 +3550,12 @@ priv fn handle_admin_restore_http(
     }
     match move res {
         .Ok(s) => HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"previous_epoch\":${s.previous_epoch},\"new_epoch\":${s.new_epoch},\"sst_count\":${s.sst_count},\"wal_count\":${s.wal_count}}"),
+        .Err(.BackupBudgetExceeded) => HttpResponseData.error_json(
+            413u16, "backup_too_large", "A backup file or the complete snapshot exceeds the restore limit",
+        ),
+        .Err(.PreparationSyncFailed) => HttpResponseData.error_json(
+            503u16, "restore_preparation_failed", "The target is unchanged. Check directory sync support and available storage.",
+        ),
         .Err(.DirSyncFailed) | .Err(.RestoreRollbackIncomplete) => HttpResponseData.error_json(
             500u16, "outcome_unknown", "Check the target and its restore markers before retrying. Inspect ${canon_target}",
         ),
@@ -3547,6 +3571,15 @@ priv fn handle_admin_restore_http(
         .Err(.RestoredCleanupRequired(path)) => HttpResponseData.error_json(
             500u16, "restored_cleanup_required",
             "Restored data is installed. Verify cleanup before starting the database. Inspect ${path}",
+        ),
+        .Err(.ObjectStore(.NotFound)) => HttpResponseData.error_json(
+            404u16, "backup_not_found", "Check the backup ID and object names.",
+        ),
+        .Err(.ObjectStore(_)) => HttpResponseData.error_json(
+            502u16, "archive_unavailable", "Could not read the backup from the archive.",
+        ),
+        .Err(.Storage(_)) | .Err(.Io(_)) => HttpResponseData.error_json(
+            500u16, "restore_storage_failed", "Storage failed while preparing the restore. Check free space and the server log.",
         ),
         .Err(_) => HttpResponseData.error_json(400u16, "restore_failed", "restore failed"),
     }
@@ -3860,7 +3893,7 @@ pub fn handle_http_request(
     body: [u8],
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
     has_valid_admin_token: bool,
-) -> HttpResponseData needs {
+) -> HttpResponseData needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -3980,7 +4013,7 @@ pub fn dispatch_admin_security_action(
     has_valid_admin_token: bool,
     action: u8,
     json_body: [u8],
-) -> HttpResponseData needs {
+) -> HttpResponseData needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -4159,7 +4192,7 @@ test "admin policy acknowledgements never upgrade reads, failed updates or unrel
 }
 
 test "failed commit sync withholds success on JSON and binary mutations in both durability modes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         for strict in [false, true] {
             for json in [false, true] {
                 let sim = zdb_core.io.sim_io.SimStorageIo.new(8821u64, zdb_core.io.sim_io.StorageFaultConfig {})
@@ -4223,7 +4256,7 @@ priv layer ManualGcTestReplica(redirect_first: bool, ambiguous: bool) : ManualGc
 }
 
 test "manual GC retains completed floors and continuation after leadership moves between check and proposal" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let sim = zdb_core.io.sim_io.SimStorageIo.new(8822u64, zdb_core.io.sim_io.StorageFaultConfig {})
         defer sim.close()
         provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core_posix.real_clock.RealClock } {
@@ -4266,7 +4299,7 @@ test "manual GC retains completed floors and continuation after leadership moves
 }
 
 test "server group and admin write wait for compaction without blocking readers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let sim = zdb_core.io.sim_io.SimStorageIo.new(4747u64, zdb_core.io.sim_io.StorageFaultConfig {})
         defer sim.close()
         provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core_posix.real_clock.RealClock } {
@@ -4372,7 +4405,7 @@ test "JSON mutation IDs are independent of request timing and preserve explicit 
 }
 
 test "standalone catalog writes distinguish pre-admission errors from uncertain WAL sync" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         for scenario in 0u8..6u8 {
             let sim = zdb_core.io.sim_io.SimStorageIo.new(8913u64, zdb_core.io.sim_io.StorageFaultConfig {})
             defer sim.close()
@@ -4436,7 +4469,7 @@ test "standalone catalog writes distinguish pre-admission errors from uncertain 
 }
 
 test "durable search catchup visits each changed partition once and skips receipt replay" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let sim = zdb_core.io.sim_io.SimStorageIo.new(8977u64, zdb_core.io.sim_io.StorageFaultConfig {})
         defer sim.close()
         provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core_posix.real_clock.RealClock } {

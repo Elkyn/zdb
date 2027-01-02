@@ -262,7 +262,7 @@ priv fn log_recovery_issue(log: zdb_server.logger.Logger) needs {
 priv fn run_single_node(
     cfg: zdb_server.config.ServerConfig,
     move sig_watcher: Option<std.sys.SignalWatcher>,
-) -> u8 needs {
+) -> u8 needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -477,7 +477,7 @@ priv layer CoreRaftHostLockLayer(
 priv fn run_core_mode(
     cfg: zdb_server.config.ServerConfig,
     move sig_watcher: Option<std.sys.SignalWatcher>,
-) -> u8 needs {
+) -> u8 needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -988,7 +988,7 @@ pub fn run() -> u8 needs {
                         defer log.close()
                         log_recovery_issue(log)
                         if e is .BackupFailed(.RestoredCleanupRequired(path)) {
-                            log.err("restore", "restored data is installed, verify cleanup before starting the database", [
+                            log.err("restore", "RestoredCleanupRequired. Verify cleanup before starting the restored database.", [
                                 zdb_server.logger.Field.str("path", path),
                             ])
                         } else if e is .BackupFailed(.RestoreRollbackIncomplete) || e is .BackupFailed(.DirSyncFailed) {

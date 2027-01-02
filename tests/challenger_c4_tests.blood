@@ -171,7 +171,7 @@ priv fn make_fixed_str(byte: u8, n: u64) -> str {
 // ============================================================================
 
 test "c4.wire.exact_get_ref_budget: exact_get fails closed on >256 refs with QueryTooExpensive" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_wire_ref_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -228,7 +228,7 @@ test "c4.wire.exact_get_ref_budget: exact_get fails closed on >256 refs with Que
 // ============================================================================
 
 test "c4.wire.agg_error_codes: AggError maps to TypeMismatch and NumericOverflow on wire" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_wire_agg_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -311,7 +311,7 @@ test "c4.wire.agg_error_codes: AggError maps to TypeMismatch and NumericOverflow
 // ============================================================================
 
 test "c4.server.lsm_background_compaction: sustained writes rotate memtable and background worker flushes to SSTable" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_bg_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -393,7 +393,7 @@ test "c4.server.lsm_background_compaction: sustained writes rotate memtable and 
 // ============================================================================
 
 test "c4.admin.restore_containment_and_relative_paths: symlink escapes, prefix tricks, backup_id traversal, and relative data_dir overlap" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_rest_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -507,7 +507,7 @@ test "c4.admin.restore_containment_and_relative_paths: symlink escapes, prefix t
 }
 
 test "c4.admin.restore_relative_path_overlap: relative restore_root and data_dir anchor at canonical cwd" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_rest_rel_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -555,7 +555,7 @@ test "c4.admin.restore_relative_path_overlap: relative restore_root and data_dir
 // ============================================================================
 
 test "c4.admin.rls_simulate: Mode A expression+pattern+memberships, op masking, HTTP 200 error, and Mode B" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_rls_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -671,7 +671,7 @@ test "c4.admin.rls_simulate: Mode A expression+pattern+memberships, op masking, 
 // ============================================================================
 
 test "c4.server.metrics_and_readyz: metrics role substring guard, lock-free readyz, and raft compact non-raft 400" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_obs_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -748,7 +748,7 @@ test "c4.server.metrics_and_readyz: metrics role substring guard, lock-free read
 // ============================================================================
 
 test "c4.server.gc_retention_and_snapshot_lease: default gc_retention_sec and active snapshot lease protect history" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_gc_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -819,7 +819,7 @@ test "c4.server.gc_retention_and_snapshot_lease: default gc_retention_sec and ac
 }
 
 test "c4.server.gc_active_snapshot_lease_override: POST /admin/gc retention_sec=0 respects active snapshot lease" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_gcl_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -922,7 +922,7 @@ test "c4.server.gc_active_snapshot_lease_override: POST /admin/gc retention_sec=
 // ============================================================================
 
 test "c4.ws_http.frames_and_408_timeout: unmasked/fragmented/preauth WS rejections, keep-alive, and HTTP 408 timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_ws_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -1028,7 +1028,7 @@ test "c4.ws_http.frames_and_408_timeout: unmasked/fragmented/preauth WS rejectio
 // ============================================================================
 
 test "c4.ws_http.expired_jwt_closes_session: expired JWT closes active WS connection instead of comparing monotonic uptime" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_wsexp_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -1105,7 +1105,7 @@ test "c4.ws_http.expired_jwt_closes_session: expired JWT closes active WS connec
 // ============================================================================
 
 test "c4.ws_http.subscribe_delta_epoch_secver_and_resync: SubscribeDelta carries epoch+sec_ver and revocation triggers SubscribeResync" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_wsdel_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -1233,7 +1233,7 @@ test "c4.ws_http.subscribe_delta_epoch_secver_and_resync: SubscribeDelta carries
 // ============================================================================
 
 test "c4.gateway_core_rpc: ws_per_source quota, unauth_ws_count release on auth/disconnect, and CorePeerConn shutdown" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_gw_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -1366,7 +1366,7 @@ test "c4.gateway_core_rpc: ws_per_source quota, unauth_ws_count release on auth/
 // ============================================================================
 
 test "c4.restore_cli: >1e15 Unix ns boundary, replay_wal, env fallbacks, and SigV4 allow_legacy_lineage rejection" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
     provide { std.sys.Env.Test } {
         // 1. >1e15 ns vs <=1e15 sec boundary
         let ns_edge = zdb_server.restore_cli.parse_target_time_ns("1000000000000001")?
@@ -1423,7 +1423,7 @@ test "c4.restore_cli: >1e15 Unix ns boundary, replay_wal, env fallbacks, and Sig
 // ============================================================================
 
 test "worker health polling cannot block an engine unlock behind a Raft group" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("hemefox_gate_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()
@@ -1509,7 +1509,7 @@ test "worker health polling cannot block an engine unlock behind a Raft group" {
 }
 
 test "c4.raft.compact_and_gc_raft_floor: /admin/raft/compact advances snapshot_index and Raft /admin/gc respects snapshot lease" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c4_raft_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()

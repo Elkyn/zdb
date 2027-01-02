@@ -3894,7 +3894,7 @@ priv fn RaftNode.apply_decoded_command(
                 )?
             } catch {
                 e => match e {
-                    .StorageFailure | .CorruptData => fail RaftError.StorageFailure,
+                    .WriteBusy | .StorageFailure | .CorruptData => fail RaftError.StorageFailure,
                     other => err_outcome(other.to_error_code()),
                 },
             }
@@ -3915,7 +3915,7 @@ priv fn RaftNode.apply_decoded_command(
                 )?
             } catch {
                 e => match e {
-                    .StorageFailure | .CorruptData => fail RaftError.StorageFailure,
+                    .WriteBusy | .StorageFailure | .CorruptData => fail RaftError.StorageFailure,
                     other => err_outcome(other.to_error_code()),
                 },
             }

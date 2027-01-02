@@ -50,9 +50,15 @@ If recovery refuses to open, preserve the whole directory and restore a verified
 
 ### Backup names and publication
 
-Give each checkpoint a unique name. The first writer creates `backups/<name>/MANIFEST` to reserve the name. It adds tables, WAL files and a JSON summary before publishing `backup_meta.bin`. Only that final binary descriptor makes the backup available for restore. The server never replaces a checkpoint object. A second writer receives HTTP 409 (`backup_exists`). If an upload fails midway, use a fresh name and retain the incomplete prefix for inspection. Delete abandoned files only after confirming the writer has stopped and no complete backup uses that name.
+Use 1 to 128 ASCII letters, digits, dots, underscores or hyphens for checkpoint names and node IDs. A single dot and a double dot are reserved. Give each checkpoint a unique name. The first writer creates `backups/<name>/MANIFEST` to reserve the name. It adds tables, WAL files and a JSON summary before publishing `backup_meta.bin`. Only that final binary descriptor makes the backup available for restore. The server never replaces a checkpoint object. A second writer receives HTTP 409 (`backup_exists`). If an upload fails midway, use a fresh name and retain the incomplete prefix for inspection. Delete abandoned files only after confirming the writer has stopped and no complete backup uses that name.
+
+The default transfer limit is 64 MiB per object and the default restore budget is 16 GiB across the manifest, tables and log files. A checkpoint can contain up to 4,096 table and log files combined. The binary descriptor is limited to 4 MiB. Backup checks table lengths and the restore budget before reserving the name. HTTP 413 (`backup_too_large`) means one of these limits was exceeded. Long-lived snapshots can keep enough versions of one key to put a table over the limit. Release unneeded snapshots, compact and check the resulting sizes before retrying.
+
+Local clients open the archive root on first use and keep its directory handle until the last duplicate closes. Each path component is opened relative to its parent without following symbolic links. Use a physical path. On macOS the system aliases `/tmp` and `/var` are mapped directly to their locations under `/private`. Only the service account should be able to modify the archive directories. Each upload writes an exclusive temporary file, syncs its contents and syncs the containing directory after publication.
 
 Local archives require hard links within the archive filesystem. For HTTP storage, require [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) with `If-None-Match: *`, including when signing with SigV4. An endpoint that ignores this header cannot protect a name from competing writes. This rule applies to checkpoints. A continuous archive has a separate, replaceable WAL manifest and needs a single writer per epoch and node.
+
+If a descriptor write returns HTTP 504 (`outcome_unknown`), inspect the descriptor and verify every referenced object before deciding whether to retry with a fresh ID. A timeout can leave a complete backup on the server. The default HTTP deadline is 30 seconds per request, including connection setup and data transfer. A checkpoint upload holds one complete table in memory and may also allocate an HTTP request buffer. Restore writes to disk incrementally. Chunked HTTP responses can retain a whole chunk up to the response limit.
 
 ### Continuous archiving
 
@@ -76,24 +82,31 @@ Point-in-time restore validates each downloaded segment before replay in a priva
 
 ### Choosing a restore destination
 
-Pass a checkpoint ID and `--endpoint`, set `HEMEFOX_BACKUP_ENDPOINT`, or supply the full local path ending in `<bucket>/backups/<id>`. A bare ID never selects an archive under the destination. Choose a fresh directory outside the local archive root. Neither path may contain the other. Hemefox checks these paths before downloading and again under the publication lock. Keep the parent directories under the operator's control throughout restore.
+Pass a checkpoint ID and `--endpoint`, set `HEMEFOX_BACKUP_ENDPOINT`, or supply the full local path ending in `<bucket>/backups/<id>`. A bare ID never selects an archive under the destination. Choose a fresh directory outside the local archive root. Neither path may contain the other. Hemefox checks these paths before downloading and again under the publication lock. Use physical directories for the restore target and its ancestors. HTTP restore requires separate archive and restore roots and checks that the destination has the configured restore root as an ancestor. Keep the parent directories under the operator's control throughout restore.
 
 ### Interrupted restore
 
 | HTTP status | Code | Next step |
 | --- | --- | --- |
+| 404 | `backup_not_found` | Check the identifier, bucket and referenced objects. |
 | 409 | `directory_busy` | Stop the process using the destination or wait for another publication to finish. |
 | 409 | `interrupted_restore` | Inspect the staging and previous directories before proceeding. |
+| 413 | `backup_too_large` | Check the transfer limit and total budget. |
+| 500 | `restore_storage_failed` | Inspect free space, file permissions and server logs. |
 | 500 | `outcome_unknown` | A directory sync or rollback failed. The target may have changed. Keep it offline and inspect the reported path. |
 | 500 | `restored_cleanup_required` | The new directory is durable. Check the remaining files and the parent directory before starting the service. |
+| 502 | `archive_unavailable` | Check connectivity and archive credentials. |
+| 503 | `restore_preparation_failed` | Check directory sync support and disk health. |
 
-The CLI reports `RestoredCleanupRequired` and the path when cleanup fails. After either HTTP 500 result, do not repeat the restore against that target automatically.
+The CLI reports `RestoredCleanupRequired` and the path when cleanup fails. After `outcome_unknown` or `restored_cleanup_required`, do not repeat the restore against that target automatically.
 
 Restore into an unused path whenever possible. Stop any process using the target before replacing it. A restore takes the parent lock exclusively during publication and also locks the existing target. An open on a sibling can briefly return `DirectoryBusy` during this interval.
 
 Restore checks ownership before download when the parent already exists. It releases the locks during transfer and verification. A scratch folder named `<target>.restore_download.*` does not block a normal open. If interrupted, remove this folder only after checking that no restore process is using it. Restore rechecks ownership before moving the verified files into staging. A busy directory at either check stops the restore.
 
-A crash between renames can leave the target absent. An interrupted in-place replacement on a mount can leave files from both generations. Opening the database checks for `<target>.restore_prev.*` and `<target>.restore_staging.*` beside it and for `.restore_prev.*` or `.restore_staging.*` inside it. If any remain, `InterruptedRestore` stops startup, including creation of a new empty database.
+HTTP 503 with `restore_preparation_failed` means a directory sync failed before promotion or the previous target was durably restored. The target is unchanged.
+
+A crash between renames can leave the target absent. An interrupted in-place replacement on a mount can leave files from both generations. Opening the database checks for `<target>.restore_prev.*` and `<target>.restore_staging.*` beside it and for `.restore_prev.*` or `.restore_staging.*` inside it. A new destination keeps a separate `<target>.restore_staging.publish_*` marker until the rename has reached disk. Marker lookup follows the filesystem’s case and normalization rules even while the destination is absent. If any remain, `InterruptedRestore` stops startup, including creation of a new empty database.
 
 1. Keep the service stopped. Preserve the target and all staging and previous directories together.
 2. Restore a verified backup and its archived log into a fresh path. Do not combine individual files from different generations.
@@ -120,7 +133,11 @@ These calls depend on the filesystem and device honoring flush requests. A disk 
 
 `scripts/build.sh bindings` selects the same CRC provider for C and Node, links static and dynamic C clients and checks the provider, configuration errors, exclusive ownership and reopening. It runs the Node binding tests as well. The WebAssembly library and direct `blood build zdb_cabi` builds use portable checksums. Call `zdb_crc32c_provider()` to verify the linked C library. It returns 0 for portable, 1 for Arm, 2 for SSE4.2 and −1 on a failed self-test.
 
-Embedded access defaults to `allow_anonymous=true` and `sync_wal=true`. Without a JWT secret the caller can supply a JSON identity directly. Only trusted local code should construct those identities. To require signed tokens, set `allow_anonymous=false`, supply `jwt_hs256_secret`, and configure `jwt_issuer` and `jwt_audience`. Store the secret outside source control. The embedded API rejects unknown or duplicate settings, mistyped values and issuer or audience settings without a secret.
+Embedded access defaults to `allow_anonymous=true` and `sync_wal=true`. Without a JWT secret the caller can supply a JSON identity directly. Only trusted local code should construct those identities. To require signed tokens, set `allow_anonymous=false`, supply `jwt_hs256_secret`, and configure `jwt_issuer` and `jwt_audience`. Use at least 32 bytes for the secret and keep it outside source control. The embedded API rejects unknown or duplicate settings, mistyped values and issuer or audience settings without a secret.
+
+The configuration JSON, authentication context, path, partition ID and each policy string may each occupy at most 64 KiB. Each wire request, encoded value and index definition has a 16 MiB limit. Set `max_payload_bytes` between 1 and 16,777,216 inclusive. Leave space for the request metadata and frame header within the wire limit.
+
+For changes after a revision, use `zdb_pull_changes_auth` with the same identity bytes as `zdb_mutate_auth`. The C function `zdb_pull_changes` reads as anonymous. Node accepts a fourth argument in `pullChanges(handle, partitionId, afterRev, authCtx)`. Pass a token or JSON string, or a buffer containing its UTF-8 bytes.
 
 | Embedded open failure | C status | Node error code | Action |
 |---|---|---|---|
@@ -129,6 +146,7 @@ Embedded access defaults to `allow_anonymous=true` and `sync_wal=true`. Without 
 | Restore interrupted | `ZDB_STATUS_INTERRUPTED_RESTORE` (257) | `ZDB_INTERRUPTED_RESTORE` | Follow the recovery steps above. |
 | Corrupt write-ahead log | `ZDB_STATUS_CORRUPT_WAL` (258) | `ZDB_CORRUPT_WAL` | Preserve the directory. Restore a verified copy to a new path. |
 | Failed manifest or table integrity check | `ZDB_STATUS_CORRUPT_STORAGE` (259) | `ZDB_CORRUPT_STORAGE` | Preserve the files and restore to a separate directory. |
+| Other open failure | `ZDB_STATUS_INTERNAL_ERROR` (255) | `ZDB_OPEN_FAILED` | Check the server log, filesystem and data directory permissions. |
 
 ### Range coverage cost
 
@@ -177,7 +195,9 @@ Secondary scans can pin the primary sources for their partition once per scan. A
 
 An embedded `get_pinned_with_callback` callback can hold both the engine state lock and a MemTable lock. Consume the borrowed bytes promptly. Do not block or reenter the engine from that callback.
 
-The background worker alternates between flushing immutable tables and compacting files when both queues have work. A server write group waits for L0 or compaction debt to fall below its limit before taking the engine lock. Reaching the limit inside an open group can return `WriteStall`. The caller must finish the outstanding group before retrying.
+The background worker alternates between flushing immutable tables and compacting files when both queues have work. A server write group waits for L0 or compaction debt to fall below its limit before taking the engine lock. Reaching the limit inside an open group can return `WriteStall`. The standalone server syncs the accepted prefix before replying. A remaining mutation that was never submitted returns HTTP 503 (`write_busy`) or the wire code `BatchLimitExceeded`. Retry it with the same mutation ID after backing off. An uncertain outcome needs separate handling.
+
+When using the Blood LSM directly with `background_compaction=true`, start `run_background_worker_loop` before serving writes and call `stop_background_worker` on shutdown. Without a worker a caller waiting for capacity may block indefinitely. Finish any outstanding group before retrying.
 
 Background compaction carries unused fractional rate credits between retries. If an allowed job consumes more than its available credit, the next job waits for the debt to clear. A timed wakeup lets a throttled worker retry even when foreground writes have stalled.
 

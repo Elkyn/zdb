@@ -1137,6 +1137,8 @@ pub layer PartitionRealtimeHostLayer(
 pub struct RuntimeOptions {
     pub admin_token: str = "",
     pub group_commit: bool = true,
+    pub max_memtable_bytes: u64 = 16_777_216u64,
+    pub max_immutable_memtables: u64 = 4u64,
     pub http_read_timeout_ms: u64 = 15_000u64,
     pub http_write_timeout_ms: u64 = 15_000u64,
     pub jwt_clock_skew_sec: i64 = 30i64,
@@ -1147,6 +1149,8 @@ pub fn RuntimeOptions.duplicate(o: RuntimeOptions) -> RuntimeOptions {
     RuntimeOptions {
         admin_token: o.admin_token.clone(),
         group_commit: o.group_commit,
+        max_memtable_bytes: o.max_memtable_bytes,
+        max_immutable_memtables: o.max_immutable_memtables,
         http_read_timeout_ms: o.http_read_timeout_ms,
         http_write_timeout_ms: o.http_write_timeout_ms,
         jwt_clock_skew_sec: o.jwt_clock_skew_sec,
@@ -1395,7 +1399,7 @@ pub fn ServerRuntime.init(
     move metrics: zdb_server.metrics.MetricsRegistry,
     move raft: Option<zdb_server.raft_net.CoreRaftHandle> = .None,
     opts: RuntimeOptions = RuntimeOptions {},
-) -> ServerRuntime needs {
+) -> ServerRuntime needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1407,6 +1411,12 @@ pub fn ServerRuntime.init(
     zdb_core.io.storage_io.StorageIo,
     zdb_core.io.clock.Clock,
 } fails { HttpWsError } {
+    if !zdb_server.archive.wal_archiver.is_safe_node_id(cfg.node_id) {
+        logger.close()
+        metrics.close()
+        if move raft is .Some(r) { r.close() }
+        fail .InvalidEndpoint
+    }
     // Validate archive_endpoint synchronously before opening storage/workers.
     if cfg.archive_endpoint.len() > 0u64 {
         let bkt = if cfg.archive_bucket.len() > 0u64 { cfg.archive_bucket } else { "hemefox-backups" }
@@ -1416,7 +1426,7 @@ pub fn ServerRuntime.init(
             e => .Err(e)
         }
         match move tc_res {
-            .Ok(_) => {}
+            .Ok(client) => client.close(),
             .Err(.InvalidEndpoint) => {
                 logger.close()
                 metrics.close()
@@ -1440,7 +1450,8 @@ pub fn ServerRuntime.init(
         block_cache_bytes: cache_bytes,
         enable_group_commit: opts.group_commit,
         l1_max_bytes: 64u64 * 1024u64 * 1024u64,
-        max_memtable_bytes: 16u64 * 1024u64 * 1024u64,
+        max_memtable_bytes: opts.max_memtable_bytes,
+        max_immutable_memtables: opts.max_immutable_memtables,
         background_compaction: true,
         wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
@@ -1725,7 +1736,7 @@ pub fn ServerRuntime.with_raft(
 
 pub fn run_background_workers_until_stop(
     wr: zdb_server.background_workers.WorkerRuntime,
-) needs {
+) needs { std.os.Libc,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Net,
@@ -1745,6 +1756,9 @@ pub fn run_background_workers_until_stop(
     let need_bkp = wr.config.backup_interval_sec > 0u64
     let need_wal = wr.config.archive_endpoint.len() > 0u64 ||
         (wr.config.backup_interval_sec > 0u64 && wr.config.archive_bucket.len() > 0u64)
+    if need_wal && wr.config.archive_endpoint.len() == 0u64 {
+        wr.logger.warn("wal_archiver", "Local backups share the data directory. Set --archive-endpoint to separate storage for recovery after disk loss.", [])
+    }
     let worker_count: u64 = 3u64
         + (if need_gc { 1u64 } else { 0u64 })
         + (if need_bkp { 1u64 } else { 0u64 })
@@ -1859,17 +1873,21 @@ pub fn run_background_workers_until_stop(
 
 // A background compaction must be able to make progress while admin
 // writes and commit groups queue. Recheck after draining a racing writer.
-pub fn ServerRuntime.lock_exclusive_for_write(rt: ServerRuntime) -> bool {
+pub fn ServerRuntime.acquire_write_gate(rt: ServerRuntime) fails { zdb_core.storage.lsm.LsmError } {
     loop {
-        if (try { rt.lsm.wait_for_write_capacity()? }) is .Err(_) { return false }
+        rt.lsm.wait_for_write_capacity()?
         rt.engine_lock.lock_exclusive_drained(rt.lsm)
         if rt.lsm.is_poisoned() {
             rt.engine_lock.unlock_exclusive()
-            return false
+            fail .EnginePoisoned
         }
-        if !rt.lsm.write_capacity_blocked() { return true }
+        if !rt.lsm.write_capacity_blocked() { return }
         rt.engine_lock.unlock_exclusive()
     }
+}
+
+pub fn ServerRuntime.lock_exclusive_for_write(rt: ServerRuntime) -> bool {
+    (try { rt.acquire_write_gate()? }) is .Ok(_)
 }
 
 // A failed append that may have reached stable storage poisons the LSM.
@@ -3037,7 +3055,7 @@ priv fn run_ws_session(
 priv fn handle_http_conn(
     move fd: std.os.Fd,
     rt: ServerRuntime,
-) needs {
+) needs { std.os.Libc,
     std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
@@ -3161,7 +3179,7 @@ pub fn dispatch_http_route(
     rt: ServerRuntime,
     head: zdb_server.http_codec.ParsedHttpHead,
     body: [u8],
-) -> zdb_server.admin_http.HttpResponseData needs {
+) -> zdb_server.admin_http.HttpResponseData needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -3364,7 +3382,7 @@ pub fn dispatch_http_route(
 
 pub fn HttpWsServer.serve(
     move srv: HttpWsServer,
-) needs {
+) needs { std.os.Libc,
     std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
@@ -3512,7 +3530,7 @@ priv fn open_test_runtime(
     cfg: zdb_server.config.ServerConfig,
     opts: RuntimeOptions = RuntimeOptions {},
 ) -> ServerRuntime
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { HttpWsError }
 {
     let logger = zdb_server.logger.Logger.default()
@@ -3521,7 +3539,7 @@ priv fn open_test_runtime(
 }
 
 test "http_ws admin_index_req auth/admin, fcount=0xFFFFFFFF DoS rejection, and file:// JWKS" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_httpws_t1"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3629,7 +3647,7 @@ test "http_ws unmask_ws_payload_in_place, finish_wire_frame_in_place, and Subscr
 }
 
 test "http_ws pipelined 2-phase execute_mutate_single_node concurrent writers + linearizable readers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_httpws_t3"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3703,7 +3721,7 @@ test "http_ws pipelined 2-phase execute_mutate_single_node concurrent writers + 
 }
 
 test "http_ws lock_engine_exclusive_drained vs GC Phase 2 race" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_httpws_t4"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3763,7 +3781,7 @@ test "http_ws lock_engine_exclusive_drained vs GC Phase 2 race" {
 }
 
 test "http_ws deferred fulltext catchup, block cache clamp, and expired deadline write timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_httpws_t5"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3808,7 +3826,7 @@ test "http_ws deferred fulltext catchup, block cache clamp, and expired deadline
 }
 
 test "http_ws is_admin_auth parity, /metrics JWT auth, and POST /admin/rls/simulate" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_httpws_t6"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3969,7 +3987,7 @@ test "startup rejects corrupt policy, boundary, schema and index catalogs withou
 }
 
 test "WS revocation rejects a late dispatch and a popped batch while keeping the registration for quota rebind" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let sim = zdb_core.io.sim_io.SimStorageIo.new(39u64, zdb_core.io.sim_io.StorageFaultConfig {})
         defer sim.close()
         let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
@@ -4102,7 +4120,7 @@ test "WS queue accounts for in-flight bytes, multiple subscriptions and recovery
 }
 
 test "WS revocation waits for an in-flight writer, expiry ignores a refreshed identity, and rejected rebind installs no auth" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let sim = zdb_core.io.sim_io.SimStorageIo.new(39u64, zdb_core.io.sim_io.StorageFaultConfig {})
         defer sim.close()
         let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
@@ -4177,7 +4195,7 @@ test "WS revocation waits for an in-flight writer, expiry ignores a refreshed id
 }
 
 test "Concurrent WS broadcasts wait for durable WAL and deliver a committed revision exactly once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let sim = zdb_core.io.sim_io.SimStorageIo.new(39u64, zdb_core.io.sim_io.StorageFaultConfig {})
         defer sim.close()
         let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)

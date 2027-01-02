@@ -1172,7 +1172,7 @@ priv fn handle_backup_rpc(
     h: CoreRpcHandle,
     backup_name: str,
 ) -> Vec<u8>
-    needs {
+    needs { std.os.Libc,
         std.sys.Fs,
         std.sys.Net,
         std.sys.Dns,
@@ -1203,6 +1203,7 @@ priv fn handle_backup_rpc(
             return encode_backup_resp(false, 0u64, 0u32)
         }
     }
+    defer client.close()
     if !zdb_server.archive.backup_restore.is_safe_backup_name(eff_name) {
         h.runtime.metrics.record_backup_failure()
         return encode_backup_resp(false, 0u64, 0u32)
@@ -1516,7 +1517,7 @@ priv fn dispatch_core_wire_frame(
     frame_bytes: [u8],
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
 ) -> Vec<u8>
-    needs {
+    needs { std.os.Libc,
         std.sys.Fs,
         std.sys.Net,
         std.sys.Dns,
@@ -1576,7 +1577,7 @@ priv fn dispatch_core_wire_frame(
 priv fn handle_core_rpc_connection(
     h: CoreRpcHandle,
     move fd: std.os.Fd,
-) needs {
+) needs { std.os.Libc,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Net,
@@ -1700,7 +1701,7 @@ priv fn retire_core_peer(h: CoreRpcHandle, peer: CorePeerConn) needs { std.sys.N
     h.runtime.engine_lock.unlock_exclusive()
 }
 
-priv fn receive_core_requests(h: CoreRpcHandle, peer: CorePeerConn) needs {
+priv fn receive_core_requests(h: CoreRpcHandle, peer: CorePeerConn) needs { std.os.Libc,
     std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
     zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
@@ -2188,7 +2189,7 @@ priv fn flush_loop_task(h: CoreRpcHandle) needs {
 
 pub fn CoreRpcServer.serve(
     move srv: CoreRpcServer,
-) needs {
+) needs { std.os.Libc,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Net,
@@ -2396,7 +2397,7 @@ pub fn CoreNode.stop_handle(node: CoreNode) -> CoreNodeStopHandle {
 
 pub fn CoreNode.serve(
     move node: CoreNode,
-) needs {
+) needs { std.os.Libc,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Net,
@@ -3138,7 +3139,7 @@ priv fn test_send_set(
 }
 
 test "core_rpc Class B filtered live query suppresses non-matching writes, emits view_exit, and Class C count_only emits view_invalidate" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_corerpc_t1"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3289,7 +3290,7 @@ test "core_rpc Class B filtered live query suppresses non-matching writes, emits
 }
 
 test "core_rpc background flush delivers throttled Class C view_invalidate during idle and admin_security_req propagates revocation" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_corerpc_t2"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3413,7 +3414,7 @@ test "core_rpc background flush delivers throttled Class C view_invalidate durin
 }
 
 test "core_rpc broadcast_core_deltas and flush_loop drain Phase 2 and never push uncommitted deltas when poisoned" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_corerpc_t3"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -3581,7 +3582,7 @@ test "core_rpc broadcast_core_deltas and flush_loop drain Phase 2 and never push
 }
 
 test "core_rpc isolates stalled peer socket on bounded write timeout without blocking healthy peer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_corerpc_t4"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }

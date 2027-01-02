@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void invalid_open(const char *dir, const char *json) {
     ZdbHandle *handle = (ZdbHandle *)(uintptr_t)1;
@@ -25,6 +26,15 @@ int main(int argc, char **argv) {
     if (provider < 0 || provider != atoi(argv[1])) return 3;
     printf("Embedded CRC32C self-test passed (provider=%d)\n", (int)provider);
     invalid_open(NULL, NULL);
+    invalid_open("tests/embedded.c", NULL);
+    invalid_open(argv[2], "{\"max_payload_bytes\":16777217}");
+    invalid_open(argv[2], "{\"jwt_hs256_secret\":\"too-short\"}");
+    char excessive[65538];
+    memset(excessive, ' ', sizeof(excessive));
+    excessive[0] = '{';
+    excessive[1] = '}';
+    excessive[65537] = '\0';
+    invalid_open(argv[2], excessive);
     invalid_open(argv[2], "");
     invalid_open(argv[2], "{\"allow_anonymous\":\"false\"}");
     invalid_open(argv[2], "{\"allow_anonymous\":false,\"allow_anonymous\":true}");
@@ -54,9 +64,24 @@ int main(int argc, char **argv) {
     CHECK_EMPTY(zdb_get(first, NULL, NULL, 0, &out));
     CHECK_EMPTY(zdb_get(first, "/org/a", NULL, 1, &out));
     CHECK_EMPTY(zdb_pull_changes(first, NULL, 0, &out));
+    CHECK_EMPTY(zdb_pull_changes_auth(first, "tenant", 0, NULL, 1, &out));
+    CHECK_EMPTY(zdb_pull_changes_auth(first, "tenant", 0, (const uint8_t *)excessive, 65537, &out));
+    assert(zdb_register_policy(first, "/orgs", excessive) == ZDB_STATUS_INVALID_ARGUMENT);
+    assert(zdb_register_index(first, (const uint8_t *)excessive, 16777217) == ZDB_STATUS_INVALID_ARGUMENT);
     if (zdb_open(argv[2], NULL, &second) != ZDB_STATUS_DIRECTORY_BUSY || second) return 5;
     zdb_close(first);
     if (zdb_open(argv[2], NULL, &second) != ZDB_STATUS_OK || !second) return 6;
     zdb_close(second);
+    ZdbHandle *secured = NULL;
+    assert(zdb_open(argv[2], "{\"allow_anonymous\":false}", &secured) == ZDB_STATUS_OK);
+    ZdbBuffer response = {0};
+    assert(zdb_pull_changes(secured, "tenant", 0, &response) == ZDB_STATUS_PERMISSION_DENIED);
+    zdb_buffer_free(&response);
+    const char identity[] = "{\"uid\":\"reader\",\"authenticated\":true}";
+    assert(zdb_pull_changes_auth(secured, "tenant", 0, (const uint8_t *)identity,
+                                 sizeof(identity) - 1, &response) == ZDB_STATUS_OK);
+    assert(response.ptr && response.len > 16);
+    zdb_buffer_free(&response);
+    zdb_close(secured);
     return 0;
 }

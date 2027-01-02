@@ -592,7 +592,7 @@ test "storage: WAL corruption on unsynced frame before later synced commit fails
 }
 
 test "storage: group commit writes durable-flagged WAL frames that fail closed on corruption and exposes archive_errors_total" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_c6_wal_gc_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -769,7 +769,7 @@ test "snapshot reader and writer cross live refills and long version chains conc
 }
 
 test "Storage attached archive stays at preceding prefix after WAL sync, slot write and failed sidecar sync" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("archive-sidecar-")?
         defer { let _ = try { tmp.close()? } }
         let root = tmp.path()
@@ -780,6 +780,7 @@ test "Storage attached archive stays at preceding prefix after WAL sync, slot wr
         let fault = std.sync.Shared.new_mutex(PoisonMetaState {})
         defer std.sync.Shared.release_mutex(move fault)
         let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir("${root}/archives", "test")
+        defer client.close()
         provide { zdb_core_posix.posix_io.PosixStorageLayer(io.handle()), zdb_core_posix.real_clock.RealClock } {
             provide { PoisonMetaStorageLayer(fault.share()) } {
                 let db = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
@@ -789,7 +790,7 @@ test "Storage attached archive stays at preceding prefix after WAL sync, slot wr
                 let epoch = db.stats().database_epoch
                 let arch = zdb_server.archive.wal_archiver.WalArchiver.init_with_options(
                     src, client, epoch, zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("strict"),
-                )
+                )?
                 defer arch.close()
                 arch.attach_lsm(db.share())
                 assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("a", "synced")], [], true)? == 1u64

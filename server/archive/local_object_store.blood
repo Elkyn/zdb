@@ -62,7 +62,7 @@ pub struct StreamDownloadResult {
 // --- Path & Symlink-Safe Filesystem Helpers (CWE-61) ---
 
 priv fn is_safe_path_segment(seg: str) -> bool {
-    if seg.len() == 0u64 { return false }
+    if seg.len() == 0u64 || seg.contains("/") { return false }
     if seg == "." || seg == ".." { return false }
     if std.bytes.find_byte_opt(seg, 0u8) is .Some(_) { return false }
     true
@@ -70,8 +70,10 @@ priv fn is_safe_path_segment(seg: str) -> bool {
 
 priv fn is_safe_relative_path(path: str) -> bool {
     if path.len() == 0u64 || path.byte(0u64) == '/' { return false }
+    let components = 0u64
     for seg in path.split("/") {
-        if !is_safe_path_segment(seg.clone()) { return false }
+        components = components + 1u64
+        if components > 65u64 || !is_safe_path_segment(seg.clone()) { return false }
     }
     true
 }
@@ -106,288 +108,6 @@ priv fn map_fs_err(e: std.sys.IoError) -> ObjectStoreError {
     }
 }
 
-/// Walks every `/` segment of `rel_dir_path` below `base_dir` checking `lstat` at every step
-/// so symlinks are ALWAYS rejected with `SymlinkNotAllowed`.
-priv fn ensure_dir_chain_nofollow(
-    base_dir: str,
-    rel_dir_path: str,
-    create_missing: bool,
-) -> str needs { std.sys.Fs } fails { ObjectStoreError } {
-    if !is_safe_relative_path(rel_dir_path) { fail .InvalidPath }
-    let cur = base_dir.clone()
-    for seg in rel_dir_path.split("/") {
-        let seg_str = seg.clone()
-        if !is_safe_path_segment(seg_str) { fail .InvalidPath }
-        let parent = cur.clone()
-        cur = join_path(cur, seg_str)
-        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(cur)? }
-        match st_res {
-            .Ok(st) => {
-                match st.kind {
-                    .Dir => {}
-                    .Symlink => fail .SymlinkNotAllowed,
-                    _ => fail .NotDir,
-                }
-            }
-            .Err(e) => {
-                if e.kind == .NotFound {
-                    if !create_missing { fail .NotFound }
-                    let mk_res: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir(cur)? }
-                    if mk_res is .Err(mk_e) && mk_e.kind != .Exists {
-                        fail map_fs_err(mk_e)
-                    }
-                    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))? } catch {
-                        e => fail map_fs_err(e)
-                    }
-                    let st2 = try { std.sys.Fs.lstat(cur)? } catch { e2 => fail map_fs_err(e2) }
-                    match st2.kind {
-                        .Dir => {}
-                        .Symlink => fail .SymlinkNotAllowed,
-                        _ => fail .NotDir,
-                    }
-                } else {
-                    fail map_fs_err(e)
-                }
-            }
-        }
-    }
-    cur
-}
-
-priv fn resolve_parent_nofollow(
-    base_dir: str,
-    rel_path: str,
-    create_missing: bool,
-) -> (str, str) needs { std.sys.Fs } fails { ObjectStoreError } {
-    if !is_safe_relative_path(rel_path) { fail .InvalidPath }
-    let last_slash: Option<u64> = .None
-    for i in 0..rel_path.len() {
-        if rel_path.byte(i) == '/' { last_slash = .Some(i) }
-    }
-    match last_slash {
-        .Some(slash) => {
-            let parent_rel = rel_path[0u64..slash].clone()
-            let leaf = rel_path[(slash + 1u64)..rel_path.len()].clone()
-            let parent_full = ensure_dir_chain_nofollow(base_dir, parent_rel, create_missing)?
-            (move parent_full, move leaf)
-        }
-        .None => (base_dir.clone(), rel_path.clone()),
-    }
-}
-
-priv fn open_file_nofollow(
-    base_dir: str,
-    rel_path: str,
-) -> std.os.Fd needs { std.sys.Fs } fails { ObjectStoreError } {
-    let (parent_full, leaf) = resolve_parent_nofollow(base_dir, rel_path, false)?
-    let full = join_path(parent_full, leaf)
-    let st = try { std.sys.Fs.lstat(full)? } catch { e => fail map_fs_err(e) }
-    match st.kind {
-        .File => {}
-        .Symlink => fail .SymlinkNotAllowed,
-        .Dir => fail .IsDir,
-        _ => fail .SymlinkNotAllowed,
-    }
-    let fd = try { std.sys.Fs.open(full, .ReadNonBlockNoFollow)? } catch { e => fail map_fs_err(e) }
-    let fd_st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat_fd(fd)? }
-    match fd_st_res {
-        .Ok(fst) => {
-            if fst.kind != .File {
-                std.sys.Fs.close_quiet(move fd)
-                fail if fst.kind == .Dir { ObjectStoreError.IsDir } else { ObjectStoreError.SymlinkNotAllowed }
-            }
-        }
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail map_fs_err(e)
-        }
-    }
-    fd
-}
-
-priv fn delete_file_nofollow(
-    base_dir: str,
-    rel_path: str,
-) needs { std.sys.Fs } fails { ObjectStoreError } {
-    let (parent_full, leaf) = resolve_parent_nofollow(base_dir, rel_path, false)?
-    let full = join_path(parent_full, leaf)
-    let st = try { std.sys.Fs.lstat(full)? } catch { e => fail map_fs_err(e) }
-    match st.kind {
-        .Symlink => fail .SymlinkNotAllowed,
-        .Dir => fail .IsDir,
-        .File => {}
-        _ => fail .SymlinkNotAllowed,
-    }
-    try { std.sys.Fs.remove(full)? } catch { e => fail map_fs_err(e) }
-}
-
-priv fn write_file_atomic_nofollow(
-    base_dir: str,
-    rel_path: str,
-    data: [u8],
-    create_only: bool = false,
-) needs { std.sys.Fs } fails { ObjectStoreError } {
-    let (parent_full, leaf) = resolve_parent_nofollow(base_dir, rel_path, true)?
-    let target = join_path(parent_full, leaf)
-
-    // Reject a pre-existing symlink or directory at target leaf.
-    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(target)? }
-    match st_res {
-        .Ok(st) => match st.kind {
-            .Symlink => fail .SymlinkNotAllowed,
-            .Dir => fail .IsDir,
-            .File => { if create_only { fail .PathAlreadyExists } }
-            _ => fail .SymlinkNotAllowed,
-        },
-        .Err(e) => {
-            if e.kind != .NotFound { fail map_fs_err(e) }
-        }
-    }
-
-    // A conditional writer must never retire another writer's temporary file.
-    let tmp_path = if create_only { "${target}.new.tmp" } else { "${target}.tmp" }
-    let tmp_st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(tmp_path)? }
-    match tmp_st_res {
-        .Ok(st) => match st.kind {
-            .Symlink => fail .SymlinkNotAllowed,
-            .Dir => fail .IsDir,
-            .File => {
-                if create_only { fail .PathAlreadyExists }
-                let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(tmp_path)? }
-                if rm_res is .Err(re) && re.kind != .NotFound {
-                    fail map_fs_err(re)
-                }
-            }
-            _ => fail .SymlinkNotAllowed,
-        },
-        .Err(e) => {
-            if e.kind != .NotFound { fail map_fs_err(e) }
-        }
-    }
-
-    // Use `CreateNew` (`O_CREAT | O_EXCL`) so a concurrent planted symlink can never be followed.
-    let fd = try {
-        std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)?
-    } catch {
-        e => {
-            if e.kind == .Exists {
-                let re_st: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(tmp_path)? }
-                if re_st is .Ok(rst) {
-                    if rst.kind == .Symlink { fail .SymlinkNotAllowed }
-                    if rst.kind == .Dir { fail .IsDir }
-                }
-                fail .PathAlreadyExists
-            }
-            fail map_fs_err(e)
-        }
-    }
-
-    if data.len > 0u64 {
-        let w_res: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, data)? }
-        if w_res is .Err(we) {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = try { std.sys.Fs.remove(tmp_path)? }
-            fail map_fs_err(we)
-        }
-    }
-    let s_res: Result<(), std.sys.IoError> = try { std.sys.Fs.sync(fd, .Stable)? }
-    if s_res is .Err(se) {
-        std.sys.Fs.close_quiet(move fd)
-        let _ = try { std.sys.Fs.remove(tmp_path)? }
-        fail map_fs_err(se)
-    }
-    std.sys.Fs.close_quiet(move fd)
-
-    if create_only {
-        // A hard link publishes all bytes at once and fails if a competing
-        // process already installed this name. Renaming would replace it.
-        let linked = try {
-            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(target))?
-        }
-        let removed = try { std.sys.Fs.remove(tmp_path)? }
-        if linked is .Err(e) { fail map_fs_err(e) }
-        if removed is .Err(e) { fail map_fs_err(e) }
-    } else {
-        try { std.sys.Fs.rename(tmp_path, target)? } catch {
-            e => {
-                let _ = try { std.sys.Fs.remove(tmp_path)? }
-                fail map_fs_err(e)
-            }
-        }
-    }
-    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_full))? } catch {
-        e => fail map_fs_err(e)
-    }
-}
-
-pub fn read_file_all_bounded_nofollow(
-    base_dir: str,
-    rel_path: str,
-    max_bytes: u64,
-) -> Vec<u8> needs { std.sys.Fs } fails { ObjectStoreError } {
-    let fd = open_file_nofollow(base_dir, rel_path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let sz = try { std.sys.Fs.size(fd)? } catch { e => fail map_fs_err(e) }
-    if sz > max_bytes { fail .ResponseTooLarge }
-    let out: Vec<u8> = Vec.with_capacity(sz)
-    let chunk = std.bytes.Bytes.with_capacity(stream_chunk_bytes)
-    let offset: u64 = 0u64
-    while offset < sz {
-        let want = std.num.min(stream_chunk_bytes, sz - offset)
-        chunk.clear()
-        let n = try { std.sys.Fs.read_at(fd, offset, want, mut chunk)? } catch { e => fail map_fs_err(e) }
-        if n == 0u64 { fail .UnexpectedEof }
-        out.push_bytes(chunk.view_of()[0u64..n])
-        offset = offset + n
-    }
-    out
-}
-
-priv fn walk_dir_recursive_nofollow(
-    dir_path: str,
-    rel_prefix: str,
-    filter_prefix: str,
-    mut out: Vec<str>,
-) needs { std.sys.Fs } fails { ObjectStoreError } {
-    let entries = try { std.sys.Fs.list(dir_path)? } catch { e => fail map_fs_err(e) }
-    for entry in entries {
-        if entry.name.ends_with(".tmp") { continue }
-        let full_rel = if rel_prefix.len() == 0u64 {
-            entry.name.clone()
-        } else {
-            "${rel_prefix}/${entry.name}"
-        }
-        let full_disk = join_path(dir_path, entry.name)
-        match entry.kind {
-            .Dir => {
-                // Double-check lstat to guarantee directory is not a symlink
-                let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(full_disk)? }
-                if st_res is .Ok(st) && st.kind == .Dir {
-                    walk_dir_recursive_nofollow(full_disk, full_rel, filter_prefix, mut out)?
-                }
-            }
-            .File => {
-                if filter_prefix.len() == 0u64 || full_rel.starts_with(filter_prefix) {
-                    out.push(move full_rel)
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-priv fn list_bucket_objects_nofollow(
-    base_dir: str,
-    bucket: str,
-    prefix: str,
-) -> Vec<str> needs { std.sys.Fs } fails { ObjectStoreError } {
-    let bucket_dir = ensure_dir_chain_nofollow(base_dir, bucket, false)?
-    let keys: Vec<str> = Vec.new()
-    walk_dir_recursive_nofollow(bucket_dir, "", prefix, mut keys)?
-    keys.sort_by { (a: str, b: str) -> Ordering => std.bytes.cmp(a, b) }
-    keys
-}
-
 // --- Local HTTP S3 Emulator (`LocalObjectStoreServer`) ---
 
 pub linear struct ServerStopHandle {
@@ -413,14 +133,15 @@ pub linear struct LocalObjectStoreServer {
     priv poller: std.sys.Poller,
     priv waker: std.sys.Waker,
     priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    priv dir_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv dir_lock: std.sync.Shared<std.sync.Mutex<std.os.DirFd>>,
 }
 
 pub fn LocalObjectStoreServer.start(
     root_path: str,
     listen_addr: str,
-) -> LocalObjectStoreServer needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { ObjectStoreError } {
-    try { std.sys.Fs.make_dir_all(root_path)? } catch { e => fail map_fs_err(e) }
+) -> LocalObjectStoreServer needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { ObjectStoreError } {
+    let pinned = open_root(root_path, true)?
+    errdefer close_dir(move pinned)
     let addr = try { zdb_server.net_util.parse_listen_address(listen_addr)? } catch { _ => fail ObjectStoreError.InvalidEndpoint }
     let listen_fd = try {
         std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
@@ -471,7 +192,7 @@ pub fn LocalObjectStoreServer.start(
         poller: move poller,
         waker: move waker,
         stop_flag: std.sync.Shared.new_atomic(false),
-        dir_lock: std.sync.Shared.new_mutex(0u64),
+        dir_lock: std.sync.Shared.new_mutex(move pinned),
     }
 }
 
@@ -491,7 +212,7 @@ pub fn LocalObjectStoreServer.request_stop(s: LocalObjectStoreServer) {
     s.waker.wake()
 }
 
-pub fn LocalObjectStoreServer.close(move s: LocalObjectStoreServer) needs { std.sys.Net, std.sys.Poll } {
+pub fn LocalObjectStoreServer.close(move s: LocalObjectStoreServer) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     s.request_stop()
     let LocalObjectStoreServer { root_path: _, bound_port: _, listen_fd, poller, waker, stop_flag, dir_lock } = move s
     let _ = try { std.sys.Poll.deregister_fd(mut poller, listen_fd.borrow())? }
@@ -499,7 +220,7 @@ pub fn LocalObjectStoreServer.close(move s: LocalObjectStoreServer) needs { std.
     waker.release()
     std.sys.Net.close_quiet(move listen_fd)
     std.sync.Shared.release_atomic(move stop_flag)
-    std.sync.Shared.release_mutex(move dir_lock)
+    release_root(move dir_lock)
 }
 
 priv fn format_etag_crc32(data: [u8]) -> str {
@@ -652,13 +373,12 @@ priv fn find_sub_pos(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
 
 priv fn handle_server_conn(
     move stream: std.os.Fd,
-    root_path: str,
     move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    move dir_lock: std.sync.Shared<std.sync.Mutex<u64>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    move dir_lock: std.sync.Shared<std.sync.Mutex<std.os.DirFd>>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     defer std.sys.Net.close_quiet(move stream)
     defer std.sync.Shared.release_atomic(move stop_flag)
-    defer std.sync.Shared.release_mutex(move dir_lock)
+    defer release_root(move dir_lock)
 
     let _ = try { std.sys.Net.set_nonblocking(stream, false)? }
     let raw_buf = std.bytes.Bytes.with_capacity(4096u64)
@@ -759,7 +479,7 @@ priv fn handle_server_conn(
         return
     }
 
-    let trimmed = req.path
+    let trimmed = zdb_server.archive.sigv4.percent_decode(req.path)
     let lead: u64 = 0u64
     while lead < trimmed.len() && trimmed.byte(lead) == '/' {
         lead = lead + 1u64
@@ -785,8 +505,8 @@ priv fn handle_server_conn(
 
     if obj_key.len() == 0u64 {
         if req.method == "HEAD" {
-            let exists_res: Result<bool, ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { _ =>
-                let r: Result<str, ObjectStoreError> = try { ensure_dir_chain_nofollow(root_path, bucket, false)? }
+            let exists_res: Result<bool, ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { root =>
+                let r: Result<(), ObjectStoreError> = try { check_bucket(root, bucket, false)? }
                 match r {
                     .Ok(_) => .Ok(true),
                     .Err(.NotFound) => .Ok(false),
@@ -801,8 +521,8 @@ priv fn handle_server_conn(
             return
         }
         if req.method == "PUT" {
-            let mk_res: Result<str, ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { _ =>
-                try { ensure_dir_chain_nofollow(root_path, bucket, true)? }
+            let mk_res: Result<(), ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { root =>
+                try { check_bucket(root, bucket, true)? }
             }
             if mk_res is .Err(_) {
                 write_server_http_resp(stream, 500u16, "text/plain", "Mkdir Failed", .None, false)
@@ -814,8 +534,8 @@ priv fn handle_server_conn(
         if req.method == "GET" {
             let raw_prefix = extract_server_query_param(req.query, "prefix") ?? ""
             let prefix = zdb_server.archive.sigv4.percent_decode(raw_prefix)
-            let list_res: Result<Vec<str>, ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { _ =>
-                try { list_bucket_objects_nofollow(root_path, bucket, prefix)? }
+            let list_res: Result<Vec<str>, ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { root =>
+                try { list_bucket_objects_nofollow(root, bucket, prefix)? }
             }
             match move list_res {
                 .Ok(keys) => {
@@ -838,8 +558,8 @@ priv fn handle_server_conn(
     let rel_path = "${bucket}/${obj_key}"
 
     if req.method == "PUT" {
-        let put_res: Result<(), ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { _ =>
-            try { write_file_atomic_nofollow(root_path, rel_path, body, req.create_only)? }
+        let put_res: Result<(), ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { root =>
+            try { write_file_atomic_nofollow(root, rel_path, body, req.create_only)? }
         }
         if put_res is .Err(.PathAlreadyExists) && req.create_only {
             write_server_http_resp(stream, 412u16, "text/plain", "PreconditionFailed", .None, false)
@@ -855,8 +575,8 @@ priv fn handle_server_conn(
     }
     if req.method == "GET" || req.method == "HEAD" {
         let is_head = req.method == "HEAD"
-        let get_res: Result<Vec<u8>, ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { _ =>
-            try { read_file_all_bounded_nofollow(root_path, rel_path, max_http_body_bytes)? }
+        let get_res: Result<Vec<u8>, ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { root =>
+            try { read_file_all_bounded_nofollow(root, rel_path, max_http_body_bytes)? }
         }
         match move get_res {
             .Ok(data) => {
@@ -869,8 +589,8 @@ priv fn handle_server_conn(
         return
     }
     if req.method == "DELETE" {
-        let del_res: Result<(), ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { _ =>
-            try { delete_file_nofollow(root_path, rel_path)? }
+        let del_res: Result<(), ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { root =>
+            try { delete_file_nofollow(root, rel_path)? }
         }
         match del_res {
             .Ok(()) => write_server_http_resp(stream, 204u16, "text/plain", "", .None, false),
@@ -882,16 +602,15 @@ priv fn handle_server_conn(
     write_server_http_resp(stream, 405u16, "text/plain", "Method Not Allowed", .None, false)
 }
 
-pub fn LocalObjectStoreServer.serve(mut s: LocalObjectStoreServer) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+pub fn LocalObjectStoreServer.serve(mut s: LocalObjectStoreServer) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
     let conn_ch = std.sync.Channel.unbounded<std.os.Fd>()
     defer std.sync.Channel.close_drain(move conn_ch) { move rem => std.sys.Net.close_quiet(move rem) }
 
-    let root_c = s.root_path.clone()
     let stop_h = s.stop_flag.share()
     defer std.sync.Shared.release_atomic(move stop_h)
     let lock_h = s.dir_lock.share()
-    defer std.sync.Shared.release_mutex(move lock_h)
+    defer release_root(move lock_h)
 
     scope {
         let tasks = Vec.new()
@@ -903,7 +622,7 @@ pub fn LocalObjectStoreServer.serve(mut s: LocalObjectStoreServer) needs { std.s
                         .Ok(cfd) => {
                             let st_w = stop_h.share()
                             let dl_w = lock_h.share()
-                            handle_server_conn(move cfd, root_c.clone(), move st_w, move dl_w)
+                            handle_server_conn(move cfd, move st_w, move dl_w)
                         }
                         .Err(_) => break,
                     }
@@ -1036,7 +755,12 @@ pub struct HttpConfig {
     pub max_body_bytes: u64 = default_max_response_body_bytes,
 }
 
-pub struct ObjectStoreClient {
+priv fn release_root(move root: std.sync.Shared<std.sync.Mutex<std.os.DirFd>>) needs { std.os.Libc } {
+    std.sync.Shared.release_mutex_with(move root) { move dir => close_dir(move dir) }
+}
+
+pub linear struct ObjectStoreClient {
+    priv pinned: std.sync.Shared<std.sync.Mutex<Option<std.os.DirFd>>>,
     pub mode: ObjectStoreMode,
     pub authorization: Option<str> = .None,
     pub sigv4_creds: Option<zdb_server.archive.sigv4.Credentials> = .None,
@@ -1046,8 +770,53 @@ pub struct ObjectStoreClient {
     pub max_body_bytes: u64 = default_max_response_body_bytes,
 }
 
+pub fn ObjectStoreClient.close(move c: ObjectStoreClient) needs { std.os.Libc } {
+    let ObjectStoreClient { pinned, mode: _, authorization: _, sigv4_creds: _, signing_key: _, io_timeout_ms: _, max_header_bytes: _, max_body_bytes: _ } = move c
+    std.sync.Shared.release_mutex_with(move pinned) { move slot =>
+        if move slot is .Some(dir) { close_dir(move dir) }
+    }
+}
+
+// The first operation binds the root for this client and all its duplicates.
+// Open an independent descriptor for each request so no listing cursor is shared.
+priv fn ObjectStoreClient.local_root(
+    c: ObjectStoreClient, root_path: str, create: bool,
+) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+    let result: Result<std.os.DirFd, ObjectStoreError> = std.sync.Shared.with_mutex(c.pinned) { mut slot =>
+        try {
+            if slot is .None {
+                let root = open_root(root_path, create)?
+                let old = std.mem.replace(mut slot, .Some(move root))
+                if move old is .Some(prev) { close_dir(move prev) }
+            }
+            if slot is .Some(dir) { reopen_dir(dir)? } else { fail ObjectStoreError.InputOutput }
+        }
+    }
+    match move result { .Ok(dir) => move dir, .Err(e) => fail e }
+}
+
+pub fn ObjectStoreClient.local_identity(
+    c: ObjectStoreClient,
+) -> std.sys.FileId needs { std.os.Libc } fails { ObjectStoreError } {
+    let .LocalDir { root_path, .. } = c.mode else { fail ObjectStoreError.InvalidEndpoint }
+    let root = c.local_root(root_path, false)?
+    defer close_dir(move root)
+    let st = try { root.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)? } catch { e => fail map_posix(e) }
+    std.sys.FileId { dev: std.sys.stat_dev(st), low: std.sys.stat_ino(st) }
+}
+
+priv fn ObjectStoreClient.bucket_dir(
+    c: ObjectStoreClient, root_path: str, bucket: str, create: bool,
+) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+    if !is_safe_path_segment(bucket) || bucket.contains("/") { fail .InvalidPath }
+    let root = c.local_root(root_path, create)?
+    defer close_dir(move root)
+    open_component(root, bucket, create)?
+}
+
 pub fn ObjectStoreClient.duplicate(c: ObjectStoreClient) -> ObjectStoreClient {
     ObjectStoreClient {
+        pinned: c.pinned.share(),
         mode: match c.mode {
             .Http { scheme, host, port, bucket } => .Http { scheme, host: host.clone(), port, bucket: bucket.clone() },
             .LocalDir { root_path, bucket } => .LocalDir { root_path: root_path.clone(), bucket: bucket.clone() },
@@ -1079,7 +848,7 @@ pub fn ObjectStoreClient.init_http_with_config(
     bucket: str,
     cfg: HttpConfig,
 ) -> ObjectStoreClient fails { ObjectStoreError } {
-    if !is_safe_path_segment(bucket) { fail .InvalidPath }
+    if !is_safe_path_segment(bucket) || bucket.contains("/") { fail .InvalidPath }
     let parsed = parse_endpoint_url(endpoint_url)?
 
     let auth: Option<str> = if cfg.authorization is .Some(raw_auth) {
@@ -1122,6 +891,7 @@ pub fn ObjectStoreClient.init_http_with_config(
     }
 
     ObjectStoreClient {
+        pinned: std.sync.Shared.new_mutex(.None),
         mode: .Http {
             scheme: parsed.scheme,
             host: parsed.host,
@@ -1139,6 +909,7 @@ pub fn ObjectStoreClient.init_http_with_config(
 
 pub fn ObjectStoreClient.init_local_dir(root_path: str, bucket: str) -> ObjectStoreClient {
     ObjectStoreClient {
+        pinned: std.sync.Shared.new_mutex(.None),
         mode: .LocalDir {
             root_path: root_path.clone(),
             bucket: bucket.clone(),
@@ -1186,7 +957,7 @@ pub fn ObjectStoreClient.set_sigv4_credentials(
 
 pub fn ObjectStoreClient.ensure_bucket(
     c: ObjectStoreClient,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     match c.mode {
         .Http { bucket, .. } => {
             let path = "/${bucket}"
@@ -1199,8 +970,7 @@ pub fn ObjectStoreClient.ensure_bucket(
             if put_meta.status >= 400u16 { fail .HttpError }
         }
         .LocalDir { root_path, bucket } => {
-            try { std.sys.Fs.make_dir_all(root_path)? } catch { e => fail map_fs_err(e) }
-            let _ = ensure_dir_chain_nofollow(root_path, bucket, true)?
+            close_dir(c.bucket_dir(root_path, bucket, true)?)
         }
     }
 }
@@ -1209,7 +979,7 @@ pub fn ObjectStoreClient.put_object(
     c: ObjectStoreClient,
     key: str,
     data: [u8],
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     c.store_object(key, data, false)?
 }
 
@@ -1217,7 +987,7 @@ pub fn ObjectStoreClient.create_object(
     c: ObjectStoreClient,
     key: str,
     data: [u8],
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     c.store_object(key, data, true)?
 }
 
@@ -1226,7 +996,7 @@ priv fn ObjectStoreClient.store_object(
     key: str,
     data: [u8],
     create_only: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     if !is_safe_relative_path(key) { fail .InvalidPath }
     match c.mode {
         .Http { bucket, .. } => {
@@ -1236,8 +1006,8 @@ priv fn ObjectStoreClient.store_object(
             if meta.status < 200u16 || meta.status >= 300u16 { fail .HttpError }
         }
         .LocalDir { root_path, bucket } => {
-            try { std.sys.Fs.make_dir_all(root_path)? } catch { e => fail map_fs_err(e) }
-            let bdir = ensure_dir_chain_nofollow(root_path, bucket, true)?
+            let bdir = c.bucket_dir(root_path, bucket, true)?
+            defer close_dir(move bdir)
             write_file_atomic_nofollow(bdir, key, data, create_only)?
         }
     }
@@ -1246,7 +1016,7 @@ priv fn ObjectStoreClient.store_object(
 pub fn ObjectStoreClient.get_object(
     c: ObjectStoreClient,
     key: str,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) -> Vec<u8> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     c.get_object_with_limit(key, c.max_body_bytes)?
 }
 
@@ -1254,7 +1024,7 @@ pub fn ObjectStoreClient.get_object_with_limit(
     c: ObjectStoreClient,
     key: str,
     max_bytes: u64,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) -> Vec<u8> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     if !is_safe_relative_path(key) { fail .InvalidPath }
     let effective_limit = std.num.min(max_bytes, c.max_body_bytes)
     match c.mode {
@@ -1266,20 +1036,22 @@ pub fn ObjectStoreClient.get_object_with_limit(
             body
         }
         .LocalDir { root_path, bucket } => {
-            let bdir = ensure_dir_chain_nofollow(root_path, bucket, false)?
+            let bdir = c.bucket_dir(root_path, bucket, false)?
+            defer close_dir(move bdir)
             read_file_all_bounded_nofollow(bdir, key, effective_limit)?
         }
     }
 }
 
-/// Streams an object directly into `dest_fd` using a bounded 16 KiB buffer while computing
-/// SHA-256 on the fly and strictly enforcing `max_bytes`.
+/// Streams an object into `dest_fd`. Local reads use 16 KiB chunks. HTTP may buffer
+/// a whole encoded chunk, up to the response limit. The reader computes
+/// SHA-256 as bytes arrive and enforces `max_bytes`.
 pub fn ObjectStoreClient.get_object_to_file(
     c: ObjectStoreClient,
     key: str,
     dest_fd: std.os.Fd,
     max_bytes: u64,
-) -> StreamDownloadResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) -> StreamDownloadResult needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     if !is_safe_relative_path(key) { fail .InvalidPath }
     let effective_limit = std.num.min(max_bytes, c.max_body_bytes)
     match c.mode {
@@ -1291,7 +1063,8 @@ pub fn ObjectStoreClient.get_object_to_file(
             res
         }
         .LocalDir { root_path, bucket } => {
-            let bdir = ensure_dir_chain_nofollow(root_path, bucket, false)?
+            let bdir = c.bucket_dir(root_path, bucket, false)?
+            defer close_dir(move bdir)
             let src = open_file_nofollow(bdir, key)?
             defer std.sys.Fs.close_quiet(move src)
             let sz = try { std.sys.Fs.size(src)? } catch { e => fail map_fs_err(e) }
@@ -1320,7 +1093,7 @@ pub fn ObjectStoreClient.get_object_to_file(
 pub fn ObjectStoreClient.head_object(
     c: ObjectStoreClient,
     key: str,
-) -> Option<u64> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) -> Option<u64> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     if !is_safe_relative_path(key) { fail .InvalidPath }
     match c.mode {
         .Http { bucket, .. } => {
@@ -1331,12 +1104,13 @@ pub fn ObjectStoreClient.head_object(
             .Some(meta.content_length)
         }
         .LocalDir { root_path, bucket } => {
-            let bdir_res: Result<str, ObjectStoreError> = try { ensure_dir_chain_nofollow(root_path, bucket, false)? }
-            let bdir = match bdir_res {
-                .Ok(d) => d,
+            let bdir_res: Result<std.os.DirFd, ObjectStoreError> = try { c.bucket_dir(root_path, bucket, false)? }
+            let bdir = match move bdir_res {
+                .Ok(d) => move d,
                 .Err(.NotFound) => return .None,
                 .Err(e) => fail e,
             }
+            defer close_dir(move bdir)
             let fd_res: Result<std.os.Fd, ObjectStoreError> = try { open_file_nofollow(bdir, key)? }
             match move fd_res {
                 .Ok(fd) => {
@@ -1354,7 +1128,7 @@ pub fn ObjectStoreClient.head_object(
 pub fn ObjectStoreClient.delete_object(
     c: ObjectStoreClient,
     key: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     if !is_safe_relative_path(key) { fail .InvalidPath }
     match c.mode {
         .Http { bucket, .. } => {
@@ -1364,7 +1138,8 @@ pub fn ObjectStoreClient.delete_object(
             if meta.status >= 400u16 { fail .HttpError }
         }
         .LocalDir { root_path, bucket } => {
-            let bdir = ensure_dir_chain_nofollow(root_path, bucket, false)?
+            let bdir = c.bucket_dir(root_path, bucket, false)?
+            defer close_dir(move bdir)
             delete_file_nofollow(bdir, key)?
         }
     }
@@ -1373,17 +1148,13 @@ pub fn ObjectStoreClient.delete_object(
 pub fn ObjectStoreClient.list_objects(
     c: ObjectStoreClient,
     prefix: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     if !is_safe_header_value(prefix) { fail .InvalidPath }
     match c.mode {
         .Http { bucket, .. } => {
             let path = "/${bucket}"
-            let query = if c.sigv4_creds is .Some(_) {
-                let enc_p = zdb_server.archive.sigv4.uri_encode(prefix, true)
-                "list-type=2&prefix=${enc_p}"
-            } else {
-                "list-type=2&prefix=${prefix}"
-            }
+            let enc_p = zdb_server.archive.sigv4.uri_encode(prefix, true)
+            let query = "list-type=2&prefix=${enc_p}"
             let (meta, body) = c.execute_http_memory("GET", path, .Some(query), "", c.max_body_bytes)?
             if meta.status == 404u16 { return Vec.new() }
             if meta.status >= 400u16 { fail .HttpError }
@@ -1392,7 +1163,9 @@ pub fn ObjectStoreClient.list_objects(
         }
         .LocalDir { root_path, bucket } => {
             try {
-                list_bucket_objects_nofollow(root_path.clone(), bucket.clone(), prefix.clone())?
+                let root = c.local_root(root_path, false)?
+                defer close_dir(move root)
+                list_bucket_objects_nofollow(root, bucket, prefix)?
             } catch {
                 ObjectStoreError.NotFound => Vec.new(),
                 e => fail e,
@@ -1649,9 +1422,10 @@ priv fn ObjectStoreClient.build_http_req(
         .LocalDir { .. } => (false, "", 80u16),
     }
     let host_hdr = zdb_server.archive.sigv4.format_host_header(host, port, is_https)
+    let encoded_path = zdb_server.archive.sigv4.canonical_uri(path)
     let target = match query {
-        .Some(q) => "${path}?${q}",
-        .None => path.clone(),
+        .Some(q) => "${encoded_path}?${q}",
+        .None => encoded_path,
     }
 
     let req = std.bytes.Bytes.with_capacity(512u64 + req_body.len)
@@ -2311,7 +2085,7 @@ priv fn execute_https_tls_core(
 // --- Unit Tests ---
 
 test "resolve_connect_address and local_dir list_objects FD cleanup" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2331,6 +2105,7 @@ test "resolve_connect_address and local_dir list_objects FD cleanup" {
         defer { let _ = try { std.sys.Fs.remove_tree(root_path)? } }
 
         let client = ObjectStoreClient.init_local_dir(root_path, "bkt")
+        defer client.close()
         client.ensure_bucket()?
         client.put_object("a/b.txt", "hi")?
         let items = client.list_objects("a/")?
@@ -2375,7 +2150,7 @@ test "parse_endpoint_url preserves scheme, default ports (443/80), and rejects u
 }
 
 test "https:// endpoint fails TLS against plaintext TCP peer and never transmits plaintext HTTP" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2432,6 +2207,7 @@ test "https:// endpoint fails TLS against plaintext TCP peer and never transmits
             defer std.tasks.Task.join_ok(move t)
 
             let client = ObjectStoreClient.init_http("https://127.0.0.1:${port}", "zdb-backups")?
+            defer client.close()
             let put_res: Result<(), ObjectStoreError> = try {
                 client.put_object("secret/sst_00000001.sst", "TOP-SECRET-DB-BYTES")?
             }
@@ -2445,7 +2221,7 @@ test "https:// endpoint fails TLS against plaintext TCP peer and never transmits
 }
 
 test "ObjectStoreClient sends configured Authorization bearer header" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2499,6 +2275,7 @@ test "ObjectStoreClient sends configured Authorization bearer header" {
                 "bkt",
                 HttpConfig { bearer_token: .Some("archive-tok-123") },
             )?
+            defer client.close()
             let body = client.get_object("k.bin")?
             assert std.bytes.eq(body.view_of(), "ok")
             let bad_res: Result<(), ObjectStoreError> = try { client.set_bearer_token("bad\r\ninjected")? }
@@ -2509,7 +2286,7 @@ test "ObjectStoreClient sends configured Authorization bearer header" {
 }
 
 test "oversized Content-Length, endless chunked response, oversized headers, and stalled peer are rejected" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2541,6 +2318,7 @@ test "oversized Content-Length, endless chunked response, oversized headers, and
                     "bkt",
                     HttpConfig { max_body_bytes: 1024u64, io_timeout_ms: 2000u32 },
                 )?
+                defer client.close()
                 let res: Result<Vec<u8>, ObjectStoreError> = try { client.get_object("huge.bin")? }
                 assert res is .Err(.ResponseTooLarge)
             }
@@ -2576,6 +2354,7 @@ test "oversized Content-Length, endless chunked response, oversized headers, and
                     "bkt",
                     HttpConfig { max_body_bytes: 2048u64, io_timeout_ms: 2000u32 },
                 )?
+                defer client.close()
                 let res: Result<Vec<u8>, ObjectStoreError> = try { client.get_object("endless.bin")? }
                 assert res is .Err(.ResponseTooLarge)
             }
@@ -2611,6 +2390,7 @@ test "oversized Content-Length, endless chunked response, oversized headers, and
                     "bkt",
                     HttpConfig { max_header_bytes: 1024u64, io_timeout_ms: 2000u32 },
                 )?
+                defer client.close()
                 let res: Result<Vec<u8>, ObjectStoreError> = try { client.get_object("big_hdr.bin")? }
                 assert res is .Err(.HeadersTooLarge)
             }
@@ -2641,6 +2421,7 @@ test "oversized Content-Length, endless chunked response, oversized headers, and
                     "bkt",
                     HttpConfig { io_timeout_ms: 150u32 },
                 )?
+                defer client.close()
                 let res: Result<Vec<u8>, ObjectStoreError> = try { client.get_object("stalled.bin")? }
                 let _ = stop_ch.send(1u8)
                 assert res is .Err(.RequestTimedOut)
@@ -2650,7 +2431,7 @@ test "oversized Content-Length, endless chunked response, oversized headers, and
 }
 
 test "ensure_bucket does NOT fall back to PUT on 401/403/500 and only creates bucket on HEAD 404" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2696,6 +2477,7 @@ test "ensure_bucket does NOT fall back to PUT on 401/403/500 and only creates bu
                 defer std.tasks.Task.join_ok(move t)
 
                 let client = ObjectStoreClient.init_http("http://127.0.0.1:${port}", "auth-bkt")?
+                defer client.close()
                 let res: Result<(), ObjectStoreError> = try { client.ensure_bucket()? }
                 assert res is .Err(.HttpError)
             }
@@ -2738,6 +2520,7 @@ test "ensure_bucket does NOT fall back to PUT on 401/403/500 and only creates bu
             }
 
             let client = ObjectStoreClient.init_http(endpoint, "f25-bucket")?
+            defer client.close()
             client.ensure_bucket()?
             client.ensure_bucket()?
             client.create_object("ok.txt", "hello")?
@@ -2749,7 +2532,7 @@ test "ensure_bucket does NOT fall back to PUT on 401/403/500 and only creates bu
 }
 
 test "ObjectStoreClient signs PUT/GET/HEAD/DELETE requests with AWS SigV4 (precedence over static bearer)" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2838,6 +2621,7 @@ test "ObjectStoreClient signs PUT/GET/HEAD/DELETE requests with AWS SigV4 (prece
                     }),
                 },
             )?
+            defer client.close()
 
             client.put_object("backups/s1/MANIFEST", "hello-sigv4")?
             let hlen = client.head_object("backups/s1/MANIFEST")?
@@ -2854,7 +2638,7 @@ test "ObjectStoreClient signs PUT/GET/HEAD/DELETE requests with AWS SigV4 (prece
 }
 
 test "local_dir archive containment rejects planted .tmp symlinks, target symlinks, and symlinked subdirectories (CWE-61)" {
-    provide {
+    provide { std.os.Libc,
         std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Dns.Live,
@@ -2875,24 +2659,26 @@ test "local_dir archive containment rejects planted .tmp symlinks, target symlin
 
         let archive_root = "${base}/archive"
         let client = ObjectStoreClient.init_local_dir(archive_root, "zdb-bkt")
+        defer client.close()
         client.ensure_bucket()?
         let bkt_path = "${archive_root}/zdb-bkt"
         client.create_object("committed", "one")?
         assert (try { client.create_object("committed", "two")? }) is .Err(.PathAlreadyExists)
         assert std.bytes.eq(client.get_object("committed")?.view_of(), "one")
         std.sys.Fs.write_atomic("${bkt_path}/busy.new.tmp", "pending")?
-        assert (try { client.create_object("busy", "lost")? }) is .Err(.PathAlreadyExists)
+        client.create_object("busy", "published")?
         assert std.bytes.eq(client.get_object("busy.new.tmp")?.view_of(), "pending")
-        assert client.head_object("busy")? is .None
+        assert std.bytes.eq(client.get_object("busy")?.view_of(), "published")
+        client.delete_object("busy")?
         client.delete_object("busy.new.tmp")?
         client.delete_object("committed")?
 
-        // 1. Plant a symlink at `<key>.tmp` pointing to external sentinel -> put_object MUST fail closed!
+        // A stale temporary name is never opened or removed by later requests.
         std.sys.Fs.symlink(sentinel, "${bkt_path}/victim.bin.tmp")?
         let r1: Result<(), ObjectStoreError> = try { client.put_object("victim.bin", "OVERWRITTEN")? }
         assert r1 is .Err(.SymlinkNotAllowed)
-        let r1g: Result<Vec<u8>, ObjectStoreError> = try { client.get_object("victim.bin")? }
-        assert r1g is .Err(.NotFound)
+        assert std.sys.Fs.lstat("${bkt_path}/victim.bin.tmp")?.kind == .Symlink
+        assert (try { client.get_object("victim.bin")? }) is .Err(.NotFound)
 
         // 2. Plant a symlink directly at `<key>` -> put/get/head/delete/get_to_file MUST fail closed!
         std.sys.Fs.symlink(sentinel, "${bkt_path}/linked.bin")?
@@ -2935,7 +2721,7 @@ test "local_dir archive containment rejects planted .tmp symlinks, target symlin
         assert listed[0u64] == "safe/ok.bin"
 
         // 5. Verify external sentinel file remains 100% intact
-        let sentinel_bytes = read_file_all_bounded_nofollow(outside, "sentinel.txt", 1024u64)?
+        let sentinel_bytes = std.sys.Fs.read(sentinel)?
         assert std.bytes.eq(sentinel_bytes.view_of(), "UNTOUCHED-SENTINEL")
     }
 }
@@ -2964,5 +2750,46 @@ test "response limits cover final TLS records for memory, file and digest" {
         let expected = std.crypto.Sha256.new()
         expected.update("abcde")
         assert hash.finish() == expected.finish()
+    }
+}
+
+test "local archive pins root identity through relocation and refuses linked root components" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("hf-root-")?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/root"
+        let saved = "${tmp.path()}/saved"
+        let alias = "${tmp.path()}/alias"
+        let local = ObjectStoreClient.init_local_dir(root, "one")
+        defer local.close()
+        local.ensure_bucket()?
+        let id = local.local_identity()?
+        let copy = local.duplicate()
+        defer copy.close()
+        local.create_object("x/item", "first")?
+        std.sys.Fs.rename(root, saved)?
+        std.sys.Fs.create_dir(root)?
+        assert local.local_identity()? == id
+        assert copy.local_identity()? == id
+        assert std.bytes.eq(copy.get_object("x/item")?.view_of(), "first")
+        copy.put_object("x/item", "second")?
+        assert std.bytes.eq(local.get_object("x/item")?.view_of(), "second")
+        assert local.list_objects("x/")?.len() == 1u64
+        assert local.list_objects("x/")?.len() == 1u64
+        local.delete_object("x/item")?
+        assert copy.head_object("x/item")? is .None
+        assert std.sys.Fs.list(root)?.len() == 0u64
+        std.sys.Fs.symlink(root, alias)?
+        for path in [alias.clone(), "${alias}/sub"] {
+            let linked = ObjectStoreClient.init_local_dir(path, "two")
+            defer linked.close()
+            assert (try { linked.ensure_bucket()? }) is .Err(.SymlinkNotAllowed)
+            assert (try { linked.put_object("b", "x")? }) is .Err(.SymlinkNotAllowed)
+            match move try { LocalObjectStoreServer.start(path, "127.0.0.1:0")? } {
+                .Ok(server) => { server.close(); assert false }
+                .Err(e) => assert e == .SymlinkNotAllowed,
+            }
+        }
+        assert std.sys.Fs.list(root)?.len() == 0u64
     }
 }

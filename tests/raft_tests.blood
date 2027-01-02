@@ -1931,7 +1931,7 @@ priv fn close_node_ch(move ch: std.sync.Channel<(zdb_server.core_rpc.CoreNode, z
 }
 
 test "raft: follower fails closed on sync_pull_req and subscribe_req without stale ACL reads" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let p0 = probe_ephemeral_port()?
         let p1 = probe_ephemeral_port()?
         let p2 = probe_ephemeral_port()?

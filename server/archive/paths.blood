@@ -1,7 +1,7 @@
 namespace zdb_server.archive.paths
 
 @derive(Eq, Show)
-pub enum PathError { Invalid }
+pub enum PathError { Invalid, Linked }
 
 pub fn invalid(raw: str) -> bool {
     if raw.len() == 0u64 || raw.contains("\0") || raw.contains("\\") { return true }
@@ -33,7 +33,7 @@ priv fn directory_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } f
     fail .Invalid
 }
 
-pub fn strictly_inside(child: str, root: str) -> bool {
+priv fn lexical_child(child: str, root: str) -> bool {
     if root == "/" { return child.len() > 1u64 && child.starts_with("/") }
     child.len() > root.len() && child.starts_with(root) && child.byte(root.len()) == '/'
 }
@@ -41,7 +41,7 @@ pub fn strictly_inside(child: str, root: str) -> bool {
 /// Canonical spellings may still differ on case-insensitive volumes or
 /// through bind mounts. Compare the identity of each existing ancestor.
 priv fn contains(root: str, child: str) -> bool needs { std.sys.Fs } fails { PathError } {
-    if child == root || strictly_inside(child, root) { return true }
+    if child == root || lexical_child(child, root) { return true }
     let root_id = directory_id(root)? ?? { return false }
     let probe = child.clone()
     loop {
@@ -55,11 +55,29 @@ pub fn overlap(a: str, b: str) -> bool needs { std.sys.Fs } fails { PathError } 
     contains(a, b)? || contains(b, a)?
 }
 
-pub fn destination(raw: str) -> str needs { std.sys.Fs } fails { PathError } {
+// Resolve the existing ancestors under the publication root. A spelling
+// that resolves to the root itself is not a separate restore destination.
+pub fn strictly_inside(child: str, root: str) -> bool needs { std.sys.Fs } fails { PathError } {
+    if !child.starts_with("/") || !root.starts_with("/") || child == "/" { return false }
+    let parent_id = directory_id(root)? ?? { fail .Invalid }
+    if directory_id(child)? == .Some(parent_id) { return false }
+    let probe = zdb_core.io.storage_io.directory_parent(child)
+    loop {
+        if directory_id(probe)? == .Some(parent_id) { return true }
+        if probe == "/" { return false }
+        probe = zdb_core.io.storage_io.directory_parent(probe)
+    }
+}
+
+pub fn destination(raw: str) -> str needs { std.os.Libc, std.sys.Fs } fails { PathError } {
     if invalid(raw) { fail .Invalid }
     let clean = raw.clone()
     while clean.len() > 1u64 && clean.ends_with("/") { clean = clean[0u64..clean.len() - 1u64].clone() }
     if clean == "/" || clean == "." || clean.ends_with("/.") { fail .Invalid }
+    try { zdb_server.archive.local_object_store.check_directory_prefix(clean)? } catch {
+        zdb_server.archive.local_object_store.ObjectStoreError.SymlinkNotAllowed => fail .Linked,
+        _ => fail .Invalid,
+    }
     let leaf = try { std.sys.Fs.lstat(clean)? }
     match leaf {
         .Ok(st) => if st.kind != .Dir { fail .Invalid },
@@ -68,4 +86,23 @@ pub fn destination(raw: str) -> str needs { std.sys.Fs } fails { PathError } {
     let resolved = canonical(clean, false)?
     if contains(resolved, canonical(".", true)?)? { fail .Invalid }
     resolved
+}
+
+test "restore confines absent leaves to the resolved owner and refuses linked ancestors" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hf-restore-owner-")?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/restore"
+        let other = "${tmp.path()}/restore-other"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir(other)?
+        let base = canonical(root, true)?
+        let missing = destination("${root}/new/node")?
+        assert strictly_inside(missing, base)?
+        assert !strictly_inside(base, base)?
+        assert !strictly_inside(destination("${other}/new")?, base)?
+        std.sys.Fs.symlink(other, "${root}/alias")?
+        assert (try { destination("${root}/alias/leaf")? }) is .Err(.Linked)
+        assert !std.sys.Fs.exists("${other}/leaf")?
+    }
 }

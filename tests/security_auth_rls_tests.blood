@@ -597,7 +597,7 @@ test "security: Multi-Raft transaction preauthorization enforces sequential stag
 }
 
 test "security: sync_pull requires canList, unsubscribe enforces auth/ownership, explain redacts non-admin, and OCC authorizes read_set before conflict" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_sec_rls_auth_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()

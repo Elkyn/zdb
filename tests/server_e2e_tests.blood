@@ -251,7 +251,7 @@ test "MetricsRegistry HDR histogram percentiles and Prometheus/JSON rendering" {
 // ============================================================================
 
 test "Localhost HTTP + RFC 6455 Binary WebSocket server end-to-end" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t3_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = "${tmp.path()}/srv_data"
@@ -463,7 +463,7 @@ test "Localhost HTTP + RFC 6455 Binary WebSocket server end-to-end" {
 // ============================================================================
 
 test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup/restore database_epoch bump" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t4_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -757,6 +757,7 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
 
                     // Restore into restored_data_dir
                     let obj_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_http(archive_ep, "zdb-backups")?
+                    defer obj_client.close()
                     let meta = obj_client.get_object("backups/e2e-snap-1/backup_meta.bin")?
                     let desc = zdb_server.archive.backup_restore.decode_backup_meta(
                         meta.view_of(), .None, zdb_server.archive.backup_restore.default_max_total_backup_bytes,
@@ -829,7 +830,7 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
 // ============================================================================
 
 test "Gateway & Core enforce admin privileges on admin_index_req and admin_backup_req" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t5_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -997,7 +998,7 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
 // ============================================================================
 
 test "GatewayServer loads JWKS from file:// jwks_url and enforces backpressure FORCE_RESYNC" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t6_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -1170,7 +1171,7 @@ test "GatewayServer loads JWKS from file:// jwks_url and enforces backpressure F
 // ============================================================================
 
 test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core reloads persisted index catalog" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t7_")?
         defer { let _ = try { tmp.close()? } }
         let data_dir = "${tmp.path()}/core_restart_db"
@@ -1425,7 +1426,7 @@ test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core r
 // ============================================================================
 
 test "3-node TCP Raft Core cluster + Gateway transparent leader failover with zero lost writes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t8_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -1872,7 +1873,7 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
 // ============================================================================
 
 test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/Memberships via Gateway & failover" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t9_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -2194,7 +2195,7 @@ test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/M
 // ============================================================================
 
 test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-downtime secret rotation" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t10_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -2542,7 +2543,7 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
 // ============================================================================
 
 test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partition routing & failover" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t11_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -2916,7 +2917,7 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
 // ============================================================================
 
 test "Dynamic boundaries persist across restart + /studio + /admin/schema + /admin/mutate + /admin/query" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_e2e_t12_")?
         defer { let _ = try { tmp.close()? } }
         let data_dir = "${tmp.path()}/studio_db"

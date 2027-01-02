@@ -507,7 +507,7 @@ priv fn write_json_u64_field(mut out: std.bytes.Bytes, key: str, val: u64, comma
 
 pub fn run_restore_subcommand(
     args: [str],
-) -> i32 needs {
+) -> i32 needs { std.os.Libc,
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -565,6 +565,7 @@ pub fn run_restore_subcommand(
             } catch {
                 e => fail .ObjectStoreFailed(e)
             }
+            defer client.close()
             try {
                 zdb_server.archive.backup_restore.BackupManager.restore_from_store_pitr_for_node(
                     client,

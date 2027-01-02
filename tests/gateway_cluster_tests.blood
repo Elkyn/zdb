@@ -73,7 +73,7 @@ test "cluster: non-loopback cluster listeners reject empty or short cluster_secr
     zdb_server.cluster_crypto.validate_cluster_secret_for_address("localhost:9090", "")?
     zdb_server.cluster_crypto.validate_cluster_secret_for_address("[::1]:9090", "")?
 
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_gw_rpc_sec_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -105,7 +105,7 @@ test "cluster: non-loopback cluster listeners reject empty or short cluster_secr
 // ============================================================================
 
 test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforces WS auth" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_gw_2core_")?
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
@@ -383,7 +383,7 @@ test "gateway: role-bound SecureChannel, Core JWT verification, Raft snapshot ca
     assert rsep_err is .Err(.InsecureClusterSecret)
     zdb_server.cluster_crypto.validate_role_separated_secrets("0.0.0.0:9100", distinct_32b, shared_32b)?
 
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         // 2. Role-bound SecureChannel
         let sa0 = zdb_server.net_util.parse_listen_address("127.0.0.1:0")?
         let lfd = std.sys.Net.listen(sa0, std.sys.ListenOptions { reuse_addr: true, backlog: 8i32 })?
@@ -579,7 +579,7 @@ test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS
     } catch { e => .Err(e) }
     assert p_fg is .Err(.InvalidFrame)
 
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_gw_p2_sec_")?
         defer { let _ = try { tmp.close()? } }
         let core_dir = tmp.path()
@@ -723,7 +723,7 @@ test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS
 // ============================================================================
 
 test "gateway parity: HTTP keep-alive, strict Studio CSP/assets, metrics/admin auth, and WS RFC 6455 framing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_gw_parity_")?
         defer { let _ = try { tmp.close()? } }
         let core_dir = tmp.path()
@@ -874,7 +874,7 @@ test "gateway parity: HTTP keep-alive, strict Studio CSP/assets, metrics/admin a
 // ============================================================================
 
 test "gateway: percent-decoded DELETE /admin/schema/rules?collection=... and https/allowed_origins parity" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_gw_schema_orig_")?
         defer { let _ = try { tmp.close()? } }
         let data_path = tmp.path()
@@ -995,7 +995,7 @@ test "gateway: fails closed on symmetric HS256 secret without --unsafe-gateway-h
 // ============================================================================
 
 test "gateway: per-principal virtual connection isolation prevents one user's queue overflow from discarding another user's realtime updates" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_gw_iso_core_")?
         defer { let _ = try { tmp.close()? } }
         let dir = tmp.path()

@@ -134,7 +134,7 @@ priv fn get_cb_args(env: u64, cbinfo: u64, max_args: u64) -> Option<(u64, Vec<u6
     .Some((argc_c.to_u64(), move argv))
 }
 
-priv fn read_utf8_string(env: u64, val: u64) -> Option<str> needs { Napi } {
+priv fn read_utf8_string(env: u64, val: u64, limit: u64) -> Option<str> needs { Napi } {
     let vt: i32 = 0i32
     if Napi.napi_typeof(env, val, mut vt) != NAPI_OK || vt != NAPI_STRING {
         return .None
@@ -144,6 +144,7 @@ priv fn read_utf8_string(env: u64, val: u64) -> Option<str> needs { Napi } {
         return .None
     }
     let need_len = len_c.to_u64()
+    if need_len > limit { return .None }
     if need_len == 0u64 {
         return .Some("")
     }
@@ -158,14 +159,14 @@ priv fn read_utf8_string(env: u64, val: u64) -> Option<str> needs { Napi } {
         return .None
     }
     let copied = copied_c.to_u64()
-    let trim_len = if copied <= need_len { copied } else { need_len }
+    if copied != need_len { return .None }
     let s_res: Option<str> = try {
-        std.bytes.to_str(buf.view_of()[0u64..trim_len])?
+        std.bytes.to_str(buf.view_of()[0u64..copied])?
     }
     s_res
 }
 
-priv fn read_buffer_bytes(env: u64, val: u64) -> Option<Vec<u8>> needs { std.Unsafe, Napi } {
+priv fn read_buffer_bytes(env: u64, val: u64, limit: u64) -> Option<Vec<u8>> needs { std.Unsafe, Napi } {
     let is_buf: bool = false
     if Napi.napi_is_buffer(env, val, mut is_buf) != NAPI_OK || !is_buf {
         return .None
@@ -176,7 +177,8 @@ priv fn read_buffer_bytes(env: u64, val: u64) -> Option<Vec<u8>> needs { std.Uns
         return .None
     }
     let n = len_c.to_u64()
-    if n == 0u64 || data_addr == 0u64 {
+    if n > limit || (n > 0u64 && data_addr == 0u64) { return .None }
+    if n == 0u64 {
         return .Some(Vec.new())
     }
     let p = std.ffi.Ptr.from_raw<u8>(data_addr)
@@ -247,7 +249,7 @@ priv fn read_optional_auth_arg(env: u64, val: u64) -> Option<Option<Vec<u8>>> ne
         return .Some(.None)
     }
     if vt == NAPI_STRING {
-        match read_utf8_string(env, val) {
+        match read_utf8_string(env, val, zdb_cabi.max_option_bytes) {
             .Some(s) => {
                 let raw = std.bytes.of_str(s)
                 let v: Vec<u8> = Vec.with_capacity(raw.len())
@@ -262,7 +264,7 @@ priv fn read_optional_auth_arg(env: u64, val: u64) -> Option<Option<Vec<u8>>> ne
     if vt == NAPI_OBJECT {
         let is_buf: bool = false
         if Napi.napi_is_buffer(env, val, mut is_buf) == NAPI_OK && is_buf {
-            match read_buffer_bytes(env, val) {
+            match read_buffer_bytes(env, val, zdb_cabi.max_option_bytes) {
                 .Some(b) => return .Some(.Some(move b)),
                 .None => return .None,
             }
@@ -328,7 +330,7 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
         if argc < 1u64 {
             return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"open(dataDir, configJson?) requires dataDir")
         }
-        let data_dir = match read_utf8_string(env, argv[0]) {
+        let data_dir = match read_utf8_string(env, argv[0], zdb_cabi.max_option_bytes) {
             .Some(s) => s,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"dataDir must be a UTF-8 string"),
         }
@@ -338,7 +340,7 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
                 return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"configJson must be a UTF-8 JSON string, null or undefined")
             }
             if vt == NAPI_STRING {
-                match read_utf8_string(env, argv[1]) {
+                match read_utf8_string(env, argv[1], zdb_cabi.max_option_bytes) {
                     .Some(s) => .Some(s),
                     .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"configJson must be a UTF-8 string"),
                 }
@@ -446,15 +448,15 @@ pub fn zdb_napi_mutate(env: u64, cbinfo: u64) -> u64 {
             .Some(tok) => tok,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
-        let req = match read_buffer_bytes(env, argv[1]) {
+        let req = match read_buffer_bytes(env, argv[1], zdb_cabi.max_wire_bytes) {
             .Some(b) => b,
-            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer"),
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer up to 16 MiB"),
         }
         let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
             match read_optional_auth_arg(env, argv[2]) {
                 .Some(.Some(v)) => (true, move v),
                 .Some(.None) => (false, Vec.new()),
-                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer"),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer up to 64 KiB"),
             }
         } else {
             (false, Vec.new())
@@ -492,15 +494,15 @@ pub fn zdb_napi_query(env: u64, cbinfo: u64) -> u64 {
             .Some(tok) => tok,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
-        let req = match read_buffer_bytes(env, argv[1]) {
+        let req = match read_buffer_bytes(env, argv[1], zdb_cabi.max_wire_bytes) {
             .Some(b) => b,
-            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer"),
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer up to 16 MiB"),
         }
         let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
             match read_optional_auth_arg(env, argv[2]) {
                 .Some(.Some(v)) => (true, move v),
                 .Some(.None) => (false, Vec.new()),
-                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer"),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer up to 64 KiB"),
             }
         } else {
             (false, Vec.new())
@@ -538,15 +540,15 @@ pub fn zdb_napi_explain(env: u64, cbinfo: u64) -> u64 {
             .Some(tok) => tok,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
-        let req = match read_buffer_bytes(env, argv[1]) {
+        let req = match read_buffer_bytes(env, argv[1], zdb_cabi.max_wire_bytes) {
             .Some(b) => b,
-            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer"),
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer up to 16 MiB"),
         }
         let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
             match read_optional_auth_arg(env, argv[2]) {
                 .Some(.Some(v)) => (true, move v),
                 .Some(.None) => (false, Vec.new()),
-                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer"),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer up to 64 KiB"),
             }
         } else {
             (false, Vec.new())
@@ -584,40 +586,15 @@ pub fn zdb_napi_get(env: u64, cbinfo: u64) -> u64 {
             .Some(tok) => tok,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
-        let path_str = match read_utf8_string(env, argv[1]) {
+        let path_str = match read_utf8_string(env, argv[1], zdb_cabi.max_option_bytes) {
             .Some(s) => s,
             .None => return throw_err(env, c"ZDB_INVALID_PATH", c"path must be a UTF-8 string"),
         }
         let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
-            let vt: i32 = 0i32
-            if Napi.napi_typeof(env, argv[2], mut vt) == NAPI_OK {
-                if vt == NAPI_STRING {
-                    match read_utf8_string(env, argv[2]) {
-                        .Some(s) => {
-                            let raw = std.bytes.of_str(s)
-                            let v: Vec<u8> = Vec.with_capacity(raw.len())
-                            for b in raw {
-                                v.push(b)
-                            }
-                            (true, move v)
-                        }
-                        .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid auth string"),
-                    }
-                } else if vt == NAPI_OBJECT {
-                    let is_buf: bool = false
-                    if Napi.napi_is_buffer(env, argv[2], mut is_buf) == NAPI_OK && is_buf {
-                        match read_buffer_bytes(env, argv[2]) {
-                            .Some(b) => (true, move b),
-                            .None => (false, Vec.new()),
-                        }
-                    } else {
-                        (false, Vec.new())
-                    }
-                } else {
-                    (false, Vec.new())
-                }
-            } else {
-                (false, Vec.new())
+            match read_optional_auth_arg(env, argv[2]) {
+                .Some(.Some(v)) => (true, move v),
+                .Some(.None) => (false, Vec.new()),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer up to 64 KiB"),
             }
         } else {
             (false, Vec.new())
@@ -663,7 +640,7 @@ pub fn zdb_napi_register_index(env: u64, cbinfo: u64) -> u64 {
             return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid index definition argument")
         }
         let def_vec: Vec<u8> = if vt == NAPI_STRING {
-            match read_utf8_string(env, argv[1]) {
+            match read_utf8_string(env, argv[1], zdb_cabi.max_wire_bytes) {
                 .Some(s) => {
                     let raw = std.bytes.of_str(s)
                     let v: Vec<u8> = Vec.with_capacity(raw.len())
@@ -675,7 +652,7 @@ pub fn zdb_napi_register_index(env: u64, cbinfo: u64) -> u64 {
                 .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid index JSON string"),
             }
         } else {
-            match read_buffer_bytes(env, argv[1]) {
+            match read_buffer_bytes(env, argv[1], zdb_cabi.max_wire_bytes) {
                 .Some(b) => move b,
                 .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"index definition must be JSON string or Buffer"),
             }
@@ -714,11 +691,11 @@ pub fn zdb_napi_register_policy(env: u64, cbinfo: u64) -> u64 {
             .Some(tok) => tok,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
-        let pattern = match read_utf8_string(env, argv[1]) {
+        let pattern = match read_utf8_string(env, argv[1], zdb_cabi.max_option_bytes) {
             .Some(s) => s,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pattern must be a string"),
         }
-        let rules_json = match read_utf8_string(env, argv[2]) {
+        let rules_json = match read_utf8_string(env, argv[2], zdb_cabi.max_option_bytes) {
             .Some(s) => s,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"rulesJson must be a string"),
         }
@@ -744,19 +721,19 @@ pub fn zdb_napi_register_policy(env: u64, cbinfo: u64) -> u64 {
 
 @c_fn("zdb_napi_pull_changes")
 pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
-    provide { Napi, std.sys.SystemFs, std.sys.Clock.Live } {
-        let (argc, argv) = match get_cb_args(env, cbinfo, 3u64) {
+    provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 4u64) {
             .Some(pair) => pair,
-            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev) requires 3 args"),
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?) requires 3-4 args"),
         }
         if argc < 3u64 {
-            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev) requires 3 args")
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?) requires 3-4 args")
         }
         let h = match unwrap_open_handle(env, argv[0]) {
             .Some(tok) => tok,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
-        let pid = match read_utf8_string(env, argv[1]) {
+        let pid = match read_utf8_string(env, argv[1], zdb_cabi.max_option_bytes) {
             .Some(s) => s,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"partitionId must be a string"),
         }
@@ -764,6 +741,16 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
             .Some(v) => v,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"afterRev must be a non-negative integer or bigint"),
         }
+        let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 4u64 {
+            match read_optional_auth_arg(env, argv[3]) {
+                .Some(.Some(v)) => (true, move v),
+                .Some(.None) => (false, Vec.new()),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer up to 64 KiB"),
+            }
+        } else {
+            (false, Vec.new())
+        }
+        let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
         let psh = match zdb_cabi.acquire_posix_handle(h) {
             .Some(s) => s,
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
@@ -773,7 +760,7 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
             zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
-            zdb_cabi.pull_changes(h, pid, after_rev)
+            zdb_cabi.pull_changes_with_auth(h, pid, after_rev, auth_slice)
         }
         match move res.frame {
             .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),
@@ -831,11 +818,11 @@ pub fn zdb_napi_value_compare(env: u64, cbinfo: u64) -> u64 {
         if argc < 2u64 {
             return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"valueCompare(aBuf, bBuf) requires 2 Buffer args")
         }
-        let a = match read_buffer_bytes(env, argv[0]) {
+        let a = match read_buffer_bytes(env, argv[0], zdb_cabi.max_wire_bytes) {
             .Some(b) => b,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"first argument must be a Buffer"),
         }
-        let b = match read_buffer_bytes(env, argv[1]) {
+        let b = match read_buffer_bytes(env, argv[1], zdb_cabi.max_wire_bytes) {
             .Some(v) => v,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"second argument must be a Buffer"),
         }
@@ -867,7 +854,7 @@ pub fn zdb_napi_bucket_fnv1a(env: u64, cbinfo: u64) -> u64 {
             return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid id arg")
         }
         let id_vec: Vec<u8> = if vt == NAPI_STRING {
-            match read_utf8_string(env, argv[0]) {
+            match read_utf8_string(env, argv[0], zdb_cabi.max_option_bytes) {
                 .Some(s) => {
                     let raw = std.bytes.of_str(s)
                     let v: Vec<u8> = Vec.with_capacity(raw.len())
@@ -879,7 +866,7 @@ pub fn zdb_napi_bucket_fnv1a(env: u64, cbinfo: u64) -> u64 {
                 .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid UTF-8 id"),
             }
         } else {
-            match read_buffer_bytes(env, argv[0]) {
+            match read_buffer_bytes(env, argv[0], zdb_cabi.max_wire_bytes) {
                 .Some(b) => move b,
                 .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"id must be string or Buffer"),
             }

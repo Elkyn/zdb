@@ -548,14 +548,18 @@ priv fn open_status(code: OpenError) -> i32 {
 
 priv fn open_error(reason: zdb_core.storage.lsm.LsmError) -> OpenError {
     match reason {
+        .Io(.InvalidPath) => .InvalidArgument,
         .Io(.DirectoryBusy) => .DirectoryBusy,
         .Io(.InterruptedRestore) => .InterruptedRestore,
-        .Wal(.CorruptWal) => .CorruptWal,
+        .Wal(.CorruptWal) | .Wal(.FrameTooLarge) | .Wal(.InvalidBatchPayload) => .CorruptWal,
         .Manifest(.CorruptManifest) | .Sstable(.CorruptSstable) |
         .Sstable(.Bloom(_)) | .Sstable(.Compress(_)) => .CorruptStorage,
         _ => .InternalError,
     }
 }
+
+pub const max_option_bytes: u64 = 65536u64
+pub const max_wire_bytes: u64 = zdb_core.codec.wire_codec.max_decoded_bytes
 
 priv struct EmbeddedOptions {
     allow_anon: bool = true,
@@ -576,7 +580,7 @@ priv fn option_string(v: std.json.Value) -> str fails { OpenError } {
 priv fn parse_open_options(raw: Option<str>) -> EmbeddedOptions fails { OpenError } {
     let opts = EmbeddedOptions {}
     let src = raw ?? { return opts }
-    if src.len() > 65536u64 { fail .InvalidArgument }
+    if src.len() > max_option_bytes { fail .InvalidArgument }
     let parsed = try { std.json.Value.parse(src)? } catch { _ => fail OpenError.InvalidArgument }
     if parsed is .Object { keys, values } {
         if keys.len() > 6u64 { fail .InvalidArgument }
@@ -590,10 +594,14 @@ priv fn parse_open_options(raw: Option<str>) -> EmbeddedOptions fails { OpenErro
                 "sync_wal" => opts.sync_wal = value.as_bool() ?? { fail .InvalidArgument },
                 "max_payload_bytes" => {
                     let bytes = value.as_i64() ?? { fail .InvalidArgument }
-                    if bytes <= 0i64 { fail .InvalidArgument }
+                    if bytes <= 0i64 || bytes.to_u64() > max_wire_bytes { fail .InvalidArgument }
                     opts.max_payload = bytes.to_u64()
                 }
-                "jwt_hs256_secret" => opts.jwt_secret = .Some(option_string(value)?),
+                "jwt_hs256_secret" => {
+                    let secret = option_string(value)?
+                    if secret.len() < 32u64 { fail .InvalidArgument }
+                    opts.jwt_secret = .Some(secret)
+                }
                 "jwt_issuer" => opts.jwt_issuer = .Some(option_string(value)?),
                 "jwt_audience" => opts.jwt_audience = .Some(option_string(value)?),
                 _ => fail .InvalidArgument,
@@ -611,7 +619,7 @@ pub fn open_handle_with_posix(
     config_json: Option<str>,
     move posix: zdb_core_posix.posix_io.PosixStorageIo,
 ) -> u64 needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } fails { OpenError } {
-    if data_dir.len() == 0u64 || data_dir.contains("\0") {
+    if data_dir.len() == 0u64 || data_dir.len() > max_option_bytes || data_dir.contains("\0") {
         posix.close()
         fail .InvalidArgument
     }
@@ -690,6 +698,7 @@ pub fn open_handle_with_posix(
 
                     pe.set_sync_wal(sync_wal)
 
+                    let schema_res = try { pe.load_persisted_schema_catalog()? }
                     let idx_res: Result<u64, zdb_core.partition.index_manager.IndexManagerError> = try {
                         zdb_core.partition.index_manager.IndexManager.load_persisted_indexes(
                             pe.index_mgr,
@@ -698,7 +707,7 @@ pub fn open_handle_with_posix(
                             .None,
                         )?
                     }
-                    if idx_res is .Err(_) {
+                    if schema_res is .Err(_) || idx_res is .Err(_) {
                         pe.close()
                         membership.close()
                         tracker.close()
@@ -795,11 +804,24 @@ pub fn close_handle(handle_raw: u64) needs { std.sys.Clock, std.sys.Fs, zdb_core
     release_engine(move inner)
 }
 
+priv fn auth_too_large(auth_raw: Option<[u8]>) -> bool {
+    if auth_raw is .Some(raw) { return raw.len() > max_option_bytes }
+    false
+}
+
+priv fn oversized_frame() -> FrameOutcome {
+    FrameOutcome {
+        status: .InvalidArgument,
+        frame: encode_err_frame(0u32, .InvalidArgument, "embedded input exceeds byte limit", ""),
+    }
+}
+
 pub fn execute_mutate_with_auth(
     handle_raw: u64,
     wire_req: [u8],
     auth_raw: Option<[u8]>,
 ) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if wire_req.len() > max_wire_bytes || auth_too_large(auth_raw) { return oversized_frame() }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -970,6 +992,7 @@ pub fn execute_query_with_auth(
     wire_req: [u8],
     auth_raw: Option<[u8]>,
 ) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if wire_req.len() > max_wire_bytes || auth_too_large(auth_raw) { return oversized_frame() }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -1232,6 +1255,7 @@ pub fn execute_explain_with_auth(
     wire_req: [u8],
     auth_raw: Option<[u8]>,
 ) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if wire_req.len() > max_wire_bytes || auth_too_large(auth_raw) { return oversized_frame() }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -1366,6 +1390,7 @@ pub fn execute_get(
     raw_path: str,
     auth_raw: Option<[u8]>,
 ) -> GetOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if raw_path.len() > max_option_bytes || auth_too_large(auth_raw) { return GetOutcome { status: .InvalidArgument, bytes: .None } }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => return GetOutcome { status: code, bytes: .None },
@@ -1418,7 +1443,7 @@ pub fn register_index(
     handle_raw: u64,
     def_bytes: [u8],
 ) -> zdb_core.model.record.ErrorCode needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
-    if def_bytes.len() == 0u64 {
+    if def_bytes.len() == 0u64 || def_bytes.len() > max_wire_bytes {
         return .InvalidArgument
     }
     let sh = match (try { acquire_engine(handle_raw)? }) {
@@ -1967,6 +1992,7 @@ pub fn register_policy(
     pattern: str,
     rules_json: str,
 ) -> zdb_core.model.record.ErrorCode needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if pattern.len() > max_option_bytes || rules_json.len() > max_option_bytes { return .InvalidArgument }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => return code,
@@ -2062,6 +2088,7 @@ pub fn pull_changes_with_auth(
     after_rev: u64,
     auth_raw: Option<[u8]>,
 ) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if partition_id.len() > max_option_bytes || auth_too_large(auth_raw) { return oversized_frame() }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -2311,6 +2338,10 @@ pub fn zdb_open(
             .None => return status_int(.InvalidArgument),
         }
 
+        if dir_cstr.len() > max_option_bytes { return status_int(.InvalidArgument) }
+        if config_json_or_null is .Some(c) {
+            if c.len() > max_option_bytes { return status_int(.InvalidArgument) }
+        }
         let dir_str = match (try { dir_cstr.to_str()? }) {
             .Ok(s) => s,
             .Err(_) => return status_int(.InvalidArgument),
@@ -2383,7 +2414,7 @@ pub fn zdb_mutate_auth(
             .Some(p) => p,
             .None => return status_int(.InvalidArgument),
         }
-        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > max_option_bytes {
             return status_int(.InvalidArgument)
         }
         if req_len.to_u64() > zdb_core.codec.wire_codec.max_decoded_bytes {
@@ -2457,7 +2488,7 @@ pub fn zdb_query_auth(
             .Some(p) => p,
             .None => return status_int(.InvalidArgument),
         }
-        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > max_option_bytes {
             return status_int(.InvalidArgument)
         }
         if req_len.to_u64() > zdb_core.codec.wire_codec.max_decoded_bytes {
@@ -2531,7 +2562,7 @@ pub fn zdb_explain_auth(
             .Some(p) => p,
             .None => return status_int(.InvalidArgument),
         }
-        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > max_option_bytes {
             return status_int(.InvalidArgument)
         }
         if req_len.to_u64() > zdb_core.codec.wire_codec.max_decoded_bytes {
@@ -2604,9 +2635,10 @@ pub fn zdb_get(
             .Some(p) => p,
             .None => return status_int(.InvalidArgument),
         }
-        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > max_option_bytes {
             return status_int(.InvalidArgument)
         }
+        if path_cstr.len() > max_option_bytes { return status_int(.InvalidArgument) }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => return status_int(.InvalidArgument),
@@ -2654,6 +2686,7 @@ pub fn zdb_register_index(
         .Some(p) => p,
         .None => return status_int(.InvalidArgument),
     }
+    if def_len.to_u64() > max_wire_bytes { return status_int(.InvalidArgument) }
     let def_ptr = match index_def_wire_or_json {
         .Some(p) => p,
         .None => return status_int(.InvalidArgument),
@@ -2693,6 +2726,7 @@ pub fn zdb_register_policy(
         .None => return status_int(.InvalidArgument),
     }
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        if pat_cstr.len() > max_option_bytes || rules_cstr.len() > max_option_bytes { return status_int(.InvalidArgument) }
         let pat_str = match (try { pat_cstr.to_str()? }) {
             .Ok(s) => s,
             .Err(_) => return status_int(.InvalidArgument),
@@ -2722,6 +2756,18 @@ pub fn zdb_pull_changes(
     after_rev: u64,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
+    zdb_pull_changes_auth(handle, partition_id, after_rev, .None, std.ffi.CSize.from_u64(0u64), out)
+}
+
+@export("zdb_pull_changes_auth")
+pub fn zdb_pull_changes_auth(
+    handle: Option<std.ffi.MutPtr<u8>>,
+    partition_id: Option<std.ffi.CStr>,
+    after_rev: u64,
+    auth_ctx_or_null: Option<std.ffi.Ptr<u8>>,
+    auth_len: std.ffi.CSize,
+    out: Option<std.ffi.MutPtr<ZdbBuffer>>,
+) -> i32 {
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
@@ -2736,6 +2782,15 @@ pub fn zdb_pull_changes(
             .Some(p) => p,
             .None => return status_int(.InvalidArgument),
         }
+        let n = auth_len.to_u64()
+        if pid_cstr.len() > max_option_bytes || n > max_option_bytes || (auth_ctx_or_null is .None && n > 0u64) {
+            return status_int(.InvalidArgument)
+        }
+        let auth_vec: Vec<u8> = Vec.new()
+        if auth_ctx_or_null is .Some(ap) {
+            if n > 0u64 { auth_vec = read_ptr_bytes(ap, n) }
+        }
+        let auth: Option<[u8]> = if n > 0u64 { .Some(auth_vec.view_of()) } else { .None }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => {
@@ -2758,7 +2813,7 @@ pub fn zdb_pull_changes(
             zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
-            pull_changes(h.raw(), pid_str, after_rev)
+            pull_changes_with_auth(h.raw(), pid_str, after_rev, auth)
         }
         if outcome.frame is .Some(frame) {
             if !write_zdb_buffer(out_buf, frame.view_of()) {
@@ -2821,6 +2876,7 @@ pub fn zdb_value_compare(
     }
     provide { std.Unsafe } {
         cmp_ptr.write(0i32)
+        if a_len.to_u64() > max_wire_bytes || b_len.to_u64() > max_wire_bytes { return status_int(.InvalidArgument) }
         let ap = match a_enc {
             .Some(p) => p,
             .None => return status_int(.InvalidArgument),

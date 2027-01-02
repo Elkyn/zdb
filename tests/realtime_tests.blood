@@ -1008,7 +1008,7 @@ test "realtime: slow client overload triggers FORCE_RESYNC with bounded memory w
 }
 
 test "realtime: Class B filtered, sorted, and limited live subscription with RLS and top-K eviction/promotion" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_rt_classb"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -1213,7 +1213,7 @@ test "realtime: Class B filtered, sorted, and limited live subscription with RLS
 }
 
 test "realtime: sync_pull redacts before_indexed_fields when caller could not read pre-update private doc" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = "/tmp/zdb_blood_sync_redact"
         let _ = try { std.sys.Fs.remove_tree(dir)? }
         let _ = try { std.sys.Fs.make_dir_all(dir)? }
