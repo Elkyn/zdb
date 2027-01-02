@@ -12,7 +12,7 @@ import signal
 import subprocess
 
 from guest_link import archives, collect, connect, run_guest
-from inventory import difference, snapshot
+from inventory import difference, record_routes, snapshot
 from resources import Resources
 
 
@@ -34,6 +34,7 @@ def benchmark(project, zone, prefix, work, reference_repo):
     try:
         resources.provision()
         snapshot(project, work / "during.json")
+        record_routes(project, prefix, work / "routes-during.json")
         try:
             connect(project, zone, resources.vm, work, lambda ssh: run_guest(ssh, work, resources.vm))
         except subprocess.CalledProcessError as error:
@@ -50,10 +51,11 @@ def benchmark(project, zone, prefix, work, reference_repo):
             resources.cleanup()
         finally:
             after = snapshot(project, work / "after.json")
+            record_routes(project, prefix, work / "routes-after.json")
             diff = difference(before, after, prefix)
             (work / "diff.json").write_text(json.dumps(diff, indent=2) + "\n")
             print("Identical inventories:", diff["equal"], "remaining prefix matches:", diff["prefix_matches_after"], flush=True)
-            if not diff["equal"] or diff["prefix_matches_after"]:
+            if not diff["equal"] or diff["prefix_matches_after"] or json.loads((work / "routes-after.json").read_text()):
                 raise RuntimeError("Review inventory changes at " + str(work / "diff.json"))
 
 

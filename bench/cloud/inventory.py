@@ -86,6 +86,12 @@ def snapshot(project, output):
     return result
 
 
+def record_routes(project, prefix, output):
+    result = cloud(project, "compute", "routes", "list", "--filter=network~'/" + prefix + "-net$'",
+                   "--format=json(name,id,network,destRange)")
+    output.write_text(json.dumps(json.loads(result.stdout), sort_keys=True, indent=2) + "\n")
+
+
 def identity(row):
     return {"count": len(row), "sha256": digest(row)} if isinstance(row, list) else row
 
