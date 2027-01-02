@@ -1,0 +1,239 @@
+{
+  "spec": {
+    "name": "idle-reconnect-v1",
+    "transport": "WebSocket, IPv4 loopback, no TLS",
+    "client": "TypeScript",
+    "access": "HS256 JWT, owner get/list/create, default budgets",
+    "cache": "MemoryStorage",
+    "setup": "50 record commits, 128 ASCII bytes of data plus owner, warm journal bootstrap",
+    "scope": "fresh socket through atomic publication, no active watches, no writes in timed interval",
+    "warmups": 1,
+    "repeats": 5,
+    "sizes": [
+      100,
+      1000,
+      10000
+    ]
+  },
+  "started": "2027-01-02T06:46:48.076Z",
+  "source": {
+    "commit": "b4c0a8cf685b3b3d28f55a2efed4329e11916664",
+    "dirty": false,
+    "inputs_sha256": "999ebb67132c661e1545c4eb7723f15bb9a2d10167036c70bc18952cda310ec2"
+  },
+  "binary_sha256": "37e3a511d6bc8043d839243c0176248f8198bf481ef662c0416b82dd2f32fa9b",
+  "build": {
+    "format": 2,
+    "source": {
+      "commit": "b4c0a8cf685b3b3d28f55a2efed4329e11916664",
+      "dirty": false,
+      "inputs_sha256": "999ebb67132c661e1545c4eb7723f15bb9a2d10167036c70bc18952cda310ec2"
+    },
+    "tree": "4ec8eb7f4d83b0b46ea5bbc9b05dec894244f4ea",
+    "archive_sha256": "9665fd175b264eb6f6ea19d6ace13fc8b69472b6487dfcaddf27e46bbf0a7597",
+    "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
+    "platform": "darwin",
+    "arch": "arm64",
+    "command": "bash scripts/build.sh tools",
+    "blood_cpu": null,
+    "started": "2027-01-02T06:46:38.560Z",
+    "completed": "2027-01-02T06:46:47.892Z",
+    "log": [
+      "Building for Darwin arm64, CPU default, CRC provider arm_crc",
+      "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
+      "ok: built zdb_bench.arm_crc.main -> build/bin/hemefox-bench",
+      "hemefox --verify-crc",
+      "CRC-32C, WAL and SST format verification passed",
+      "hemefox-bench --verify-crc",
+      "CRC-32C, WAL and SST format verification passed"
+    ],
+    "binaries": {
+      "hemefox": "37e3a511d6bc8043d839243c0176248f8198bf481ef662c0416b82dd2f32fa9b",
+      "hemefox-bench": "3f21a74888724fd84112ac7a32e1cc515a2efa2b6059d339ee914f09cf466dfa"
+    },
+    "checks": {
+      "hemefox": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "37e3a511d6bc8043d839243c0176248f8198bf481ef662c0416b82dd2f32fa9b",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      },
+      "hemefox-bench": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "3f21a74888724fd84112ac7a32e1cc515a2efa2b6059d339ee914f09cf466dfa",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      }
+    }
+  },
+  "node": "v26.13.0",
+  "os": "darwin 25.4.0 arm64",
+  "cpu": "Apple M5 Max",
+  "memory_bytes": 51539607552,
+  "samples": [
+    {
+      "cached": 100,
+      "trial": 1,
+      "reads": 100,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 3.6689999999999827,
+      "cursor": "2",
+      "checked": 100
+    },
+    {
+      "cached": 100,
+      "trial": 2,
+      "reads": 100,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 3.5885829999999714,
+      "cursor": "2",
+      "checked": 100
+    },
+    {
+      "cached": 100,
+      "trial": 3,
+      "reads": 100,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 3.3711250000000064,
+      "cursor": "2",
+      "checked": 100
+    },
+    {
+      "cached": 100,
+      "trial": 4,
+      "reads": 100,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 3.4419999999998936,
+      "cursor": "2",
+      "checked": 100
+    },
+    {
+      "cached": 100,
+      "trial": 5,
+      "reads": 100,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 3.3944159999999783,
+      "cursor": "2",
+      "checked": 100
+    },
+    {
+      "cached": 1000,
+      "trial": 1,
+      "reads": 1000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 22.663667000000032,
+      "cursor": "20",
+      "checked": 1000
+    },
+    {
+      "cached": 1000,
+      "trial": 2,
+      "reads": 1000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 22.744249999999965,
+      "cursor": "20",
+      "checked": 1000
+    },
+    {
+      "cached": 1000,
+      "trial": 3,
+      "reads": 1000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 22.208375000000046,
+      "cursor": "20",
+      "checked": 1000
+    },
+    {
+      "cached": 1000,
+      "trial": 4,
+      "reads": 1000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 20.32741599999997,
+      "cursor": "20",
+      "checked": 1000
+    },
+    {
+      "cached": 1000,
+      "trial": 5,
+      "reads": 1000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 18.648916999999983,
+      "cursor": "20",
+      "checked": 1000
+    },
+    {
+      "cached": 10000,
+      "trial": 1,
+      "reads": 10000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 166.72024999999985,
+      "cursor": "200",
+      "checked": 10000
+    },
+    {
+      "cached": 10000,
+      "trial": 2,
+      "reads": 10000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 160.4345000000003,
+      "cursor": "200",
+      "checked": 10000
+    },
+    {
+      "cached": 10000,
+      "trial": 3,
+      "reads": 10000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 158.6933339999996,
+      "cursor": "200",
+      "checked": 10000
+    },
+    {
+      "cached": 10000,
+      "trial": 4,
+      "reads": 10000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 164.83108300000004,
+      "cursor": "200",
+      "checked": 10000
+    },
+    {
+      "cached": 10000,
+      "trial": 5,
+      "reads": 10000,
+      "high_water": 8,
+      "pulls": 1,
+      "ms": 157.22029199999997,
+      "cursor": "200",
+      "checked": 10000
+    }
+  ],
+  "storage": {
+    "observed_at": "2027-01-02T06:46:48.127Z",
+    "filesystem": "APFS",
+    "medium": "SSD",
+    "location": "Internal",
+    "protocol": "Apple Fabric",
+    "bytes": 1995165736960
+  }
+}
