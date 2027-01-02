@@ -279,7 +279,7 @@ pub struct AggregateSpec {
     group_order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
 }
 
-@derive(Show)
+@derive(Eq, Show)
 pub enum FilterNode {
     Predicate(zdb_core.codec.wire_codec.QueryFilter),
     AndNodes(Vec<FilterNode>),

@@ -308,6 +308,20 @@ pub fn query_hash(ast: zdb_core.codec.wire_payloads.QueryAst) -> u64 {
     query_hash_for_budget(ast, zdb_core.query.budgets.QueryBudget.default())
 }
 
+/// Continuation pages may change size. A maintained view must keep its
+/// original window through both live delivery and subscription resume.
+pub fn watch_query_hash(ast: zdb_core.codec.wire_payloads.QueryAst, max_results: u64) -> u64 {
+    let h = Hash64 {}
+    h.update_u8(0x42u8)
+    h.update_u64(query_hash(ast))
+    h.update_u64(max_results)
+    match ast.limit {
+        .None => h.update_u8(0u8),
+        .Some(k) => { h.update_u8(1u8); h.update_u32(k) }
+    }
+    h.finish()
+}
+
 /// Bind an executable query to its effective ranking windows. Limits that
 /// leave both ranked prefixes unchanged preserve cursor compatibility.
 pub fn query_hash_for_budget(

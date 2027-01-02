@@ -355,6 +355,25 @@ test "realtime: Class B top-K snapshot and replay, enter, exit with K+1 refill, 
             assert rt.unsubscribe(ack_bob_id)
             assert rt.shared_views_count() == 1u64
 
+            // Different limits define different windows, even when the
+            // normal page cursor permits changing page size.
+            rt.register_connection(3u64, "acme")
+            let q_top1 = zdb_core.codec.wire_payloads.QueryAst {
+                limit: .Some(1u32), ..q_top2.clone()
+            }
+            assert zdb_core.query.ast.query_hash(q_top1) == zdb_core.query.ast.query_hash(q_top2)
+            let wrong_window = rt.subscribe_class_b(3u64, q_top1, .Some(alice_rt.clone()), .Some(snap_cursor.clone()))?
+            assert wrong_window is .Resync(_)
+            let top1 = rt.subscribe_class_b(3u64, q_top1, .Some(alice_rt.clone()), .None)?
+            match top1 {
+                .Ok(a) => {
+                    assert a.snapshot.len() == 1u64 && a.snapshot[0].path.bytes == "/orgs/acme/posts/p1"
+                    assert a.cursor.query_hash != snap_cursor.query_hash
+                }
+                .Resync(_) => assert false,
+            }
+            assert rt.shared_views_count() == 2u64
+
             // 1. New item p4 (score=40) enters top-2 -> evicts p2 (exit) and inserts p4 at rank 0 (enter)
             let doc4 = zdb_core.model.value.build_canonical_object([
                 zdb_core.model.value.Field { key: "owner", value: .String("alice") },
@@ -391,6 +410,23 @@ test "realtime: Class B top-K snapshot and replay, enter, exit with K+1 refill, 
                     _ => assert false,
                 }
             }
+
+            let single = rt.drain_connection(3u64)?
+            assert single.items.len() == 2u64
+            match single.items[0].payload() {
+                .ViewDelta(vd) => {
+                    assert vd.kind == .Exit && vd.record_path.bytes == "/orgs/acme/posts/p1"
+                }
+                _ => assert false,
+            }
+            match single.items[1].payload() {
+                .ViewDelta(vd) => {
+                    assert vd.kind == .Enter && vd.record_path.bytes == "/orgs/acme/posts/p4"
+                }
+                _ => assert false,
+            }
+            rt.unregister_connection(3u64)
+            assert rt.shared_views_count() == 1u64
 
             // 2. Delete p4 -> exits top-2 and triggers bounded K+1 refill of 3rd authorized item (p2)!
             let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {

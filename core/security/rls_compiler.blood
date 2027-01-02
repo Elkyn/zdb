@@ -606,6 +606,19 @@ pub fn RlsEngine.evaluate(
     }
 }
 
+/// Read a single event image in place. Absence and an explicit
+/// Absent value use the same semantics as evaluate(old, None).
+pub fn RlsEngine.evaluate_image(
+    engine: RlsEngine, op: zdb_core.security.rls_parser.Operation,
+    path: zdb_core.model.path.Path, auth: zdb_core.security.jwt.AuthContext,
+    doc: Option<view zdb_core.model.value.Value>, membership: Option<MembershipLookup>,
+) -> bool {
+    match doc {
+        .Some(v) => evaluate_borrowed(engine, op, path, auth, true, v, false, .Absent, membership),
+        .None => evaluate_borrowed(engine, op, path, auth, false, .Absent, false, .Absent, membership),
+    }
+}
+
 pub fn RlsEngine.can_get_doc(
     engine: RlsEngine,
     path: zdb_core.model.path.Path,
@@ -1695,15 +1708,16 @@ pub fn extract_path_vars(pattern: str, path: zdb_core.model.path.Path) -> Vec<Pa
 }
 
 priv fn match_pattern_exact_fast(pattern: str, path: zdb_core.model.path.Path) -> bool {
-    let plen = pattern.len()
-    if plen == 0 || pattern.byte(0) != '/' {
+    let pat: [u8] = pattern
+    let plen = pat.len
+    if plen == 0 || pat[0] != '/' {
         return false
     }
     if plen == 1 {
         return path.is_root()
     }
-    let pbytes = path.bytes
-    let rlen = pbytes.len()
+    let pbytes: [u8] = path.bytes
+    let rlen = pbytes.len
     let pat_pos: u64 = 1
     let path_pos: u64 = if path.is_root() { rlen } else { 1 }
     while true {
@@ -1716,32 +1730,32 @@ priv fn match_pattern_exact_fast(pattern: str, path: zdb_core.model.path.Path) -
             return false
         }
         let p_start = pat_pos
-        while pat_pos < plen && pattern.byte(pat_pos) != '/' {
+        while pat_pos < plen && pat[pat_pos] != '/' {
             pat_pos = pat_pos + 1
         }
         let p_end = pat_pos
         pat_pos = pat_pos + 1
 
         let v_start = path_pos
-        while path_pos < rlen && pbytes.byte(path_pos) != '/' {
+        while path_pos < rlen && pbytes[path_pos] != '/' {
             path_pos = path_pos + 1
         }
         let v_end = path_pos
-        if path_pos < rlen && pbytes.byte(path_pos) == '/' {
+        if path_pos < rlen && pbytes[path_pos] == '/' {
             path_pos = path_pos + 1
         }
 
         let p_len = p_end - p_start
-        if p_len > 0 && pattern.byte(p_start) == '$' {
+        if p_len > 0 && pat[p_start] == '$' {
             continue
         }
-        if p_len == 1 && pattern.byte(p_start) == '*' {
+        if p_len == 1 && pat[p_start] == '*' {
             continue
         }
         if p_len != (v_end - v_start) {
             return false
         }
-        if !std.bytes.eq(pattern[p_start..p_end], pbytes[v_start..v_end]) {
+        if !std.bytes.eq(pat[p_start..p_end], pbytes[v_start..v_end]) {
             return false
         }
     }
@@ -2415,6 +2429,16 @@ priv fn eval_bool(
     }
 }
 
+priv fn check_segment_membership(
+    lookup: MembershipLookup, path: str, start: u64, end: u64, uid: str, roles: [str],
+) -> bool {
+    if start == end { return false }
+    if roles.len == 0u64 && lookup.store_view is .Some(store) {
+        return store.has_member_segment(path, start, end, uid)
+    }
+    check_is_member_with_org(lookup, path[start..end].clone(), uid, roles)
+}
+
 priv fn check_is_member_with_org(
     lookup: MembershipLookup,
     org_str: str,
@@ -2470,11 +2494,12 @@ priv fn eval_bool_fast(
             match nodes[org_node.to_u64()] {
                 .PathVar(vname) => {
                     if extra_var_name.len() > 0 && extra_var_name == vname {
-                        return check_is_member_with_org(lookup, pv_path[extra_val_start..extra_val_end].clone(), auth.uid, roles.view_of())
+                        return check_segment_membership(lookup, pv_path, extra_val_start, extra_val_end, auth.uid, roles.view_of())
                     }
+                    let names: [u8] = pv_pat
                     for sp in pv_spans {
-                        if std.bytes.eq(pv_pat[sp.name_start..sp.name_end], vname) {
-                            return check_is_member_with_org(lookup, pv_path[sp.val_start..sp.val_end].clone(), auth.uid, roles.view_of())
+                        if std.bytes.eq(names[sp.name_start..sp.name_end], vname) {
+                            return check_segment_membership(lookup, pv_path, sp.val_start, sp.val_end, auth.uid, roles.view_of())
                         }
                     }
                     for pv in slice_vars {

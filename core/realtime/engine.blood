@@ -979,7 +979,7 @@ pub fn RealtimeEngine.subscribe_class_b(
 
     let cur_epoch = zdb_core.realtime.types.RealtimeHost.database_epoch()
     let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
-    let qhash = zdb_core.realtime.types.query_hash(ast)
+    let qhash = zdb_core.query.ast.watch_query_hash(ast, rt.config.default_budget.max_results)
 
     if resume_cursor is .Some(cur) {
         let val_res = try {
@@ -1616,7 +1616,7 @@ pub fn RealtimeEngine.rebind_subscription_auth(
                         message: "subscription authorization claims changed; resync required",
                     },
                 )
-                rt.dirty_subs.insert(sub_id)
+                rt.note_dirty(sub_id)
             }
             .ClassA => {
                 if rt.subs.get_cloned(sub_id) is .Some(sub_snap) {
@@ -2027,6 +2027,7 @@ pub fn RealtimeEngine.tick(
         }
     }
 
+    if !rt.view_maintainer.has_pending_invalidations() { return }
     let now_ns = zdb_core.io.clock.Clock.now_ns()
     let signals = rt.view_maintainer.flush_class_c_signals(now_ns)
     for sig in signals {
@@ -2050,7 +2051,6 @@ pub fn RealtimeEngine.flush_coalesced(
 pub fn RealtimeEngine.take_dirty_subscription_ids(
     mut rt: RealtimeEngine,
 ) -> Vec<u64> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
-    rt.sync_security_version_if_needed()?
     rt.tick()?
 
     if rt.dirty_subs.is_empty() {
@@ -2074,7 +2074,6 @@ pub fn RealtimeEngine.take_dirty_subscription_ids(
 pub fn RealtimeEngine.drain_dirty_connections(
     mut rt: RealtimeEngine,
 ) -> Vec<u64> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
-    rt.sync_security_version_if_needed()?
     rt.tick()?
 
     if rt.dirty_subs.is_empty() {
@@ -2111,6 +2110,19 @@ pub fn RealtimeEngine.clear_sub_resync(mut rt: RealtimeEngine, sub_id: u64) {
         return
     }
     rt.backpressure.clear_sub_force_resync(sub_id)
+}
+
+priv fn RealtimeEngine.clear_connection_dirty(mut rt: RealtimeEngine, conn_id: u64) {
+    if rt.dirty_subs.is_empty() { return }
+    for sid in rt.backpressure.subscription_ids(conn_id) {
+        if rt.dirty_subs.remove(sid) {
+            if rt.sub_index_of(sid) is .Some(si) {
+                rt.subs.with_value_mut(si) { mut s =>
+                    s.dirty = false
+                }
+            }
+        }
+    }
 }
 
 priv struct SubBuilder {
@@ -2177,21 +2189,12 @@ pub fn RealtimeEngine.drain_connection_events(
     mut rt: RealtimeEngine,
     conn_id: u64,
 ) -> Vec<DrainedSubBatch> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
-    rt.sync_security_version_if_needed()?
     rt.tick()?
 
     if !rt.backpressure.connection_exists(conn_id) {
         return Vec.new()
     }
-    for sid in rt.backpressure.connection_sub_ids(conn_id) {
-        if rt.dirty_subs.remove(sid) {
-            if rt.sub_index_of(sid) is .Some(si) {
-                rt.subs.with_value_mut(si) { mut s =>
-                    s.dirty = false
-                }
-            }
-        }
-    }
+    rt.clear_connection_dirty(conn_id)
 
     let out: Vec<DrainedSubBatch> = Vec.new()
     let resync_pairs = rt.backpressure.drain_connection_resync_subs(conn_id)
@@ -2222,14 +2225,36 @@ pub fn RealtimeEngine.drain_connection_events(
     }
 
     let drained = rt.backpressure.drain_connection(conn_id)
-    defer drained.close()
+    defer rt.backpressure.recycle_drain(move drained)
     if drained.items.is_empty() {
         return out
     }
 
+    let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
+    // A single payload needs no grouping table. Use the same delivery
+    // check as a mixed batch and copy the path only for accepted data.
+    if drained.items.len() == 1u64 {
+        let sub_id = drained.items[0].sub_id
+        let sanitized = rt.authorize_queued(drained.items[0], cur_sec_ver)
+        if move sanitized is .Some(body) {
+            if rt.sub_index_of(sub_id) is .Some(si) {
+                let sub = rt.subs.values_view()[si]
+                let result = DrainedSubBatch {
+                    sub_id, conn_id, class: sub.class, target_path: .Some(sub.target_path.clone()),
+                    events: Vec.new(), view_deltas: Vec.new(), invalidates: Vec.new(),
+                }
+                match move body {
+                    .ChangeEvent(ev) => result.events.push(move ev),
+                    .ViewDelta(vd) => result.view_deltas.push(move vd),
+                    .Invalidate(sig) => result.invalidates.push(move sig),
+                }
+                out.push(move result)
+            }
+        }
+        return out
+    }
     let builders: Vec<SubBuilder> = Vec.new()
     let sub_to_idx: Map<u64, u64> = Map.new()
-    let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
 
     for it in drained.items {
         let sub_id = it.sub_id
@@ -2288,7 +2313,6 @@ pub fn RealtimeEngine.drain_subscription_events(
     mut rt: RealtimeEngine,
     sub_id: u64,
 ) -> DrainedSubBatch needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
-    rt.sync_security_version_if_needed()?
     rt.tick()?
     if rt.dirty_subs.remove(sub_id) {
         if rt.sub_index_of(sub_id) is .Some(si) {
@@ -2413,22 +2437,13 @@ pub fn RealtimeEngine.drain_connection(
     mut rt: RealtimeEngine,
     conn_id: u64,
 ) -> zdb_core.realtime.backpressure.DrainResult needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
-    rt.sync_security_version_if_needed()?
     rt.tick()?
 
     let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
     let drained_raw = rt.backpressure.drain_connection(conn_id)
-    defer drained_raw.close()
+    defer rt.backpressure.recycle_drain(move drained_raw)
 
-    for sid in rt.backpressure.connection_sub_ids(conn_id) {
-        if rt.dirty_subs.remove(sid) {
-            if rt.sub_index_of(sid) is .Some(si) {
-                rt.subs.with_value_mut(si) { mut s =>
-                    s.dirty = false
-                }
-            }
-        }
-    }
+    rt.clear_connection_dirty(conn_id)
 
     if drained_raw.force_resync is .Some(_) {
         for sid in rt.backpressure.connection_sub_ids(conn_id) {
@@ -2646,6 +2661,14 @@ priv fn RealtimeEngine.flush_sub_coalescer_to_backpressure(
     }
 }
 
+priv fn RealtimeEngine.note_dirty(mut rt: RealtimeEngine, sub_id: u64) {
+    if rt.sub_index_of(sub_id) is .Some(si) {
+        if rt.subs.values_view()[si].dirty { return }
+        let _ = rt.dirty_subs.insert(sub_id)
+        rt.subs.with_value_mut(si) { mut sub => sub.dirty = true }
+    }
+}
+
 priv fn RealtimeEngine.mark_sub_dirty_for_conn(
     mut rt: RealtimeEngine,
     sub_id: u64,
@@ -2654,12 +2677,12 @@ priv fn RealtimeEngine.mark_sub_dirty_for_conn(
 ) {
     match status {
         .Enqueued => {
-            let _ = rt.dirty_subs.insert(sub_id)
+            rt.note_dirty(sub_id)
         }
         .DroppedForceResync => {
-            let _ = rt.dirty_subs.insert(sub_id)
+            rt.note_dirty(sub_id)
             for rsid in rt.backpressure.connection_resync_sub_ids(conn_id) {
-                let _ = rt.dirty_subs.insert(rsid)
+                rt.note_dirty(rsid)
             }
         }
         .ConnectionNotFound => {}
@@ -2673,14 +2696,14 @@ priv fn RealtimeEngine.mark_sub_dirty(
 ) {
     match status {
         .Enqueued => {
-            let _ = rt.dirty_subs.insert(sub_id)
+            rt.note_dirty(sub_id)
         }
         .DroppedForceResync => {
-            let _ = rt.dirty_subs.insert(sub_id)
+            rt.note_dirty(sub_id)
             if rt.sub_index_of(sub_id) is .Some(si) {
                 let cid = rt.subs.values_view()[si].conn_id
                 for rsid in rt.backpressure.connection_resync_sub_ids(cid) {
-                    let _ = rt.dirty_subs.insert(rsid)
+                    rt.note_dirty(rsid)
                 }
             }
         }
@@ -2708,51 +2731,20 @@ priv fn RealtimeEngine.deliver_view_delta_for_sub_id(
     vd: zdb_core.realtime.view_maintainer.ViewDelta,
     cur_sec_ver: u64,
 ) -> Option<zdb_core.realtime.view_maintainer.ViewDelta> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
-    if vd.kind == .Exit {
-        let expired = match rt.subs.get_view(sub_id) {
-            .Some(s) => match s.auth {
-                .Some(a) => is_auth_expired(a),
-                .None => false,
-            },
-            .None => return .None,
-        }
-        if expired {
-            return .None
-        }
-        let took = false
-        if rt.subs.index_of_opt(sub_id) is .Some(si) {
-            rt.subs.with_value_mut(si) { mut s =>
-                took = s.take_delivered_path(vd.record_path.bytes)
+    let .Some(si) = rt.sub_index_of(sub_id) else { return .None }
+    let out: Option<zdb_core.realtime.view_maintainer.ViewDelta> = .None
+    rt.subs.with_value_mut(si) { mut sub =>
+        let checked = sanitize_view_delta_for_sub(sub, vd, cur_sec_ver)
+        if move checked is .Some(delta) {
+            if vd.kind == .Exit {
+                if sub.take_delivered_path(vd.record_path.bytes) { out = .Some(move delta) }
+            } else {
+                sub.record_delivered_path(vd.record_path.bytes)
+                out = .Some(move delta)
             }
         }
-        if !took {
-            return .None
-        }
-        return .Some(zdb_core.realtime.view_maintainer.ViewDelta {
-            kind: .Exit,
-            record_path: vd.record_path.clone(),
-            old_rank: vd.old_rank,
-            new_rank: .None,
-            record: .None,
-            full_payload: .None,
-            revision: vd.revision,
-            ordinal: vd.ordinal,
-        })
     }
-
-    let san = match rt.subs.get_view(sub_id) {
-        .Some(s) => match sanitize_view_delta_for_sub(s, vd, cur_sec_ver) {
-            .Some(v) => v,
-            .None => return .None,
-        },
-        .None => return .None,
-    }
-    if rt.subs.index_of_opt(sub_id) is .Some(si) {
-        rt.subs.with_value_mut(si) { mut s =>
-            s.record_delivered_path(vd.record_path.bytes)
-        }
-    }
-    .Some(move san)
+    move out
 }
 
 priv fn sanitize_view_delta_for_sub(
@@ -2779,38 +2771,19 @@ priv fn sanitize_view_delta_for_sub(
     }
 
     if sub.auth is .Some(auth) {
-        let full_doc: zdb_core.model.value.Value = match vd.full_payload {
-            .Some(fp) => fp.clone(),
+        if is_auth_expired(auth) { return .None }
+        // A delta has one current image and no history to scrub. Check
+        // the complete record now, then expose only its projection.
+        let doc: Option<zdb_core.model.value.Value> = match vd.full_payload {
+            .Some(fp) => if fp is .Object(_) { .Some(fp.clone()) } else { .None },
             .None => match vd.record {
-                .Some(r) => r.payload.clone(),
-                .None => .Absent,
+                .Some(r) => if r.payload is .Object(_) { .Some(r.payload.clone()) } else { .None },
+                .None => .None,
             },
         }
-        let synthetic_ev = zdb_core.model.mutation.ChangeEvent {
-            partition_id: sub.partition_id.clone(),
-            revision: vd.revision,
-            ordinal: vd.ordinal,
-            tx_id: 0,
-            mutation_id: "",
-            record_path: vd.record_path.clone(),
-            op: if vd.kind == .Update { .Update } else { .Insert },
-            changed_fields: Vec.new(),
-            before_indexed_fields: .Absent,
-            after_or_delta: move full_doc,
-        }
-        let now_sec = zdb_core.io.clock.Clock.now_ns() / zdb_core.realtime.types.ns_per_s
-        let checked = zdb_core.realtime.types.RealtimeHost.rls_sanitize_outbound_event(
-            .List,
-            synthetic_ev,
-            auth,
-            sub.sub_security_version,
-            cur_sec_ver,
-            auth.effective_exp_sec(),
-            .Some(now_sec),
-        )
-        if checked is .None {
-            return .None
-        }
+        if !zdb_core.realtime.types.RealtimeHost.rls_filter_outbound_event(
+            .List, vd.record_path, doc, auth, sub.sub_security_version, cur_sec_ver,
+        ) { return .None }
     }
 
     // Return sanitized ViewDelta with ONLY projected `record` (strip internal `full_payload`)
@@ -2832,10 +2805,7 @@ priv fn sanitize_event_for_class_a_sub_at(
     cur_sec_ver: u64,
     now_sec: i64,
 ) -> Option<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.realtime.types.RealtimeHost } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return .Some(ev.clone()),
-    }
+    let .Some(auth) = sub.auth else { return .Some(ev.clone()) }
     let op: zdb_core.realtime.types.RlsOp = match sub.class_a_kind {
         .ExactPath => .Get,
         .DirectCollection => .List,
@@ -2857,10 +2827,7 @@ priv fn RealtimeEngine.sanitize_event_for_class_a_sub(
     ev: zdb_core.model.mutation.ChangeEvent,
     cur_sec_ver: u64,
 ) -> Option<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return .Some(ev.clone()),
-    }
+    let .Some(auth) = sub.auth else { return .Some(ev.clone()) }
     let op: zdb_core.realtime.types.RlsOp = match sub.class_a_kind {
         .ExactPath => .Get,
         .DirectCollection => .List,
@@ -2903,10 +2870,7 @@ priv fn passes_outbound_rls_with_doc_at(
     cur_sec_ver: u64,
     now_sec: i64,
 ) -> bool needs { zdb_core.realtime.types.RealtimeHost } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return true,
-    }
+    let .Some(auth) = sub.auth else { return true }
     if is_auth_expired_at(auth, now_sec) {
         return false
     }
@@ -2931,10 +2895,7 @@ priv fn passes_class_c_rls_with_doc_at(
     cur_sec_ver: u64,
     now_sec: i64,
 ) -> bool needs { zdb_core.realtime.types.RealtimeHost } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return true,
-    }
+    let .Some(auth) = sub.auth else { return true }
     if is_auth_expired_at(auth, now_sec) {
         return false
     }
@@ -2985,10 +2946,7 @@ priv fn passes_outbound_rls_for_sub(
     ev: zdb_core.model.mutation.ChangeEvent,
     cur_sec_ver: u64,
 ) -> bool needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return true,
-    }
+    let .Some(auth) = sub.auth else { return true }
     if is_auth_expired(auth) {
         return false
     }
@@ -3017,10 +2975,7 @@ priv fn passes_outbound_rls_doc_for_sub(
     doc: zdb_core.model.value.Value,
     cur_sec_ver: u64,
 ) -> bool needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return true,
-    }
+    let .Some(auth) = sub.auth else { return true }
     if is_auth_expired(auth) {
         return false
     }
@@ -3055,10 +3010,7 @@ priv fn passes_view_delta_rls_for_sub(
     if vd.kind == .Exit {
         return true
     }
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return true,
-    }
+    let .Some(auth) = sub.auth else { return true }
     if is_auth_expired(auth) {
         return false
     }
@@ -3084,10 +3036,7 @@ priv fn passes_class_c_rls(
     ev: zdb_core.model.mutation.ChangeEvent,
     cur_sec_ver: u64,
 ) -> bool needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return true,
-    }
+    let .Some(auth) = sub.auth else { return true }
     if is_auth_expired(auth) {
         return false
     }
@@ -3120,10 +3069,7 @@ priv fn passes_invalidate_rls_for_sub(
     sig: zdb_core.realtime.view_maintainer.InvalidateSignal,
     cur_sec_ver: u64,
 ) -> bool needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
-    let auth = match sub.auth {
-        .Some(a) => a,
-        .None => return true,
-    }
+    let .Some(auth) = sub.auth else { return true }
     if is_auth_expired(auth) {
         return false
     }
@@ -3438,7 +3384,7 @@ priv fn RealtimeEngine.force_resync_view_subscribers_by_view_id(
                 message: message.clone(),
             },
         )
-        rt.dirty_subs.insert(target_sid)
+        rt.note_dirty(target_sid)
     }
 }
 
@@ -3472,7 +3418,7 @@ priv fn RealtimeEngine.force_resync_view_subscribers_except(
                 message: message.clone(),
             },
         )
-        rt.dirty_subs.insert(target_sid)
+        rt.note_dirty(target_sid)
     }
 }
 

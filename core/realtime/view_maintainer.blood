@@ -465,8 +465,40 @@ priv fn is_view_auth_expired(v: SharedView) -> bool needs { zdb_core.io.clock.Cl
     now_sec >= exp
 }
 
-/// Attaches a Class B subscription to an existing mutualized view (if `query_hash` +
-/// `security_context_key` match) or creates a new bounded top-K view from `RealtimeHost`.
+// The digest selects a candidate. Confirm all inputs before sharing
+// records. Expiration is checked independently for each subscriber.
+priv fn SharedView.matches_subscription(
+    v: SharedView,
+    partition_id: str,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.realtime.types.RealtimeAuth>,
+    budget: zdb_core.realtime.types.RealtimeBudget,
+) -> bool {
+    if v.partition_id != partition_id || v.budget != budget { return false }
+    match v.auth {
+        .None => if auth is .Some(_) { return false },
+        .Some(a) => {
+            if auth is .Some(b) {
+                if a.uid != b.uid || a.authenticated != b.authenticated || !a.claims.eql(b.claims) { return false }
+            } else { return false }
+        }
+    }
+    let spec = v.spec
+    if spec.collection_path.bytes != ast.collection_path.bytes || spec.limit != ast.limit ||
+        spec.shallow != ast.shallow || spec.depth != ast.depth || spec.count_only != ast.count_only ||
+        spec.projection != ast.projection || spec.include_refs != ast.include_refs ||
+        spec.order_by != ast.order_by || spec.filters != ast.filters ||
+        spec.filter_tree != ast.filter_tree || spec.or_groups != ast.or_groups { return false }
+    match spec.fulltext {
+        .None => ast.fulltext is .None,
+        .Some(ft) => match ast.fulltext {
+            .Some(q) => ft.field == q.field && ft.text == q.text && ft.match_mode == q.match_mode,
+            .None => false,
+        },
+    }
+}
+
+/// Attach a Class B subscription to a matching view or create a bounded top-K view.
 /// Enforces per-view, per-tenant (`tenant_key`), and global retained payload byte budgets.
 pub fn ViewMaintainer.attach_class_b(
     mut vm: ViewMaintainer,
@@ -477,7 +509,7 @@ pub fn ViewMaintainer.attach_class_b(
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
     budget: zdb_core.realtime.types.RealtimeBudget,
 ) -> ViewSubscriptionAttachment needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { ViewError } {
-    let qhash = zdb_core.realtime.types.query_hash(ast)
+    let qhash = zdb_core.query.ast.watch_query_hash(ast, budget.max_results)
     let sec_key = build_security_context_key(auth)
     let composite_key = build_composite_view_key(qhash, sec_key)
     let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
@@ -485,8 +517,13 @@ pub fn ViewMaintainer.attach_class_b(
     if vm.by_view_key.get_view_str(composite_key) is .Some(existing_vid) {
         let vid = existing_vid
         let need_refresh = match vm.views.get_view(vid) {
-            .Some(v) => v.security_version < cur_sec_ver,
-            .None => false,
+            .Some(v) => {
+                if !v.matches_subscription(partition_id, ast, auth, budget) {
+                    fail ViewError.QueryExecutionFailed
+                }
+                v.security_version < cur_sec_ver
+            }
+            .None => fail ViewError.QueryExecutionFailed,
         }
         if need_refresh {
             let _ = vm.refresh_view_from_storage(vid, cur_sec_ver)?
@@ -1171,6 +1208,10 @@ pub fn ViewMaintainer.record_class_c_invalidation_for_event(
         vm.pending_class_c_subs.insert(sub_id)
     }
     emitted
+}
+
+pub fn ViewMaintainer.has_pending_invalidations(vm: ViewMaintainer) -> bool {
+    !vm.pending_class_c_subs.is_empty()
 }
 
 pub fn ViewMaintainer.flush_class_c_signals(

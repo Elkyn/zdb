@@ -261,6 +261,29 @@ pub fn MembershipStore.get_role(s: MembershipStore, org_id: str, uid: str) -> Op
     }
 }
 
+/// Query a path variable without creating a temporary organization
+/// string for a small catalog. Larger catalogs retain the map lookup.
+pub fn MembershipStore.has_member_segment(
+    s: MembershipStore, path: str, start: u64, end: u64, uid: str,
+) -> bool {
+    std.sync.Shared.with_mutex(s.state) { st =>
+        if st.entries.len() <= 4u64 {
+            let bytes: [u8] = path
+            let orgs = st.entries.keys_view()
+            for i in 0u64..orgs.len {
+                if std.bytes.eq(orgs[i], bytes[start..end]) {
+                    return st.entries.values_view()[i].get_view_str(uid) is .Some(_)
+                }
+            }
+            return false
+        }
+        match st.entries.get_view_str(path[start..end]) {
+            .Some(members) => members.get_view_str(uid) is .Some(_),
+            .None => false,
+        }
+    }
+}
+
 pub fn MembershipStore.is_member(
     s: MembershipStore,
     org_id: str,
@@ -352,18 +375,30 @@ pub fn filter_outbound_event_for_op(
     current_security_version: u64,
     membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
 ) -> OutboundFilterResult {
-    let effective_auth = auth.clone()
-    if should_invalidate(sub_security_version, current_security_version) {
-        effective_auth.security_version = current_security_version
+    let doc: Option<view zdb_core.model.value.Value> = match record_payload {
+        .Some(v) => .Some(v),
+        .None => .None,
     }
-    let permitted = rls_engine.evaluate(
-        op,
-        record_path,
-        effective_auth,
-        record_payload,
-        .None,
-        membership,
-    )
+    filter_image(rls_engine, op, record_path, doc, auth, sub_security_version, current_security_version, membership)
+}
+
+priv fn filter_image(
+    rls_engine: zdb_core.security.rls_compiler.RlsEngine,
+    op: zdb_core.security.rls_parser.Operation,
+    record_path: zdb_core.model.path.Path,
+    record_payload: Option<view zdb_core.model.value.Value>,
+    auth: zdb_core.security.jwt.AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> OutboundFilterResult {
+    let permitted = if should_invalidate(sub_security_version, current_security_version) {
+        let current = auth.clone()
+        current.security_version = current_security_version
+        rls_engine.evaluate_image(op, record_path, current, record_payload, membership)
+    } else {
+        rls_engine.evaluate_image(op, record_path, auth, record_payload, membership)
+    }
     if permitted {
         .Allow
     } else {
@@ -396,17 +431,17 @@ pub fn sanitize_outbound_change_event(
         }
     }
 
-    let doc_opt: Option<zdb_core.model.value.Value> = match ev.op {
+    let doc_opt: Option<view zdb_core.model.value.Value> = match ev.op {
         .Delete => {
             if ev.before_indexed_fields is .Object(_) {
-                .Some(ev.before_indexed_fields.clone())
+                .Some(ev.before_indexed_fields)
             } else {
                 .None
             }
         }
         .Insert | .Update => {
             if ev.after_or_delta is .Object(_) {
-                .Some(ev.after_or_delta.clone())
+                .Some(ev.after_or_delta)
             } else {
                 .None
             }
@@ -414,7 +449,7 @@ pub fn sanitize_outbound_change_event(
         .ViewExit | .ViewInvalidate => .None,
     }
 
-    let primary = filter_outbound_event_for_op(
+    let primary = filter_image(
         rls_engine,
         op,
         ev.record_path,
@@ -430,11 +465,11 @@ pub fn sanitize_outbound_change_event(
 
     let scrub_before = false
     if ev.op == .Update && (ev.before_indexed_fields is .Object(_)) {
-        let before_res = filter_outbound_event_for_op(
+        let before_res = filter_image(
             rls_engine,
             op,
             ev.record_path,
-            .Some(ev.before_indexed_fields.clone()),
+            .Some(ev.before_indexed_fields),
             auth,
             sub_security_version,
             current_security_version,

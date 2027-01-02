@@ -681,13 +681,8 @@ pub layer PartitionRealtimeHostLayer(
     defer prh_close_state(move state)
 
     fn resolve_collection_partition(target_path: zdb_core.model.path.Path) -> str fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        let breg = pe.boundaries_snapshot()
-        try {
-            breg.resolve_collection_partition(target_path)?
-        } catch {
-            _ => fail .InvalidPath
+        std.sync.Shared.with_mutex(state) { st =>
+            try { st.pe.resolve_collection_partition_fast(target_path)? } catch { _ => fail .InvalidPath }
         }
     }
 
@@ -700,15 +695,15 @@ pub layer PartitionRealtimeHostLayer(
     }
 
     fn current_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        try { pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
+        std.sync.Shared.with_mutex(state) { st =>
+            try { st.pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
+        }
     }
 
     fn gc_floor_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
+        std.sync.Shared.with_mutex(state) { st =>
+            try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(st.pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
+        }
     }
 
     fn open_snapshot() -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
@@ -736,19 +731,15 @@ pub layer PartitionRealtimeHostLayer(
     }
 
     fn current_revision_at(partition_id: str, snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let (pe, seq_opt) = std.sync.Shared.with_mutex(state) { st =>
-            (st.pe.share(), prh_lookup_snap(st, snap_id))
+        std.sync.Shared.with_mutex(state) { st =>
+            try { st.pe.current_revision(partition_id, prh_lookup_snap(st, snap_id))? } catch { _ => fail .StorageError }
         }
-        defer pe.close()
-        try { pe.current_revision(partition_id, seq_opt)? } catch { _ => fail .StorageError }
     }
 
     fn gc_floor_revision_at(partition_id: str, snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let (pe, seq_opt) = std.sync.Shared.with_mutex(state) { st =>
-            (st.pe.share(), prh_lookup_snap(st, snap_id))
+        std.sync.Shared.with_mutex(state) { st =>
+            try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(st.pe.lsm, partition_id, prh_lookup_snap(st, snap_id))? } catch { _ => fail .StorageError }
         }
-        defer pe.close()
-        try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, seq_opt)? } catch { _ => fail .StorageError }
     }
 
     fn get_record_direct(
@@ -806,8 +797,8 @@ pub layer PartitionRealtimeHostLayer(
         max_bytes: u64,
         max_scanned_keys: u64,
     ) -> zdb_core.realtime.types.ScanEventsOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
+        let lsm = std.sync.Shared.with_mutex(state) { st => st.pe.lsm.share() }
+        defer lsm.close()
         let budget = zdb_core.partition.change_journal.ScanBudget {
             max_events: max_events,
             max_bytes: max_bytes,
@@ -815,7 +806,7 @@ pub layer PartitionRealtimeHostLayer(
         }
         let res = try {
             zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
-                pe.lsm, partition_id, after_revision, after_ordinal, .None, budget,
+                lsm, partition_id, after_revision, after_ordinal, .None, budget,
             )?
         } catch {
             zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => return .CursorExpired,
@@ -902,9 +893,9 @@ pub layer PartitionRealtimeHostLayer(
         doc: zdb_core.model.value.Value,
         _sec_ver: u64,
     ) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        pe.rls_can_get(record_path, auth_from_rt(auth), .Some(doc.clone()))
+        std.sync.Shared.with_mutex(state) { st =>
+            st.pe.rls_can_get_doc(record_path, auth_from_rt(auth), doc)
+        }
     }
 
     fn rls_can_list(
@@ -913,9 +904,9 @@ pub layer PartitionRealtimeHostLayer(
         doc: zdb_core.model.value.Value,
         _sec_ver: u64,
     ) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        pe.rls_can_list(record_path, auth_from_rt(auth), .Some(doc.clone()))
+        std.sync.Shared.with_mutex(state) { st =>
+            st.pe.rls_can_list_doc(record_path, auth_from_rt(auth), doc)
+        }
     }
 
     fn rls_sanitize_outbound_event(
@@ -927,24 +918,24 @@ pub layer PartitionRealtimeHostLayer(
         exp_sec: Option<i64>,
         now_sec: Option<i64>,
     ) -> Option<zdb_core.model.mutation.ChangeEvent> {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
-            .Some(ms) => .Some(ms.lookup()),
-            .None => .None,
-        }
-        std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            zdb_core.security.revocation.sanitize_outbound_change_event(
-                rls,
-                map_rls_op(op),
-                ev,
-                auth_from_rt(auth),
-                sub_sec_ver,
-                cur_sec_ver,
-                mem,
-                exp_sec,
-                now_sec,
-            )
+        std.sync.Shared.with_mutex(state) { st =>
+            let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match st.pe.membership {
+                .Some(ms) => .Some(ms.lookup()),
+                .None => .None,
+            }
+            std.sync.Shared.with_mutex(st.pe.rls_shared) { rls =>
+                zdb_core.security.revocation.sanitize_outbound_change_event(
+                    rls,
+                    map_rls_op(op),
+                    ev,
+                    auth_from_rt(auth),
+                    sub_sec_ver,
+                    cur_sec_ver,
+                    mem,
+                    exp_sec,
+                    now_sec,
+                )
+            }
         }
     }
 
@@ -956,47 +947,47 @@ pub layer PartitionRealtimeHostLayer(
         sub_sec_ver: u64,
         cur_sec_ver: u64,
     ) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
-            .Some(ms) => .Some(ms.lookup()),
-            .None => .None,
+        std.sync.Shared.with_mutex(state) { st =>
+            let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match st.pe.membership {
+                .Some(ms) => .Some(ms.lookup()),
+                .None => .None,
+            }
+            let res = std.sync.Shared.with_mutex(st.pe.rls_shared) { rls =>
+                zdb_core.security.revocation.filter_outbound_event_for_op(
+                    rls,
+                    map_rls_op(op),
+                    record_path,
+                    doc,
+                    auth_from_rt(auth),
+                    sub_sec_ver,
+                    cur_sec_ver,
+                    mem,
+                )
+            }
+            res == .Allow
         }
-        let res = std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            zdb_core.security.revocation.filter_outbound_event_for_op(
-                rls,
-                map_rls_op(op),
-                record_path,
-                doc,
-                auth_from_rt(auth),
-                sub_sec_ver,
-                cur_sec_ver,
-                mem,
-            )
-        }
-        res == .Allow
     }
 
     fn rls_has_list_policy(target_path: zdb_core.model.path.Path) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            rls.find_policy_for_list(target_path) is .Some(_)
+        std.sync.Shared.with_mutex(state) { st =>
+            std.sync.Shared.with_mutex(st.pe.rls_shared) { rls =>
+                rls.find_policy_for_list(target_path) is .Some(_)
+            }
         }
     }
 
     fn rls_list_constraint_allowed(target_path: zdb_core.model.path.Path, auth: zdb_core.realtime.types.RealtimeAuth) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        let c = pe.rls_extract_list_predicates(target_path, auth_from_rt(auth))
-        c.allowed
+        std.sync.Shared.with_mutex(state) { st =>
+            let c = st.pe.rls_extract_list_predicates(target_path, auth_from_rt(auth))
+            c.allowed
+        }
     }
 
     fn rls_read_policies_reference_claim(target_path: zdb_core.model.path.Path, claim_name: str) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
-        defer pe.close()
-        std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            rls.read_policies_reference_claim(target_path, claim_name)
+        std.sync.Shared.with_mutex(state) { st =>
+            std.sync.Shared.with_mutex(st.pe.rls_shared) { rls =>
+                rls.read_policies_reference_claim(target_path, claim_name)
+            }
         }
     }
 }

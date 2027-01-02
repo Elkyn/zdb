@@ -94,7 +94,7 @@ pub fn RealtimeAuth.is_admin_claims(auth: RealtimeAuth) -> bool {
     zdb_core.security.jwt.has_admin_claim(auth.authenticated, auth.claims)
 }
 
-@derive(Show)
+@derive(Eq, Show)
 pub struct RealtimeBudget {
     max_scan_records: u64 = 1_000,
     max_count_scan_records: u32 = 100_000u32,
@@ -494,16 +494,19 @@ pub fn hash_value_into(mut h: std.hash.WyHash, val: zdb_core.model.value.Value) 
         .Int64(i) => wyhash_u64_le(mut h, std.i64.cast_unsigned(i)),
         .Float64(f) => wyhash_u64_le(mut h, std.f64.to_bits(f)),
         .Timestamp(t) => wyhash_u64_le(mut h, std.i64.cast_unsigned(t)),
-        .String(s) => h.update(s),
-        .Bytes(b) => h.update(b.view_of()),
-        .Reference(p) => h.update(p.bytes),
+        .String(s) => { wyhash_u64_le(mut h, s.len()); h.update(s) }
+        .Bytes(b) => { wyhash_u64_le(mut h, b.len()); h.update(b.view_of()) }
+        .Reference(p) => { wyhash_u64_le(mut h, p.bytes.len()); h.update(p.bytes) }
         .Array(arr) => {
+            wyhash_u64_le(mut h, arr.len())
             for item in arr {
                 hash_value_into(mut h, item)
             }
         }
         .Object(fields) => {
+            wyhash_u64_le(mut h, fields.len())
             for f in fields {
+                wyhash_u64_le(mut h, f.key.len())
                 h.update(f.key)
                 hash_value_into(mut h, f.value)
             }
