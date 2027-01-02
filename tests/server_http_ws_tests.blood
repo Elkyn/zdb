@@ -1141,6 +1141,12 @@ test "server: concurrent MVCC readers and group-commit writers through ServerRun
                 assert jb.contains(r#""group_commit_max_group_size":"#)
                 assert jb.contains(r#""bg_flushes_completed":"#)
                 assert jb.contains(r#""bg_compactions_completed":"#)
+                assert jb.contains(r#""wal_separate_watermark":0"#)
+                assert jb.contains(r#""wal_watermark_syncs_total":0"#)
+                assert jb.contains(r#""wal_segment_syncs_total":"#)
+                assert jb.contains(r#""file_barrier_failures_total":0"#)
+                assert jb.contains(r#""file_fsync_fallback_total":"#)
+                assert jb.contains(r#""file_fullfsync_total":"#) && jb.contains(r#""file_fdatasync_total":"#)
 
                 let mprom = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "GET", "/metrics", .None, "")?
                 assert mprom.status == 200u16
@@ -1149,6 +1155,10 @@ test "server: concurrent MVCC readers and group-commit writers through ServerRun
                 assert pb.contains("group_commit_batches ")
                 assert pb.contains("bg_flushes_completed ")
                 assert pb.contains("bg_compactions_completed ")
+                assert pb.contains("wal_separate_watermark 0")
+                assert pb.contains("file_barrier_failures_total 0")
+                assert pb.contains("# TYPE file_fullfsync_total counter")
+                assert pb.contains("# TYPE file_fdatasync_total counter")
             }
         }
     }

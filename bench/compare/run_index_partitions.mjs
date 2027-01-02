@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Isolate the cost of idle partitions. The timed request always updates the same row.
 import assert from "node:assert/strict";
+import { barrierTotals, barrierWindow } from "./file_barriers.mjs";
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -137,7 +138,8 @@ async function run(dir, n, scope) {
       }
       checked.push(path(bucket));
     }
-    return { partitions: n, scope, checked, before: before.search_partitions_total,
+    return { partitions: n, scope, checked, file_barriers: barrierWindow(before, after),
+      before: before.search_partitions_total,
       after: after.search_partitions_total, replay: final.search_partitions_total,
       visits: after.search_partitions_total - before.search_partitions_total,
       errors: [final.fulltext_catchup_errors_total, final.vector_catchup_errors_total],
@@ -152,7 +154,7 @@ async function run(dir, n, scope) {
   }
 }
 
-function verify(report, smoke) {
+function verify(report, smoke, historical = false) {
   assert.equal(report.rounds, smoke ? 16 : 256);
   assert.equal(report.warmup, smoke ? 4 : 32);
   assert.equal(report.request_bytes, size);
@@ -160,6 +162,9 @@ function verify(report, smoke) {
   assert.deepEqual(report.runs.map(r => [r.scope, r.partitions]),
     scopes.flatMap(scope => expected.map(n => [scope, n])));
   for (const item of report.runs) {
+    if (!historical || report.format === 2 || item.file_barriers) {
+      barrierTotals([item.file_barriers], report.platform[0], report.rounds);
+    }
     const seeded = seedVisits(item.scope, item.partitions);
     assert.deepEqual(item.checked, [...new Set([path(0), path(seeded - 1)])]);
     assert.deepEqual(item.errors, [0, 0]);
@@ -183,14 +188,14 @@ if (process.argv[2] === "--verify") {
   assert.match(report.binary_sha256, /^[0-9a-f]{64}$/);
   verifyBuild(report, "hemefox");
   verifySource(report, { historical });
-  verify(report, false);
+  verify(report, false, historical);
   console.log("Verified", report.runs.length * report.rounds, "measured writes");
 } else {
   assert(process.argv.length === (small ? 3 : 2));
   await mkdir(join(root, "build"), { recursive: true });
   const source = sourceId();
   const binary = binaryInfo(bin, "hemefox", source);
-  const report = { source, ...binary,
+  const report = { format: 2, source, ...binary,
     cpu: cpus()[0].model, platform: [platform(), arch(), release()], storage: storageInfo(join(root, "build")),
     transport: "loopback HTTP JSON, HS256, owner RLS", node: process.version,
     durability: platform() === "darwin" ? "F_FULLFSYNC" : "fdatasync", rounds, warmup, request_bytes: size, runs: [] };

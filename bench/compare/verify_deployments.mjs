@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { barrierTotals } from "./file_barriers.mjs";
 import { summarize } from "./check_gateway_load.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -38,23 +39,39 @@ function machine(report) {
     node: report.node, cpu: report.cpu, disk };
 }
 
-function reportNote(report) {
+export function reportNote(report, windows, writes) {
   const { source, platform, node, cpu, storage: disk, durability } = report;
   const [os, arch, release] = platform;
   assert.equal(durability, os === "darwin" ? "F_FULLFSYNC" : "fdatasync");
   const system = os === "darwin" ? "Darwin" : os;
   const hardware = [cpu, system + " " + release, arch, disk.filesystem, disk.medium].filter(Boolean);
-  return "Measured at `" + source.commit.slice(0, 12) + "` with Node.js " + node + " on " +
-    hardware.join(", ") + ". The server used `" + durability + "` with an inline watermark.";
+  const host = "Measured at `" + source.commit.slice(0, 12) + "` with Node.js " + node + " on " +
+    hardware.join(", ") + ". ";
+  if (!windows) {
+    return host + "The server was configured for `" + durability +
+      "` with an inline WAL watermark. These runs did not record barrier counts.";
+  }
+  const b = barrierTotals(windows, os, writes);
+  return host + "Across all storage processes the measured intervals recorded " +
+    fmt(b.fullfsync) + " `F_FULLFSYNC` calls, " + fmt(b.fdatasync) + " `fdatasync` calls, " +
+    fmt(b.fallback) + " `fsync` fallbacks and " + fmt(b.failed) + " failed file barriers. " +
+    "The WAL used an inline watermark with " + fmt(b.segments) + " segment syncs and " +
+    fmt(b.watermarks) + " separate watermark syncs. These counts include background I/O.";
 }
 
-function stamp(text, report) {
-  const note = /^Measured at `[a-f0-9]{12}` with Node\.js .*inline watermark\.$/gm;
-  assert.equal(text.match(note)?.length, 1, "missing measurement source");
-  return text.replace(note, () => reportNote(report));
+function stamp(text, note) {
+  const source = /^Measured at `[a-f0-9]{12}` with Node\.js [^\n]+$/gm;
+  assert.equal(text.match(source)?.length, 1, "missing measurement source");
+  return text.replace(source, () => note);
 }
 
-function deployments(partitions, gateways) {
+export function deployments(partitions, gateways) {
+  assert.equal(gateways.length, configs.length);
+  const measured = partitions.format === 2;
+  assert([undefined, 2].includes(partitions.format));
+  assert(gateways.every(g => g.format === partitions.format), "mixed file barrier formats");
+  assert(partitions.runs.every(r => Boolean(r.file_barriers) === measured));
+  assert(gateways.every(g => Boolean(g.file_barriers) === measured));
   const scopes = [...new Set(partitions.runs.map(x => x.scope))];
   assert.equal(scopes.length, 2);
   const visits = [];
@@ -100,29 +117,39 @@ function deployments(partitions, gateways) {
         fmt(Math.max(...rss)), rss.length]));
     }
   }
-  let bench = stamp(readFileSync(docs("BENCHMARKS"), "utf8"), partitions);
+  const indexNote = reportNote(partitions, measured && partitions.runs.map(r => r.file_barriers),
+    partitions.runs.length * partitions.rounds);
+  const gatewayNote = reportNote(partitions, measured && gateways.flatMap(g => g.file_barriers),
+    gateways.reduce((sum, g) => sum + g.configuration.rounds, 0));
+  let bench = stamp(readFileSync(docs("BENCHMARKS"), "utf8"), indexNote);
   bench = replaceTable(bench, "Index coverage", visits);
-  let live = stamp(readFileSync(docs("REALTIME"), "utf8"), partitions);
+  let live = stamp(readFileSync(docs("REALTIME"), "utf8"), gatewayNote);
   live = replaceTable(live, "Topology", delivery);
   live = replaceTable(live, "Raft indexes", usage);
   return { BENCHMARKS: bench, REALTIME: live };
 }
 
-const args = process.argv.slice(2);
-const historical = args.length === 1 && args[0] === "--historical";
-const update = args.length === 1 && args[0] === "--update-tables";
-assert(!args.length || historical || update, "usage: verify_deployments.mjs [--historical | --update-tables]");
-function verify(program, files) {
-  execFileSync(process.execPath, [join(root, "bench/compare", program + ".mjs"), ...files,
-    ...(historical ? ["--historical"] : [])], { cwd: root, stdio: "inherit" });
+export function verifyTable(name, rendered, actual) {
+  assert(rendered === actual, name + " table or source mismatch");
 }
-verify("run_index_partitions", ["--verify", results("index-partitions")]);
-verify("check_gateway_load", configs.map(([name]) => results(name)));
-const partitions = load("index-partitions");
-const tables = deployments(partitions, configs.map(([name]) => load(name)));
-for (const [name, text] of Object.entries(tables)) {
-  if (update) writeFileSync(docs(name), text);
-  else assert(text === readFileSync(docs(name), "utf8"), name + " table or source mismatch");
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const historical = args.length === 1 && args[0] === "--historical";
+  const update = args.length === 1 && args[0] === "--update-tables";
+  assert(!args.length || historical || update, "usage: verify_deployments.mjs [--historical | --update-tables]");
+  function verify(program, files) {
+    execFileSync(process.execPath, [join(root, "bench/compare", program + ".mjs"), ...files,
+      ...(historical ? ["--historical"] : [])], { cwd: root, stdio: "inherit" });
+  }
+  verify("run_index_partitions", ["--verify", results("index-partitions")]);
+  verify("check_gateway_load", configs.map(([name]) => results(name)));
+  const partitions = load("index-partitions");
+  const tables = deployments(partitions, configs.map(([name]) => load(name)));
+  for (const [name, text] of Object.entries(tables)) {
+    if (update) writeFileSync(docs(name), text);
+    else verifyTable(name, text, readFileSync(docs(name), "utf8"));
+  }
+  console.log("Verified partition and gateway build and tables for", partitions.source.commit,
+    historical ? "(historical only)" : "(matches checkout)");
 }
-console.log("Verified partition and gateway build and tables for", partitions.source.commit,
-  historical ? "(historical only)" : "(matches checkout)");

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Two loopback gateways use encrypted core RPC. Add --raft for three core processes.
 import assert from "node:assert/strict";
+import { barrierWindow } from "./file_barriers.mjs";
 import { execFile, spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -394,10 +395,13 @@ async function run() {
     assert.equal(watch.ack.snapshot[0].payload.marker, "seed");
     watchers.push(watch);
   }));
+  const readCores = () => Promise.all(cores.map(port => admin(port, "/metrics?format=json")));
+  let before;
   let sampleAt = 0;
   for (let round = -warmup; round < rounds; round++) {
     const measured = round >= 0;
     if (round === 0) {
+      before = await readCores();
       origin = now();
       await sampleMemory();
       if (maintenance) builds = buildIndexes(a, cores).catch(err => errors.push(err));
@@ -439,6 +443,7 @@ async function run() {
     }
   }
   const measuredEnd = sinceStart();
+  const after = await readCores();
   const indexes = await builds;
   await sampleMemory();
   if (errors.length) throw errors[0];
@@ -454,7 +459,8 @@ async function run() {
   if (errors.length) throw errors[0];
   assert.equal(metrics.individual_delivery.length, clients.length * rounds);
   const result = {
-    storage, source,
+    format: 2, storage, source,
+    file_barriers: before.map((start, i) => barrierWindow(start, after[i])),
     node: process.version, os: platform() + " " + release(), cpu: cpus()[0]?.model, arch: arch(),
     ...binary,
     configuration: {

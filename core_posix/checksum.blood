@@ -128,6 +128,9 @@ pub layer NativeChecksums: zdb_core.io.storage_io.StorageIo needs {
     fn set_recovery_issue(issue: Option<zdb_core.io.storage_io.RecoveryIssue>) {
         zdb_core.io.storage_io.StorageIo.set_recovery_issue(issue)
     }
+    fn file_barriers() -> Option<zdb_core.io.storage_io.FileBarriers> {
+        zdb_core.io.storage_io.StorageIo.file_barriers()
+    }
     fn recovery_issue() -> Option<zdb_core.io.storage_io.RecoveryIssue> {
         zdb_core.io.storage_io.StorageIo.recovery_issue()
     }

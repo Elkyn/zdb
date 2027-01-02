@@ -58,6 +58,14 @@ export function barrierSummary(runs) {
 
 export function renderTables(reports, original) {
   let text = original;
+  for (const name of ["storage-maintenance", "range-coverage", "wal-rollover"]) {
+    const link = "(../bench/results/" + name + ".json) at commit `";
+    const at = text.indexOf(link);
+    assert(at >= 0 && text.lastIndexOf(link) === at, "missing or ambiguous commit for " + name);
+    const start = at + link.length;
+    assert(/^[0-9a-f]{12}`/.test(text.slice(start)), "invalid commit for " + name);
+    text = text.slice(0, start) + reports[name].source.commit.slice(0, 12) + text.slice(start + 12);
+  }
   function table(header, rows) {
     const lines = text.split("\n");
     const at = lines.findIndex(line => line.startsWith("| " + header + " |"));

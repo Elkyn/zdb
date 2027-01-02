@@ -4,6 +4,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deployments, reportNote, verifyTable } from "./verify_deployments.mjs";
+import { barrierTotals } from "./file_barriers.mjs";
 import { barrierSummary } from "./verify_storage_set.mjs";
 
 function sample(policy, primary, fallback = 0, failed = 0) {
@@ -47,5 +49,44 @@ test("every published runner rejects a report naming a different Git tree", t =>
     const result = spawnSync(process.execPath, [runner, ...flag, copy, "--historical"], { encoding: "utf8" });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /recorded source tree/);
+  }
+});
+
+test("deployment tables reject mixed binaries, missing counters and changed values", () => {
+  const read = stem => JSON.parse(readFileSync(new URL("../results/" + stem + ".json", import.meta.url)));
+  const index = read("index-partitions");
+  const gateways = ["gateway-48", "gateway-96", "gateway-raft-prebuilt", "gateway-raft-maintenance"].map(read);
+  const tables = deployments(index, gateways);
+  for (const [name, rendered] of Object.entries(tables)) {
+    const changed = rendered.replace(/(\| (?:Active only|\[Standalone\]\(\.\.\/bench\/results\/gateway-48\.json\)) \| )\d+/, (_, prefix) => prefix + "9999");
+    assert.notEqual(rendered, changed);
+    assert.throws(() => verifyTable(name, rendered, changed), /table or source mismatch/);
+    const wrongSource = rendered.replace(/Measured at `[a-f0-9]{12}`/, "Measured at `000000000000`");
+    assert.throws(() => verifyTable(name, rendered, wrongSource), /table or source mismatch/);
+  }
+  const original = gateways[0].binary_sha256;
+  gateways[0].binary_sha256 = "0".repeat(64);
+  assert.throws(() => deployments(index, gateways));
+  gateways[0].binary_sha256 = original;
+  gateways[0].format = 2;
+  delete gateways[0].file_barriers;
+  assert.throws(() => deployments(index, gateways));
+});
+
+test("deployment notes distinguish configuration, file fallback and WAL accounting", () => {
+  const report = { source: { commit: "a".repeat(40) }, platform: ["darwin", "arm64", "25"],
+    cpu: "M5", node: "26", storage: {}, durability: "F_FULLFSYNC" };
+  assert.match(reportNote(report), /did not record barrier counts/);
+  const before = { wal_separate_watermark: 0, file_fullfsync_total: 9, file_fdatasync_total: 0,
+    file_fsync_fallback_total: 2, file_barrier_failures_total: 0, wal_segment_syncs_total: 7,
+    wal_watermark_syncs_total: 0 };
+  const after = { ...before, file_fullfsync_total: 20, file_fsync_fallback_total: 5, wal_segment_syncs_total: 19 };
+  const text = reportNote(report, [{ before, after }], 12);
+  assert.match(text, /11 `F_FULLFSYNC` calls, 0 `fdatasync` calls, 3 `fsync` fallbacks/);
+  assert.match(text, /12 segment syncs and 0 separate watermark syncs/);
+  for (const bad of [{ file_fullfsync_total: 8 }, { file_barrier_failures_total: 1 },
+    { file_fsync_fallback_total: undefined }, { wal_separate_watermark: 1 }, { wal_segment_syncs_total: 10 },
+    { file_fdatasync_total: 1 }, { wal_watermark_syncs_total: 1 }]) {
+    assert.throws(() => barrierTotals([{ before, after: { ...after, ...bad } }], "darwin", 12));
   }
 });

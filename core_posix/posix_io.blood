@@ -593,6 +593,15 @@ pub layer PosixStorageLayer(
     fn set_recovery_issue(issue: Option<zdb_core.io.storage_io.RecoveryIssue>) {
         std.sync.Shared.with_mutex(state) { mut st => st.recovery = issue }
     }
+    fn file_barriers() -> Option<zdb_core.io.storage_io.FileBarriers> {
+        let totals = std.sync.Shared.with_mutex(state) { st => st.syncs }
+        .Some(zdb_core.io.storage_io.FileBarriers {
+            fullfsync: if std.os.linux() { 0u64 } else { totals.primary },
+            fdatasync: if std.os.linux() { totals.primary } else { 0u64 },
+            fallback: totals.fallback,
+            failed: totals.failed,
+        })
+    }
     fn recovery_issue() -> Option<zdb_core.io.storage_io.RecoveryIssue> {
         std.sync.Shared.with_mutex(state) { st => st.recovery }
     }
@@ -651,6 +660,11 @@ test "PosixStorageIo basic file lifecycle" {
             zdb_core.io.storage_io.StorageIo.fsync(h)?
             let syncs = posix.sync_stats()
             assert syncs.primary + syncs.fallback == 1u64 && syncs.failed == 0u64
+            let observed = zdb_core.io.storage_io.StorageIo.file_barriers().get()?
+            assert observed.fullfsync + observed.fdatasync == syncs.primary
+            assert observed.fallback == syncs.fallback && observed.failed == syncs.failed
+            if std.os.linux() { assert observed.fullfsync == 0u64 }
+            else { assert observed.fdatasync == 0u64 }
             assert zdb_core.io.storage_io.StorageIo.file_size(h)? == 9
 
             let buf: [u8; 16] = [0u8; 16]

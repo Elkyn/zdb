@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { barrierTotals } from "./file_barriers.mjs";
 import { verifyBuild, verifySource } from "./source_id.mjs";
 import { readFile } from "node:fs/promises";
 
@@ -9,8 +10,12 @@ export function summarize(values) {
   return { n: v.length, p50: quantile(.50), p95: quantile(.95), p99: quantile(.99), max: v.at(-1) };
 }
 
-export function checkGatewayLoad(run) {
+export function checkGatewayLoad(run, historical = false) {
   const { configuration: c, writes, latency, samples_us: metrics, indexes, memory } = run;
+  if (!historical || run.format === 2 || run.file_barriers) {
+    assert.equal(run.file_barriers.length, c.cores);
+    barrierTotals(run.file_barriers, run.os.split(" ")[0], c.rounds);
+  }
   const clients = c.perGateway * c.gateways;
   assert.equal(writes.length, c.rounds);
   for (const [key, ops] of Object.entries({
@@ -92,7 +97,7 @@ if (import.meta.main) {
       verifyBuild(run, "hemefox");
       verifySource(run, { historical });
     }
-    checkGatewayLoad(run);
+    checkGatewayLoad(run, historical);
     console.log(file, run.latency.individual_delivery.n, "deliveries verified");
   }
 }

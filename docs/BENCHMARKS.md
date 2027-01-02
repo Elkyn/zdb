@@ -84,7 +84,7 @@ The record contains the commit and tree IDs, SHA-256 digests of the archive, inp
 
 ## Indexed writes as partition count grows
 
-Measured at `6cd21eb30f70` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. The server used `F_FULLFSYNC` with an inline watermark.
+Measured at `6cd21eb30f70` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. The server was configured for `F_FULLFSYNC` with an inline WAL watermark. These runs did not record barrier counts.
 
 The [raw results](../bench/results/index-partitions.json) measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.
 
@@ -181,7 +181,7 @@ node bench/compare/run_index_catchup.mjs --verify build/results/catchup.json
 node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-catchup.json --historical
 ```
 
-The runner alternates the two index types and the order of the direct and executor measurements. It launches six processes per index and measurement, 24 in all. Each process starts a fresh on-disk database. It builds one index over 1,024 rows and appends 4,096 records and their journal events with eight events per revision. Setup uses 128 records per durable batch and a separate WAL metadata barrier. Setup and final row verification are outside the measured interval.
+The runner alternates the two index types and the order of the direct and executor measurements. It launches six processes per index for each of three measurements, 36 in all. Each process starts a fresh on-disk database. It builds one index over 1,024 rows and appends 4,096 records and their journal events with eight events per revision. Setup uses 128 records per durable batch and a separate WAL metadata barrier. Setup and final row verification are outside the measured interval.
 
 ### Direct index searches
 
@@ -204,6 +204,10 @@ The report gives the median of six per-process p99 estimates in each phase, the 
 A second set of processes runs authenticated queries through `Executor.execute`. Two readers leave a common start gate and request the newly committed revision, 640. The timer covers planning, any replay or contention, policy checks, ranking and fetching records. The harness does not record which reader applied changes or how much time either spent waiting. It excludes request encoding, transport and response serialization.
 
 Each process first runs 128 queries at revision 128, then the two queries that need revision 640, then 128 more queries at revision 640. The policy checks `record.owner == auth.uid`. Every sixteenth row belongs to a different user. The harness checks the index plan, revision and ownership of all ten results for each query. It times each query separately. The table shows the median shorter and longer durations across the six pairs, the longest single query and the median p99 for each warm phase.
+
+### Online index installation
+
+Run `build/bin/hemefox-bench --handoff-fulltext` or `--handoff-vector` for one local build. A second index scans 128 records per page. The first index starts 4,096 events behind. The worker times each step after acquiring the exclusive lock through its release, including durable checkpoint writes. The benchmark adds eight records after the first index catches up and checks both indexes after installation. The run uses prepared record and journal batches on disk. It excludes the network and authentication.
 
 ### Recorded results
 

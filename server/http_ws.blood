@@ -3234,10 +3234,11 @@ pub fn dispatch_http_route(
             .Some(a) => a.contains("application/json"),
             .None => false,
         }
+        let durability = zdb_server.metrics.observe_durability(rt.lsm)
         if wants_json {
-            return zdb_server.admin_http.HttpResponseData.json(200u16, rt.metrics.render_json()).protect(stamp)
+            return zdb_server.admin_http.HttpResponseData.json(200u16, rt.metrics.render_json(durability)).protect(stamp)
         }
-        return zdb_server.admin_http.HttpResponseData.bytes(200u16, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(rt.metrics.render_prometheus())).protect(stamp)
+        return zdb_server.admin_http.HttpResponseData.bytes(200u16, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(rt.metrics.render_prometheus(durability))).protect(stamp)
     }
 
     let response = zdb_server.admin_http.handle_http_request(rt, head, body, auth_opt, has_adm_tok)

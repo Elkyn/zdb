@@ -1017,6 +1017,10 @@ pub fn LsmEngine.database_epoch(eng: LsmEngine) -> u64 {
     std.sync.Shared.with(eng.database_epoch_atomic) { a => a.load(.Acquire) }
 }
 
+pub fn LsmEngine.separate_wal_watermark(eng: LsmEngine) -> bool {
+    eng.config.wal_sync_durable_meta_per_commit
+}
+
 pub fn LsmEngine.wal_sync_counts(eng: LsmEngine) -> zdb_core.storage.wal.WalSyncCounts {
     eng.wal.sync_counts()
 }

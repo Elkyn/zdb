@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Indexes and restore
 
+- Direct full-text and vector searches return `IndexNotFound` when the requested image has not been loaded. A loaded index with no matches still returns an empty result.
+- Index validation with `repair=false` leaves full-text and vector images untouched and reports `ValidationMismatch` on revision or definition drift.
+- Snapshot installation checks access policies and partition assignments before replacing records. Moves and splits preserve stored geographic index layouts.
 - New geographic indexes accept up to eight equality fields followed by an ascending point field. Levels must be in the range 1–30. Existing catalog entries remain readable and droppable.
 - Restore returns HTTP 404 with `wal_not_found` for missing WAL history and HTTP 400 with `target_not_reached` when the available log ends before the requested sequence or time. The CLI includes the error code in its log.
 

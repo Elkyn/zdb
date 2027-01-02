@@ -150,7 +150,7 @@ node bench/compare/run_gateway_load.mjs --raft --maintenance > build/gateway-raf
 node bench/compare/check_gateway_load.mjs build/gateway*.json
 ```
 
-Measured at `6cd21eb30f70` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. The server used `F_FULLFSYNC` with an inline watermark.
+Measured at `6cd21eb30f70` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. The server was configured for `F_FULLFSYNC` with an inline WAL watermark. These runs did not record barrier counts.
 
 The client and all servers shared one machine with 48 GiB of RAM and an internal SSD. Each write included a 256-byte text field. The driver generates temporary HS256 credentials and uses owner-based policies, encrypted core RPC and plain WebSockets on loopback. Keep these listeners local.
 
