@@ -75,23 +75,23 @@ The [48 checkpoint captures and 336 archive polls](../bench/results/storage-main
 
 | L0 files at start | Capture median (ms) | Slowest capture (ms) |
 | ---: | ---: | ---: |
-| 0 | 14.760 | 21.750 |
-| 1 | 14.886 | 15.726 |
-| 2 | 15.694 | 16.805 |
-| 3 | 16.676 | 18.353 |
-| 4 | 17.220 | 18.483 |
-| 5 | 17.415 | 18.564 |
-| 6 | 17.754 | 18.520 |
-| 7 | 17.657 | 18.352 |
+| 0 | 15.915 | 16.877 |
+| 1 | 15.993 | 19.614 |
+| 2 | 16.311 | 17.302 |
+| 3 | 18.080 | 18.863 |
+| 4 | 19.521 | 22.509 |
+| 5 | 19.231 | 19.710 |
+| 6 | 18.582 | 20.244 |
+| 7 | 19.519 | 20.261 |
 
 Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. The elapsed column is the median total time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.
 
 | Value | Upload threshold | Uploads | New bytes | Segment bytes sent | Max lag (writes) | Elapsed (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 384.881 |
-| 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 69.795 |
-| 64 KiB | Every change | 21 | 1,377,028 | 15,147,468 | 0 | 423.301 |
-| 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 130.191 |
+| 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 400.879 |
+| 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 87.728 |
+| 64 KiB | Every change | 21 | 1,377,028 | 15,147,468 | 0 | 440.215 |
+| 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 134.971 |
 
 ### Continuous archiving
 
@@ -242,14 +242,14 @@ The [range measurements](../bench/results/range-coverage.json) time one in-memor
 
 | Ranges | Shape | Engine ns | Direct scan ns |
 | ---: | --- | ---: | ---: |
-| 8 | Disjoint | 25.1 | 22.9 |
-| 8 | Overlapping | 27.2 | 24.6 |
-| 128 | Disjoint | 52.8 | 329.0 |
-| 128 | Overlapping | 153.6 | 363.2 |
-| 2,048 | Disjoint | 116.7 | 5567.5 |
-| 2,048 | Overlapping | 1055.0 | 6637.5 |
-| 8,192 | Disjoint | 162.1 | 21542.4 |
-| 8,192 | Overlapping | 2460.8 | 25277.7 |
+| 8 | Disjoint | 26.4 | 24.5 |
+| 8 | Overlapping | 26.6 | 24.6 |
+| 128 | Disjoint | 55.2 | 328.2 |
+| 128 | Overlapping | 155.9 | 365.2 |
+| 2,048 | Disjoint | 115.8 | 5572.2 |
+| 2,048 | Overlapping | 1060.7 | 6632.2 |
+| 8,192 | Disjoint | 161.6 | 21517.0 |
+| 8,192 | Overlapping | 2485.3 | 25245.8 |
 
 Each range has a different start key and sequence. Disjoint ranges cover every other key. Overlapping ranges each cover half the key space. One third of probes use an earlier snapshot. The timed loop includes generating the key, selecting the snapshot and accumulating a checksum. Insertion, disk I/O and document lookup are excluded. The report records one construction time per fixture. The checker recomputes the sums independently.
 
@@ -313,10 +313,10 @@ The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 (ms) | Rotating p50 / p95 / p99 (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.91 / 4.20 / 4.28 | 19.82 / 20.85 / 22.05 |
-| 64 KiB | 16 KiB | Separate | 616 | 204 | 6.99 / 8.04 / 8.11 | 23.89 / 24.94 / 27.06 |
-| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.92 / 4.22 / 4.62 | 28.95 / 31.78 / 35.91 |
-| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.95 / 8.09 / 9.01 | 31.91 / 33.82 / 36.27 |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.89 / 4.21 / 4.30 | 19.88 / 21.13 / 25.98 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.02 / 8.06 / 10.99 | 24.01 / 25.99 / 29.17 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.83 / 4.69 / 5.37 | 27.92 / 33.85 / 35.31 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 6.99 / 8.01 / 8.10 | 31.82 / 33.22 / 34.00 |
 
 Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
 
