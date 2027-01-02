@@ -638,6 +638,43 @@ priv fn prh_close_state(move sh: std.sync.Shared<std.sync.Mutex<PartitionRealtim
     }
 }
 
+// A configured fallback threshold can lower each refill's scan
+// allowance. Never let it raise the per-subscription work limit.
+priv fn realtime_query_budget(
+    budget: zdb_core.realtime.types.RealtimeBudget,
+    counted: bool,
+) -> zdb_core.query.budgets.QueryBudget {
+    let allow_fb = budget.unindexed_scan_threshold > 0u64
+    let mode_cap = if counted { budget.max_count_scan_records.to_u64() } else { budget.max_scan_records }
+    zdb_core.query.budgets.QueryBudget {
+        max_results: std.num.min(budget.max_results, std.u32.MAX.to_u64()).to_u32(),
+        max_partitions: std.num.min(budget.max_partitions, 1u64).to_u32(),
+        max_or_branches: std.num.min(budget.max_or_branches, zdb_core.query.budgets.default_max_or_branches.to_u64()).to_u32(),
+        max_scan_records: if allow_fb { std.num.min(budget.unindexed_scan_threshold, mode_cap) } else { mode_cap },
+        max_total_scan_records: if counted { mode_cap } else { budget.max_total_scan_records },
+        max_rls_filtered_per_branch: if counted { budget.max_count_rls_filtered_per_branch } else { budget.max_rls_filtered_per_branch },
+        max_total_rls_filtered: if counted { budget.max_count_total_rls_filtered } else { budget.max_total_rls_filtered },
+        max_bm25_rls_candidates: budget.max_bm25_rls_candidates,
+        max_geo_radius_meters: budget.max_geo_radius_meters,
+        allow_fallback_scan: allow_fb,
+        unindexed_scan_threshold: budget.unindexed_scan_threshold,
+    }
+}
+
+test "realtime refills preserve the single partition and mode-specific ceilings" {
+    let budget = zdb_core.realtime.types.RealtimeBudget {
+        max_partitions: 32u64, max_or_branches: 2u64, unindexed_scan_threshold: 10_000u64,
+    }
+    let page = realtime_query_budget(budget, false)
+    let count = realtime_query_budget(budget, true)
+    assert page.max_partitions == 1u32 && page.max_or_branches == 2u32
+    assert page.max_scan_records == 1_000u64 && page.max_total_scan_records == 16_000u64
+    assert count.max_scan_records == 10_000u64 && count.max_total_scan_records == 100_000u64
+    assert count.max_rls_filtered_per_branch == 32_768u64 && count.max_total_rls_filtered == 65_536u64
+    let zero = realtime_query_budget(zdb_core.realtime.types.RealtimeBudget { max_partitions: 0u64 }, false)
+    assert zero.max_partitions == 0u32 && !zero.allow_fallback_scan
+}
+
 pub layer PartitionRealtimeHostLayer(
     move state: std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>>,
 ) : zdb_core.realtime.types.RealtimeHost needs { zdb_core.io.storage_io.StorageIo } {
@@ -800,35 +837,22 @@ pub layer PartitionRealtimeHostLayer(
     ) -> zdb_core.realtime.types.RealtimeQueryOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
         let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
         defer pe.close()
-        let spec = zdb_core.realtime.view_maintainer.OwnedQuerySpec.from_ast(ast)
-        let pc_copy: Option<zdb_core.codec.wire_codec.PageCursor> = match page_cursor {
-            .Some(pc) => .Some(pc.clone()),
-            .None => .None,
+        try {
+            zdb_core.realtime.engine.validate_watch_query(ast, budget)?
+        } catch {
+            zdb_core.realtime.engine.RealtimeError.TooManyPartitions => fail zdb_core.realtime.types.RealtimeHostError.TooManyPartitions,
+            _ => fail zdb_core.realtime.types.RealtimeHostError.QueryExecutionFailed,
         }
-        let eff_ast = spec.as_full_query_ast(limit_override, pc_copy)
-        eff_ast.projection = ast.projection.clone()
-        eff_ast.count_only = ast.count_only
-        eff_ast.include_refs = ast.include_refs.clone()
+        let eff_ast = ast.clone()
+        if limit_override is .Some(n) { eff_ast.limit = .Some(n) }
+        eff_ast.page_cursor = page_cursor.clone()
         let eff_ob_copy1 = eff_ast.order_by.clone()
         let eff_ob_copy2 = eff_ast.order_by.clone()
         let auth_ctx: Option<zdb_core.security.jwt.AuthContext> = match auth {
             .Some(ra) => .Some(auth_from_rt(ra)),
             .None => .None,
         }
-        let allow_fb = budget.unindexed_scan_threshold > 0u64
-        let counted = eff_ast.count_only
-        let mode_cap = if counted { budget.max_count_scan_records.to_u64() } else { budget.max_scan_records }
-        let qbudget = zdb_core.query.budgets.QueryBudget {
-            max_results: budget.max_results.to_u32(),
-            max_scan_records: if allow_fb { std.num.min(budget.unindexed_scan_threshold, mode_cap) } else { mode_cap },
-            max_total_scan_records: if counted && eff_ast.collection_group is .None { mode_cap } else { budget.max_total_scan_records },
-            max_rls_filtered_per_branch: if counted { budget.max_count_rls_filtered_per_branch } else { budget.max_rls_filtered_per_branch },
-            max_total_rls_filtered: if counted { budget.max_count_total_rls_filtered } else { budget.max_total_rls_filtered },
-            max_bm25_rls_candidates: budget.max_bm25_rls_candidates,
-            max_geo_radius_meters: budget.max_geo_radius_meters,
-            allow_fallback_scan: allow_fb,
-            unindexed_scan_threshold: budget.unindexed_scan_threshold,
-        }
+        let qbudget = realtime_query_budget(budget, eff_ast.count_only)
         let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
             .Ok(zdb_core.query.executor.Executor.execute(pe, eff_ast, auth_ctx, qbudget)?)
         } catch {

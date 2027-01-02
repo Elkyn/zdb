@@ -1039,8 +1039,16 @@ public final class OfflineStore: @unchecked Sendable {
         let previousMeta = meta
         for path in seed.records.keys { records.removeValue(forKey: path) }
         meta.databaseEpoch = epoch
-        meta.partitionRevisions[id] = revision
-        meta.partitionCheckpoints[id] = PartitionJournalCheckpoint(revision: revision, ordinal: nil)
+        // Earlier pulls have already applied this checkpoint. Never
+        // lose a split revision's ordinal to a masked empty page.
+        let previous = seed.checkpoint ?? seed.revision.map { PartitionJournalCheckpoint(revision: $0) }
+        if seed.epoch == epoch, let previous, previous.revision >= revision {
+            meta.partitionCheckpoints[id] = previous
+            meta.partitionRevisions[id] = previous.revision
+        } else {
+            meta.partitionCheckpoints[id] = PartitionJournalCheckpoint(revision: revision)
+            meta.partitionRevisions[id] = revision
+        }
         for record in replacements.values { putEnvelopeLocked(record) }
         do {
             try persistLocked()

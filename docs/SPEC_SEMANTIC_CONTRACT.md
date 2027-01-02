@@ -158,7 +158,17 @@ A standalone `fulltext_score` request returns BM25 scores. Scores, ordering and 
 
 Full-text, vector and hybrid search require a concrete collection. The embedded scatter-gather API can apply such a query to a collection on each target. Scores are local to each target. These search modes cannot be combined with `collection_group`.
 
-Vector indexes support up to 4,096 dimensions. Search is exact through 256 active vectors. Larger indexes use approximate HNSW. The default graph degree parameter is 16 and the construction search width is 100. Increasing either raises indexing work. Graph search returns at most 1,000 neighbors and caps its search width at 1,024. Exact search breaks distance ties by path. The approximate search uses slot order when retaining equally distant candidates in its beam, then orders the surviving ties by path. The index must match the field, dimensions and distance metric. Cosine queries require a nonzero norm. Index traversal, returned distances, distance filters and cursors all use the dot product of vectors normalized in single precision. Equal distances sort by record path. A vector count or explicit field sort scans matching primary records at the pinned snapshot. The plan reports `primary_scan` when a suitable index exists and `fallback_scan` for a permitted unindexed scan. The scan must fit the work limits even when only one row is requested.
+Vector indexes support up to 4,096 dimensions. Search is exact through 256 active vectors. Larger indexes use approximate HNSW. The default graph degree parameter is 16 and the construction search width is 100. Increasing either raises indexing work. Graph search returns at most 1,000 neighbors and caps its search width at 1,024. Exact search breaks distance ties by path. The approximate search uses slot order when retaining equally distant candidates in its beam, then orders the surviving ties by path. The index must match the field, dimensions and distance metric. Smaller distances rank first.
+
+| Metric | Returned distance |
+| --- | --- |
+| Cosine | One minus the dot product of the unit vectors, clamped at zero |
+| L2 | Sum of squared coordinate differences |
+| Dot | Negative dot product |
+
+Cosine queries require a finite nonzero vector. Normalization uses single precision with a double-precision fallback when the squared norm would overflow or lose precision near zero. The normalized components are stored in single precision. Index traversal, filters and cursors use the same distance as the response. `max_distance` is an inclusive, finite, nonnegative bound in these units. For example, an L2 radius of 3 uses a bound of 9. For Dot, a bound of zero selects nonnegative dot products. A strictly positive minimum dot product cannot be expressed through this option.
+
+A vector count or explicit field sort scans matching primary records at the pinned snapshot. The plan reports `primary_scan` when a suitable index exists and `fallback_scan` for a permitted unindexed scan. The scan must fit the work limits even when only one row is requested.
 
 Distance-ranked index pages cover a candidate window. `has_more` describes that window. A final page cannot certify the absence of more distant rows outside the 1,000-neighbor window. Use a count to get the number of matching rows within the scan budget.
 

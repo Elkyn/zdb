@@ -726,15 +726,12 @@ pub fn Planner.validate_ast(
         if vec.field.len() == 0u64 || vec.field.len() > 256u64 || vec.values.len() == 0u64 || vec.values.len() > zdb_core.query.ast.max_vector_dims.to_u64() {
             fail PlanError.InvalidQueryAst
         }
+        let nonzero = false
         for qv in vec.values.view_of() {
-            if !std.f32.is_finite(qv) {
-                fail PlanError.InvalidQueryAst
-            }
+            if !std.f32.is_finite(qv) { fail PlanError.InvalidQueryAst }
+            if qv != 0.0f32 { nonzero = true }
         }
-        if vec.metric == .Cosine {
-            let magnitude = zdb_core.partition.vector_index.dot_simd(vec.values.view_of(), vec.values.view_of())
-            if magnitude <= 0.0f32 || !std.f32.is_finite(magnitude) { fail PlanError.InvalidQueryAst }
-        }
+        if vec.metric == .Cosine && !nonzero { fail PlanError.InvalidQueryAst }
         if vec.max_distance is .Some(md) {
             if !std.f32.is_finite(md) || md < 0.0f32 {
                 fail PlanError.InvalidQueryAst

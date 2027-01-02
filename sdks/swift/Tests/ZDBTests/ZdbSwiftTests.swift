@@ -1475,6 +1475,7 @@ struct ZdbSwiftTests {
             let afterOrdinal: UInt32?
         }
         var pullCalls: [PullCall] = []
+        var queryPaths: [String] = []
         var handler: (@Sendable (String, UInt64, UInt64?, UInt32?) throws -> SyncPullResp)?
 
         func nextMutationId() -> String { "epoch-m" }
@@ -1483,6 +1484,7 @@ struct ZdbSwiftTests {
         }
         var queryHandler: (@Sendable (QueryRequest) throws -> QueryResponse)?
         func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+            lock.withLock { queryPaths.append(req.path) }
             if let queryHandler { return try queryHandler(req) }
             return QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [], nextPageCursor: nil, includedRefs: [])
         }
@@ -1576,6 +1578,66 @@ struct ZdbSwiftTests {
         _ = try await resumed.reconnect()
         #expect(retry.cachedRecord(at: "/notes/a")?.revision == 11)
         #expect(retry.cachedRecord(at: "/notes/b")?.revision == 12)
+    }
+
+    @Test("An empty watch retains the split checkpoint across expiry, deletion and reopen")
+    func testMaskedEmptyPage() async throws {
+        for gcFloor: UInt64 in [0, 3, 7] {
+            let dir = try makeTempDir("empty_watch")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = try OfflineStore(storageDir: dir)
+            let transport = maskedTransport()
+            let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+            let stop = try await client.at("/notes").orderBy("rank", .asc).watch { _ in }
+            defer { stop() }
+            try store.putRecords([Self.note("deleted", 3)], databaseEpoch: 1)
+            try store.applySyncPull(SyncPullResp(
+                databaseEpoch: 1, currentRevision: 6, gcFloorRevision: 0, securityVersion: 1,
+                events: [], hasMore: true, lastOrdinal: 7
+            ), partitionId: "notes")
+            transport.handler = { id, revision, _, ordinal in
+                #expect(id == "notes" && revision == 6 && ordinal == 7)
+                if revision < gcFloor { throw ZdbError(code: .cursorExpired, message: "expired") }
+                return SyncPullResp(databaseEpoch: 1, currentRevision: revision, gcFloorRevision: 0,
+                                    securityVersion: 1, events: [], lastOrdinal: ordinal, snapshotRequired: true)
+            }
+            transport.queryHandler = { _ in
+                QueryResponse(snapshotRevision: 0, databaseEpoch: 1, count: 0, items: [])
+            }
+            for _ in 0..<2 {
+                let report = try await client.reconnect()
+                #expect(!report.incomplete && !report.epochReset)
+                #expect(report.cursorExpired == (gcFloor == 7))
+                let reopened = try OfflineStore(storageDir: dir)
+                #expect(reopened.cachedRecord(at: "/notes/deleted") == nil)
+                #expect(reopened.partitionCheckpoint(for: "notes") == PartitionJournalCheckpoint(revision: 6, ordinal: 7))
+            }
+            #expect(transport.pullCalls.count == 2)
+            #expect(transport.queryPaths == ["/notes", "/notes/deleted", "/notes"])
+        }
+    }
+
+    @Test("Full query rows replace only the covered document reads")
+    func testCoveredRefreshReads() async throws {
+        let store = try OfflineStore()
+        let transport = maskedTransport()
+        let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+        let stop = try await client.at("/notes").orderBy("rank", .asc).watch { _ in }
+        defer { stop() }
+        let rows = (1...100).map { Self.note(String($0), 3) }
+        try store.putRecords(rows + [Self.note("other", 2)], databaseEpoch: 1)
+        transport.queryHandler = { req in
+            if req.exactGet {
+                return QueryResponse(snapshotRevision: 9, databaseEpoch: 1, count: 1, items: [Self.note("other", 9)])
+            }
+            return QueryResponse(snapshotRevision: 8, databaseEpoch: 1, count: 100, items: rows)
+        }
+        let report = try await client.reconnect()
+        #expect(!report.incomplete)
+        #expect(transport.queryPaths == ["/notes", "/notes/other"])
+        #expect(store.partitionCheckpoint(for: "notes").revision == 8)
+        #expect(rows.allSatisfy { store.cachedRecord(at: $0.path) == $0 })
+        #expect(store.cachedRecord(at: "/notes/other")?.revision == 9)
     }
 
     @Test("Masked recovery pages watched scopes, ignores siblings and refuses an incomplete page set")

@@ -4,7 +4,7 @@ Use `HemefoxClient` to read and write records over WebSocket. `OfflineZdbClient`
 
 ## Build from source
 
-Use Node.js 22.18 or newer and Blood 0.0.28. Run these commands from the repository root. The native compiler and C toolchain are only required for the local engine and integration tests.
+The compiled package requires Node.js 22 or newer. To run TypeScript directly from the checkout, use Node.js 22.18 or newer. Building the server requires Blood 0.0.28. Run these commands from the repository root. The native compiler and C toolchain are only required for the local engine and integration tests.
 
 ```sh
 scripts/build.sh server
@@ -77,6 +77,14 @@ Use a persistent storage adapter if queued writes must survive process exit. The
 A reconnect resumes from each partition’s saved revision and ordinal. When a page cap or a stalled cursor leaves a backlog, `incomplete` is true and `pulledPartitions` excludes the unfinished partition. Reconnect again to continue.
 
 An empty authenticated pull can request a fresh snapshot. The client stages the affected partition’s queries and exact reads before writing them. This emits `onResync` with reason `snapshot_required` and leaves the journal cursor in place. Other partitions continue normally. An epoch change requires rebuilding the whole view. See [change pulls](../../docs/STORAGE.md#resuming-a-change-pull) for the wire contract.
+
+### Recovering an interrupted refresh
+
+Use one live client per storage directory or browser database. The SDK serializes cache writes on one adapter instance. If several tabs or processes need the same store, coordinate ownership before opening it.
+
+During a snapshot refresh the SDK keeps the staged rows in memory and writes a recovery record containing the replacements, query coverage, owner and checkpoint. Allow extra memory and disk space for that second copy. If storage fails, close and reopen the client. On startup it finishes any recorded refresh before exposing the cache. A permission denial discards the affected partition’s cached payloads.
+
+A custom `StorageBackend` must replace each key atomically, preserve acknowledged writes in order and reject storage errors. Return `null` from `get` only for a missing key. The optional `applyCacheUpdates` operation must accept the same batch again after an interruption. Recovery depends on the storage provider retaining acknowledged writes. Browser storage can be evicted.
 
 ## Open a local database
 

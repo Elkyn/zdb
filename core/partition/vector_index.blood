@@ -98,14 +98,37 @@ pub fn l2_squared_simd(a: [f32], b: [f32]) -> f32 {
     sum
 }
 
-// Use exactly the same f32 normalization for the index, scan and cursor.
-// The squared norm already rejects nonfinite input via the SIMD reduction.
-priv fn inverse_norm(src: [f32]) -> Option<f32> {
+// Keep the SIMD common path. Squaring a finite f32 can overflow,
+// underflow or lose most of its precision in the subnormal range.
+// Every finite f32 square and the sum of 4,096 such squares fit in f64.
+@derive(Copy)
+priv enum NormScale {
+    Fast(f32),
+    Wide(f64),
+}
+
+priv fn inverse_norm(src: [f32]) -> Option<NormScale> {
     let squared = dot_simd(src, src)
-    if !std.f32.is_finite(squared) || squared <= 0.0f32 { return .None }
-    let inverse = 1.0f32 / std.f32.sqrt(squared)
-    if !std.f32.is_finite(inverse) { return .None }
-    .Some(inverse)
+    if std.f32.is_finite(squared) && squared >= std.f32.from_bits(0x00800000u32) {
+        return .Some(.Fast(1.0f32 / std.f32.sqrt(squared)))
+    }
+    let wide = 0.0
+    for x in src {
+        let v = x.to_f64()
+        wide = wide + v * v
+    }
+    if !std.f64.is_finite(wide) || wide <= 0.0 { return .None }
+    .Some(.Wide(1.0 / std.f64.sqrt(wide)))
+}
+
+// Use the same rounded unit vectors for indexed and exact scoring.
+priv fn apply_scale(mut data: Vec<f32>, mode: NormScale) {
+    match mode {
+        .Fast(scale) => scale_vector(mut data, scale),
+        .Wide(scale) => {
+            for i in 0u64..data.len() { data[i] = (data[i].to_f64() * scale).to_f32() }
+        }
+    }
 }
 
 priv fn scale_vector(mut data: Vec<f32>, scale: f32) {
@@ -127,7 +150,7 @@ priv fn scale_vector(mut data: Vec<f32>, scale: f32) {
 
 pub fn normalize_owned(mut data: Vec<f32>) -> bool {
     let .Some(inverse) = inverse_norm(data.view_of()) else { return false }
-    scale_vector(mut data, inverse)
+    apply_scale(mut data, inverse)
     true
 }
 
@@ -135,7 +158,7 @@ pub fn normalize_into(src: [f32], mut dst: Vec<f32>) -> bool {
     let .Some(inverse) = inverse_norm(src) else { return false }
     dst.clear()
     for v in src { dst.push(v) }
-    scale_vector(mut dst, inverse)
+    apply_scale(mut dst, inverse)
     true
 }
 
@@ -1310,6 +1333,11 @@ pub fn VectorIndex.stats(vi: VectorIndex, index_id: u32) -> Option<VectorGraphSt
     }
 }
 
+pub struct SearchWindow {
+    pub hits: Vec<VectorHit>,
+    pub exact: bool,
+}
+
 pub fn VectorIndex.search(
     vi: VectorIndex,
     index_id: u32,
@@ -1318,6 +1346,20 @@ pub fn VectorIndex.search(
     ef_search_opt: Option<u64>,
     expected_revision: Option<u64> = .None,
 ) -> Vec<VectorHit> fails { VectorError } {
+    let result = vi.search_window(index_id, query, k, ef_search_opt, expected_revision)?
+    move result.hits
+}
+
+// Capture the search mode with the same graph revision as the returned
+// hits. A wider approximate beam may discover nearer neighbors.
+pub fn VectorIndex.search_window(
+    vi: VectorIndex,
+    index_id: u32,
+    query: [f32],
+    k: u64,
+    ef_search_opt: Option<u64>,
+    expected_revision: Option<u64> = .None,
+) -> SearchWindow fails { VectorError } {
     let def = match zdb_core.partition.index_manager.IndexManager.get_index(vi.index_mgr, index_id) {
         .None => fail VectorError.IndexNotFound,
         .Some(d) => d,
@@ -1341,15 +1383,17 @@ pub fn VectorIndex.search(
         let slot = try { st.graphs.index_of(index_id)? } catch {
             std.NotFound => {
                 let _ = prepare_vector(def.vector_metric, def.vector_dims, query)?
-                return Vec.new()
+                return SearchWindow { hits: Vec.new(), exact: true }
             }
         }
         let outcome: Result<Vec<VectorHit>, VectorError> = .Err(.IndexNotFound)
+        let exact = false
         st.graphs.with_value_mut(slot) { mut graph =>
+            exact = graph.active_count <= exact_scan_threshold
             outcome = try { HnswGraph.search(mut graph, query, k, ef)? }
         }
         match move outcome {
-            .Ok(hits) => move hits,
+            .Ok(hits) => SearchWindow { hits: move hits, exact },
             .Err(e) => fail e,
         }
     }
@@ -1401,6 +1445,17 @@ test "partition_vector_simd_kernels_cosine_l2_dot_normalize" {
     let zero_v: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
     let out_z: Vec<f32> = Vec.new()
     assert !normalize_into(zero_v, mut out_z)
+    for bits in [1u32, 0x007fffffu32, 0x00800000u32, 0x7f7fffffu32] {
+        let x = std.f32.from_bits(bits)
+        let raw = [x, -x]
+        assert normalize_into(raw, mut out_z)
+        let copy = raw.to_vec()
+        assert normalize_owned(mut copy)
+        assert copy == out_z
+        assert approx_eq(dot_simd(copy.view_of(), copy.view_of()), 1.0f32, 0.000001f32)
+    }
+    assert !normalize_into([std.f32.from_bits(0x7f800000u32)], mut out_z)
+    assert !normalize_into([std.f32.from_bits(0x7fc00000u32)], mut out_z)
 }
 
 test "partition_vector_hnsw_multilayer_recall_and_tombstones" {

@@ -6,6 +6,8 @@ Hemefox serves binary WebSocket requests on `/ws` and `/v1/ws`. Use a TLS termin
 
 A subscription follows one document, the direct children of a collection, or a query. Send a `SubscribeReq` with the path and kind. For a query, include its filters, order and limit. Read the initial records and any replayed changes from `SubscribeAck`. Match live `SubscribeDelta` messages by the returned subscription ID. The server holds new events in its bounded queue until it writes the acknowledgement. A gateway keeps each route tied to one core connection. A core reconnect requires fresh routes, even if the endpoint stays the same.
 
+Each subscription reads one partition and follows its journal. Collection-group, aggregate, geographic, vector, hybrid and scored searches use the query API. A query page cursor cannot resume a subscription. Live queries support counts and full-text filters. A refill scans up to 1,000 authorized records per branch for a page or 100,000 for a count. A positive fallback scan threshold can lower those limits. It cannot raise them.
+
 Save a cursor only after applying its data. Keep the entire cursor, including the partition, database epoch, revision, query hash and security version. Reuse it with the same principal and query. Revisions belong to a partition. Two changes in one transaction can have the same revision and different ordinals.
 
 | What the client receives | What to do |

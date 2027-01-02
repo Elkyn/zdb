@@ -1440,6 +1440,9 @@ priv fn handle_json_query(
         }
     }
 
+    if root.get_view("collectionGroup") is .Some(_) && root.get_view("collection_group") is .Some(_) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting collection group aliases")
+    }
     let cg_spec: Option<zdb_core.codec.wire_payloads.CollectionGroupSpec> = {
         let cg_v_opt: Option<view std.json.Value> = match root.get_view("collectionGroup") {
             .Some(v) => .Some(v),
@@ -1459,6 +1462,14 @@ priv fn handle_json_query(
                         scope_prefix: if col_str != "/" { .Some(col_path.clone()) } else { .None },
                     })
                 } else if cgv.is_object() {
+                    if (cgv.get_view("scope_prefix") is .Some(_) && cgv.get_view("scopePrefix") is .Some(_)) ||
+                       (cgv.get_view("min_depth") is .Some(_) && cgv.get_view("minDepth") is .Some(_)) ||
+                       (cgv.get_view("max_depth") is .Some(_) && cgv.get_view("maxDepth") is .Some(_)) ||
+                       (cgv.get_view("collection_id") is .Some(_) && cgv.get_view("collectionId") is .Some(_)) ||
+                       (cgv.get_view("id") is .Some(_) &&
+                           (cgv.get_view("collection_id") is .Some(_) || cgv.get_view("collectionId") is .Some(_))) {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting collection group aliases")
+                    }
                     let cid = j_str(cgv, "collection_id") ?? j_str(cgv, "collectionId") ?? j_str(cgv, "id") ?? {
                         return HttpResponseData.error_json(400u16, "invalid_argument", "collection_group requires collection_id")
                     }
@@ -1490,21 +1501,20 @@ priv fn handle_json_query(
                         }
                         .None => if col_str != "/" { .Some(col_path.clone()) } else { .None },
                     }
-                    let min_d_u64: Option<u64> = match j_u64(cgv, "min_depth") {
-                        .Some(v) => .Some(v),
-                        .None => j_u64(cgv, "minDepth"),
-                    }
-                    let min_d: Option<u16> = match min_d_u64 {
-                        .Some(d) => .Some(std.num.min(d, std.u16.MAX.to_u64()).to_u16()),
-                        .None => .None,
-                    }
-                    let max_d_u64: Option<u64> = match j_u64(cgv, "max_depth") {
-                        .Some(v) => .Some(v),
-                        .None => j_u64(cgv, "maxDepth"),
-                    }
-                    let max_d: Option<u16> = match max_d_u64 {
-                        .Some(d) => .Some(std.num.min(d, std.u16.MAX.to_u64()).to_u16()),
-                        .None => .None,
+                    let min_d: Option<u16> = .None
+                    let max_d: Option<u16> = .None
+                    for key in ["min_depth", "minDepth", "max_depth", "maxDepth"] {
+                        if cgv.get_view(key) is .Some(v) {
+                            let d = v.as_u64() ?? 0u64
+                            if d < 2u64 || d > zdb_core.model.path.max_depth {
+                                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid collection group depth")
+                            }
+                            if key == "min_depth" || key == "minDepth" {
+                                min_d = .Some(d.to_u16())
+                            } else {
+                                max_d = .Some(d.to_u16())
+                            }
+                        }
                     }
                     .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
                         collection_id: cid,
@@ -2088,11 +2098,11 @@ priv fn handle_json_query(
             let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
             rt.metrics.record_query_with_latency(dur_us, res.explain.records_scanned, res.records.len())
 
-            let exposed_snap_rev: u64 = if is_admin || res.count > 0u64 || res.records.len() > 0u64 {
-                res.explain.snapshot_revision
-            } else {
+            // Use the same effective principal as the executor, including
+            // when an administrator requests an impersonated view.
+            let exposed_snap_rev = if eff_auth is .Some(_) && res.count == 0u64 && res.records.len() == 0u64 {
                 0u64
-            }
+            } else { res.explain.snapshot_revision }
             let b = std.bytes.Bytes.new()
             b.push_str("{\"count\":")
             b.push_u64(res.count)

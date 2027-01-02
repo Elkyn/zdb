@@ -1043,8 +1043,15 @@ class OfflineStore(
         try {
             for (path in seed.records.keys) records.remove(path)
             meta.databaseEpoch = epoch
-            meta.partitionRevisions[id] = revision
-            meta.partitionCheckpoints[id] = PartitionJournalCheckpoint(revision, null)
+            // Earlier pulls have already applied this checkpoint. Never
+            // lose a split revision's ordinal to a masked empty page.
+            val previous = if (seed.epoch == epoch) {
+                seed.checkpoint ?: seed.revision?.let { PartitionJournalCheckpoint(it) }
+            } else null
+            meta.partitionCheckpoints[id] = if (previous != null && previous.revision >= revision) {
+                previous
+            } else PartitionJournalCheckpoint(revision)
+            meta.partitionRevisions[id] = maxOf(revision, meta.partitionCheckpoints.getValue(id).revision)
             for (row in replacements.values) putEnvelopeLocked(row)
             saveLocked()
         } catch (e: Exception) {

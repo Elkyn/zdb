@@ -98,7 +98,11 @@ With a storage directory, the SDK persists cached records, pending writes and ch
 
 Call `reconnect` after restoring connectivity. The client flushes queued writes and resumes each partition from its last saved revision and ordinal. Check `report.incomplete` before treating the local view as current. Call `reconnect` again after a transient failure or when the page limit leaves work pending.
 
-An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client reads cached paths and follows the pages of watched queries in that partition. It publishes the records and checkpoint together. The checkpoint uses the earliest snapshot revision, including zero when a read is masked. A failed fetch keeps the previous view for retry. An explicit permission denial clears the affected partition and returns an error.
+An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client loads the watched query pages first. It then reads each cached or watched path missing from those full records. Projections and counts cannot satisfy a document read. A refresh with **P** query pages and **N** uncovered paths uses **P + N** sequential reads.
+
+Records and the checkpoint are saved together. In the same database epoch, the checkpoint advances only if the earliest completed snapshot is newer. A masked empty page has revision zero and leaves the old revision and ordinal intact. A failed fetch keeps the previous view for retry. An explicit permission denial clears the partition and returns an error.
+
+Check `report.cursorExpired` for a journal position older than the retention window. This also triggers a refresh. If no newer position is visible the next connection may need another refresh. `report.epochReset` indicates a change of database epoch.
 
 Inspect `pendingConflicts()` before retrying a rejected write. A receipt can expire after the original write committed. Repeating an increment with a new mutation ID can apply it twice.
 

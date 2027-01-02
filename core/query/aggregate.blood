@@ -468,6 +468,19 @@ priv fn bytes_to_lookup_str(b: [u8]) -> str {
     std.text.from_utf8(buf) ?? ""
 }
 
+// Table keys retain both their binary encoding and the string used
+// for lookup. Ordered streaming groups have no lookup string.
+pub fn group_memory(
+    encoded_bytes: u64,
+    lookup_bytes: u64,
+    key_values: [zdb_core.model.value.Value],
+    expressions: u64,
+) -> u64 {
+    let bytes = encoded_bytes + lookup_bytes + 64u64 + expressions * 64u64
+    for key in key_values { bytes = bytes + estimate_value_mem_bytes(key) }
+    bytes
+}
+
 pub fn AggTable.add_record(mut tbl: AggTable, payload: zdb_core.model.value.Value) fails { AggError } {
     let key_vals: Vec<zdb_core.model.value.Value> = Vec.with_capacity(tbl.spec.group_by.len())
     for gb in tbl.spec.group_by.view_of() {
@@ -482,11 +495,8 @@ pub fn AggTable.add_record(mut tbl: AggTable, payload: zdb_core.model.value.Valu
             if tbl.groups.len() >= tbl.max_groups.to_u64() {
                 fail AggError.TooManyGroups
             }
-            let key_mem: u64 = encoded_key.len() + 64u64 + (tbl.spec.exprs.len() * 64u64)
-            for kv in key_vals.view_of() {
-                key_mem = key_mem + estimate_value_mem_bytes(kv)
-            }
-            if tbl.used_bytes + key_mem > tbl.max_memory_bytes {
+            let key_mem = group_memory(encoded_key.len(), map_key.len(), key_vals.view_of(), tbl.spec.exprs.len())
+            if key_mem > tbl.max_memory_bytes - tbl.used_bytes {
                 fail AggError.MemoryLimitExceeded
             }
             tbl.used_bytes = tbl.used_bytes + key_mem
@@ -517,8 +527,9 @@ pub fn AggTable.add_record(mut tbl: AggTable, payload: zdb_core.model.value.Valu
         } else {
             0u64
         }
-        let delta = tbl.groups[g_idx].accs[ei].add_value(val_opt, rem)?
-        tbl.used_bytes = tbl.used_bytes + delta
+        let before = tbl.groups[g_idx].accs[ei].stored_bytes
+        let _ = tbl.groups[g_idx].accs[ei].add_value(val_opt, rem)?
+        tbl.used_bytes = tbl.used_bytes - before + tbl.groups[g_idx].accs[ei].stored_bytes
         ei = ei + 1u64
     }
 }
@@ -534,11 +545,8 @@ pub fn AggTable.merge_partial(mut tbl: AggTable, partial: AggPartialGroup) fails
             if tbl.groups.len() >= tbl.max_groups.to_u64() {
                 fail AggError.TooManyGroups
             }
-            let key_mem: u64 = partial.encoded_key.len() + 64u64 + (tbl.spec.exprs.len() * 64u64)
-            for kv in partial.key_values.view_of() {
-                key_mem = key_mem + estimate_value_mem_bytes(kv)
-            }
-            if tbl.used_bytes + key_mem > tbl.max_memory_bytes {
+            let key_mem = group_memory(partial.encoded_key.len(), map_key.len(), partial.key_values.view_of(), tbl.spec.exprs.len())
+            if key_mem > tbl.max_memory_bytes - tbl.used_bytes {
                 fail AggError.MemoryLimitExceeded
             }
             tbl.used_bytes = tbl.used_bytes + key_mem
@@ -571,8 +579,9 @@ pub fn AggTable.merge_partial(mut tbl: AggTable, partial: AggPartialGroup) fails
         } else {
             0u64
         }
-        let delta = tbl.groups[g_idx].accs[ei].merge_from(partial.accs[ei], rem)?
-        tbl.used_bytes = tbl.used_bytes + delta
+        let before = tbl.groups[g_idx].accs[ei].stored_bytes
+        let _ = tbl.groups[g_idx].accs[ei].merge_from(partial.accs[ei], rem)?
+        tbl.used_bytes = tbl.used_bytes - before + tbl.groups[g_idx].accs[ei].stored_bytes
         ei = ei + 1u64
     }
 }
@@ -913,4 +922,39 @@ test "aggregate_i128_neumaier_overflow_empty_sum_and_type_mismatch" {
             _ => assert false,
         }
     }
+}
+
+test "aggregate min and max release replaced bytes and account for lookup keys" {
+    let spec = zdb_core.codec.wire_payloads.AggregateSpec {
+        group_by: ["group"],
+        aggs: [
+            zdb_core.codec.wire_payloads.AggExpr { op: .Min, field: .Some("low"), alias: "lo" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Max, field: .Some("high"), alias: "hi" },
+        ],
+    }
+    let direct = AggTable.init(spec, 1u32, 4096u64)
+    let merged = AggTable.init(spec, 1u32, 4096u64)
+    let largest = 0u64
+    for pair in [("cccccccc", "xxxxxxxx"), ("b", "y"), ("aaaaaaaa", "zzzzzzzz")] {
+        let row = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "group", value: .String("alpha") },
+            zdb_core.model.value.Field { key: "low", value: .String(pair.0.clone()) },
+            zdb_core.model.value.Field { key: "high", value: .String(pair.1.clone()) },
+        ])?
+        let partial = AggTable.init(spec, 1u32, 4096u64)
+        partial.add_record(row)?
+        let part = partial.groups[0]
+        let expected = 64u64 + 128u64 + part.encoded_key.len() * 3u64 + 21u64 + 32u64 + pair.0.len() + pair.1.len()
+        if largest == 0u64 {
+            largest = expected
+            direct.max_memory_bytes = largest
+            merged.max_memory_bytes = largest
+            let short = AggTable.init(spec, 1u32, largest - 1u64)
+            assert (try { short.add_record(row)? }) is .Err(.MemoryLimitExceeded)
+        }
+        direct.add_record(row)?
+        merged.merge_partial(part)?
+        assert direct.used_bytes == expected && merged.used_bytes == expected
+    }
+    assert direct.used_bytes == largest
 }

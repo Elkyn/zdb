@@ -91,6 +91,7 @@ priv fn get_many_impl(
     max_targets: u64,
     max_bytes: u64,
     fail_on_budget: bool,
+    page_keys: Map<str, bool>,
 ) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
     let boundaries = pe.boundaries_snapshot()
     let raw_seen: Map<str, bool> = Map.new()
@@ -145,7 +146,12 @@ priv fn get_many_impl(
         if seen.get_view_str(rkey) is .Some(_) {
             continue
         }
+        let cycle = page_keys.get_view_str(rkey) is .Some(_)
         seen.insert(move rkey, true)
+        if cycle {
+            results.push(RefResult { path: resolved.boundary_path.clone(), status: .CycleSkipped, record: .None })
+            continue
+        }
 
         let env_opt: Option<zdb_core.model.record.RecordEnvelope> = try {
             zdb_core.partition.partition_engine.PartitionEngine.get_envelope_in_partition(
@@ -224,7 +230,7 @@ pub fn RefResolver.get_many_checked(
     max_targets: u64,
     max_bytes: u64,
 ) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
-    get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, true)?
+    get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, true, Map.new())?
 }
 
 pub fn RefResolver.get_many(
@@ -236,45 +242,33 @@ pub fn RefResolver.get_many(
     max_bytes: u64,
 ) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } {
     try {
-        get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, false)?
+        get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, false, Map.new())?
     } catch {
         _ => Vec.new()
     }
 }
 
-priv fn check_cycle_target(
-    boundaries: zdb_core.model.path.BoundaryRegistry,
-    p: zdb_core.model.path.Path,
-    base_keys: Map<str, bool>,
-    mut seen_cycle: Map<str, bool>,
-    mut results: Vec<RefResult>,
-) -> bool {
-    let ref_res_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
-        Option.Some(zdb_core.model.path.BoundaryRegistry.resolve(boundaries, p)?)
-    } catch {
-        zdb_core.model.path.BoundaryError.InvalidPattern |
-        zdb_core.model.path.BoundaryError.NoMatchingBoundary => Option.None
+// A merged page can contain records from several boundary registries.
+// Each stored envelope identifies its own resolved document.
+pub fn RefResolver.page_keys(
+    records: [zdb_core.model.record.RecordEnvelope],
+) -> Map<str, bool> {
+    let keys: Map<str, bool> = Map.new()
+    for rec in records {
+        keys.insert(make_resolved_key(rec.partition_id, rec.path), true)
     }
-    match ref_res_opt {
-        .Some(r) => {
-            if r.subpath.len() == 0u64 {
-                let rk = make_resolved_key(r.partition_id, r.boundary_path)
-                if base_keys.get_view_str(rk) is .Some(_) {
-                    if !(seen_cycle.get_view_str(rk) is .Some(_)) {
-                        seen_cycle.insert(move rk, true)
-                        results.push(RefResult {
-                            path: r.boundary_path.clone(),
-                            status: .CycleSkipped,
-                            record: .None,
-                        })
-                    }
-                    return true
-                }
-            }
-            false
-        }
-        .None => false,
-    }
+    keys
+}
+
+pub fn RefResolver.get_page_refs_checked(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    targets: [zdb_core.model.path.Path],
+    page_keys: Map<str, bool>,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: u64,
+    max_bytes: u64,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
+    get_many_impl(pe, targets, auth, .Some(snapshot_seq), max_included_targets, max_bytes, true, page_keys)?
 }
 
 // Count each raw path once, including aliases and cycles. Deduplicate borrowed
@@ -291,36 +285,11 @@ priv fn collect_ref_path(
     paths.push(p.clone())
 }
 
-priv fn resolve_included_refs_impl(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
+pub fn RefResolver.collect_paths(
     base_records: [zdb_core.model.record.RecordEnvelope],
     include_refs: [str],
-    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
-    snapshot_seq: Option<u64>,
     max_targets: u64,
-    max_bytes: u64,
-    fail_on_budget: bool,
-) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
-    if include_refs.len() == 0u64 || base_records.len() == 0u64 {
-        return Vec.new()
-    }
-    let boundaries = pe.boundaries_snapshot()
-    let base_keys: Map<str, bool> = Map.new()
-    for rec in base_records {
-        let base_res_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
-            Option.Some(zdb_core.model.path.BoundaryRegistry.resolve(boundaries, rec.path)?)
-        } catch {
-            zdb_core.model.path.BoundaryError.InvalidPattern |
-            zdb_core.model.path.BoundaryError.NoMatchingBoundary => Option.None
-        }
-        if base_res_opt is .Some(r) {
-            let k = make_resolved_key(r.partition_id, r.boundary_path)
-            if !(base_keys.get_view_str(k) is .Some(_)) {
-                base_keys.insert(move k, true)
-            }
-        }
-    }
-
+) -> Vec<zdb_core.model.path.Path> fails { RefError } {
     let cap = std.num.min(max_targets, max_included_targets)
     let raw_seen: Map<str, bool> = Map.new()
     let paths: Vec<zdb_core.model.path.Path> = Vec.new()
@@ -338,28 +307,26 @@ priv fn resolve_included_refs_impl(
             }
         }
     }
-    let targets: Vec<zdb_core.model.path.Path> = Vec.with_capacity(paths.len())
-    let results: Vec<RefResult> = Vec.new()
-    let seen_cycle: Map<str, bool> = Map.new()
-    for p in move paths {
-        if !check_cycle_target(boundaries, p, base_keys, mut seen_cycle, mut results) {
-            targets.push(move p)
-        }
-    }
+    paths
+}
 
-    let resolved_list = get_many_impl(
-        pe,
-        targets.view_of(),
-        auth_opt,
-        snapshot_seq,
-        max_targets,
-        max_bytes,
-        fail_on_budget,
-    )?
-    std.Vec.drain_with(move resolved_list) { move item =>
-        results.push(move item)
+priv fn resolve_included_refs_impl(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    base_records: [zdb_core.model.record.RecordEnvelope],
+    include_refs: [str],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+    max_targets: u64,
+    max_bytes: u64,
+    fail_on_budget: bool,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
+    if include_refs.len() == 0u64 || base_records.len() == 0u64 {
+        return Vec.new()
     }
-    results
+    let paths = RefResolver.collect_paths(base_records, include_refs, max_targets)?
+    if paths.len() == 0u64 { return Vec.new() }
+    let page_keys = RefResolver.page_keys(base_records)
+    get_many_impl(pe, paths.view_of(), auth_opt, snapshot_seq, max_targets, max_bytes, fail_on_budget, page_keys)?
 }
 
 pub fn RefResolver.resolve_included_refs_checked(

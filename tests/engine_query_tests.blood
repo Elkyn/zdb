@@ -4138,7 +4138,7 @@ test "query.audit: collection_group RLS denial zero-leak (no partition count ora
             collection_path: zdb_core.model.path.Path.root(),
             collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "comments" }),
             order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
-        }, .Some(guest), zdb_core.query.budgets.QueryBudget { max_partitions: 1u32 })?)
+        }, .Some(guest.clone()), zdb_core.query.budgets.QueryBudget { max_partitions: 1u32 })?)
         assert out_g.explain.kind == .ShortCircuitDenied
         assert out_g.records.len() == 0u64
 
@@ -4199,6 +4199,20 @@ test "query.audit: collection_group RLS denial zero-leak (no partition count ora
                 subset.view_of(), page, .Some(alice.clone()), budget, .Sequential,
             )? }
             assert narrowed is .Err(.CursorQueryMismatch)
+            let denied = unwrap_sg_ok(zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+                subset.view_of(), page, .Some(guest.clone()), budget, .Sequential,
+            )?)
+            assert denied.explain.kind == .ShortCircuitDenied
+            assert denied.explain.partitions_scanned == 0u32 && denied.records.len() == 0u64
+            let invalid = page.clone()
+            if invalid.page_cursor is .Some(pc) {
+                let malformed = pc.clone()
+                malformed.last_sort_tuple = Vec.new()
+                invalid.page_cursor = .Some(move malformed)
+            }
+            assert (try { zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+                subset.view_of(), invalid, .Some(guest), budget, .Sequential,
+            )? }) is .Err(.InvalidQueryAst)
         }
         let direct_two = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), budget)?)
         page.page_cursor = move routed.page_cursor
@@ -4967,6 +4981,29 @@ test "query.tour2: standalone vector search deduplicates across expansion retrie
 
         let alice = make_auth("alice", 1u64)
         let qv: Vec<f32> = [1.0f32, 0.0f32].to_vec()
+
+        // A one-row page with the visible records nearest needs only two
+        // authorized materializations, even with a wider search beam.
+        let small = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "emb", values: [0.0f32, 1.0f32].to_vec(), metric: .Cosine,
+            }), limit: .Some(1u32),
+        }, .Some(alice.clone()), zdb_core.query.budgets.QueryBudget { max_scan_records: 2u64, max_total_scan_records: 2u64 })?)
+        assert small.records.len() == 1u64 && small.has_more
+        assert small.records[0].path.bytes == "/orgs/acme/posts/v079"
+        assert small.explain.records_scanned == 2u64 && small.explain.rls_filtered == 0u64
+
+        // The only neighbor in range is hidden. Do charge the denial,
+        // but do not load a record outside the metric bound.
+        let narrow = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "emb", values: qv.clone(), metric: .Cosine, max_distance: .Some(0.000001f32),
+            }), limit: .Some(10u32),
+        }, .Some(alice.clone()), zdb_core.query.budgets.QueryBudget { max_scan_records: 1u64, max_total_scan_records: 1u64 })?)
+        assert narrow.records.len() == 0u64 && !narrow.has_more
+        assert narrow.explain.records_scanned == 1u64 && narrow.explain.rls_filtered == 1u64
 
         // 1. Sufficient RLS budget (100)
         let out_ok = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
@@ -5776,6 +5813,22 @@ test "query: scaled cosine duplicates keep a consistent order across one-row pag
         defer vi.close()
         let ranked = vi.search(1u32, [1.0f32, 2.0f32], 4u64, .None, .Some(4u64))?
         assert ranked.len() == 4u64
+        for unit in [1e20f32, 1e-30f32, std.f32.from_bits(1u32)] {
+            let extreme = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/docs")?,
+                vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                    field: "emb", values: [unit, 2.0f32 * unit].to_vec(), metric: .Cosine,
+                }), limit: .Some(4u32),
+            }
+            let full = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, extreme, .None, budget)?)
+            let graph = vi.search(1u32, [unit, 2.0f32 * unit], 4u64, .None, .Some(4u64))?
+            assert full.records.len() == 4u64 && graph.len() == 4u64
+            for k in 0u64..4u64 {
+                assert full.records[k].path.bytes == graph[k].path.bytes
+                assert full.vector_distances[k] == graph[k].distance
+                assert full.vector_distances[k] < 0.00001f32
+            }
+        }
         query.limit = .Some(1u32)
         for i in 0u64..4u64 {
             let page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .None, budget)?)

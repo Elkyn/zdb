@@ -969,22 +969,8 @@ export class OfflineZdbClient implements ZdbTransport {
     session: CapturedOfflineSession,
   ): Promise<void> {
     if (!this.isSessionCurrent(session)) return;
-    await this.cache.assertStorageOwnership(session.authGeneration);
-    const resolved = this.boundaries.resolve(targetPath);
-    const boundaryPath = resolved?.boundaryPath ?? targetPath;
-    const existing = this.cache.getRecord(boundaryPath);
-    if (existing && !existing.deleted) {
-      await this.cache.putRecord(
-        {
-          ...existing,
-          deleted: true,
-          payload: {},
-        },
-        session.authGeneration,
-      );
-    }
-    await this.cache.assertStorageOwnership(session.authGeneration);
-    await this.storage.delete("records", boundaryPath).catch(() => {});
+    const boundary = this.boundaries.resolve(targetPath);
+    await this.cache.invalidateDeniedPath(boundary?.boundaryPath ?? targetPath, session.authGeneration);
   }
 
   private async loadPendingResyncPaths(): Promise<void> {
@@ -2137,7 +2123,7 @@ export class OfflineZdbClient implements ZdbTransport {
           this.assertSessionCurrent(session, "partition refresh");
           if (err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED) {
             // An explicit denial invalidates this partition's cached view.
-            await seed.publish(new Map(), [], epoch);
+            await this.cache.invalidateDeniedPartition(id, session.authGeneration);
             throw err;
           }
           if (!root.exactGet || !(err instanceof ZdbError) || !isPermanentResyncEvictionCode(err.code)) {
@@ -2287,7 +2273,7 @@ export class OfflineZdbClient implements ZdbTransport {
           return { ok: false, count: 0, permanentlyEvicted: false };
         }
         if (err instanceof ZdbError && isPermanentResyncEvictionCode(err.code)) {
-          await this.evictPathFromLocalCache(targetPath, session).catch(() => {});
+          await this.evictPathFromLocalCache(targetPath, session);
           this.pendingResyncPaths.delete(targetPath);
           return { ok: false, count: 0, permanentlyEvicted: true };
         }
@@ -2425,7 +2411,7 @@ export class OfflineZdbClient implements ZdbTransport {
       } catch (err) {
         if (handle.request.exactGet) {
           if (err instanceof ZdbError && isPermanentResyncEvictionCode(err.code)) {
-            await this.evictPathFromLocalCache(handle.request.path, session).catch(() => {});
+            await this.evictPathFromLocalCache(handle.request.path, session);
             this.pendingResyncPaths.delete(handle.request.path);
             permanentlyEvictedPaths.add(handle.request.path);
           } else {
@@ -2481,7 +2467,7 @@ export class OfflineZdbClient implements ZdbTransport {
       } catch (err) {
         if (req.exactGet) {
           if (err instanceof ZdbError && isPermanentResyncEvictionCode(err.code)) {
-            await this.evictPathFromLocalCache(req.path, session).catch(() => {});
+            await this.evictPathFromLocalCache(req.path, session);
             this.pendingResyncPaths.delete(req.path);
             permanentlyEvictedPaths.add(req.path);
           } else {

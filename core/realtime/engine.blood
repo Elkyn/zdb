@@ -361,6 +361,21 @@ pub fn RealtimeEngine.unsubscribe_connection(mut rt: RealtimeEngine, conn_id: u6
 
 /// Unified live query subscription helper routing `count_only` queries to Class C and
 /// filtered/sorted/limited queries to Class B backed by `ViewMaintainer`.
+// A subscription has one journal cursor and one partition. Reject
+// query modes the maintained view cannot represent before registration.
+pub fn validate_watch_query(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    budget: zdb_core.realtime.types.RealtimeBudget,
+) fails { RealtimeError } {
+    if budget.max_partitions == 0u64 || ast.collection_group is .Some(_) {
+        fail RealtimeError.TooManyPartitions
+    }
+    if ast.vector is .Some(_) || ast.hybrid is .Some(_) || ast.geo is .Some(_) ||
+        ast.aggregate is .Some(_) || ast.fulltext_score {
+        fail RealtimeError.QueryExecutionFailed
+    }
+}
+
 pub fn RealtimeEngine.subscribe_query(
     mut rt: RealtimeEngine,
     conn_id: u64,
@@ -384,6 +399,7 @@ pub fn RealtimeEngine.subscribe_class_a(
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
     resume_cursor: Option<zdb_core.codec.wire_codec.Cursor>,
 ) -> UnifiedSubscribeOutcome needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
+    if rt.config.default_budget.max_partitions == 0u64 { fail RealtimeError.TooManyPartitions }
     rt.sync_security_version_if_needed()?
     let part_id = try {
         zdb_core.realtime.types.RealtimeHost.resolve_collection_partition(target_path)?
@@ -933,6 +949,8 @@ pub fn RealtimeEngine.subscribe_class_b(
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
     resume_cursor: Option<zdb_core.codec.wire_codec.Cursor>,
 ) -> UnifiedSubscribeOutcome needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
+    validate_watch_query(ast, rt.config.default_budget)?
+    if ast.page_cursor is .Some(_) { fail RealtimeError.QueryExecutionFailed }
     rt.sync_security_version_if_needed()?
     let part_id = try {
         zdb_core.realtime.types.RealtimeHost.resolve_collection_partition(ast.collection_path)?
@@ -1195,6 +1213,8 @@ pub fn RealtimeEngine.subscribe_class_c(
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
     resume_cursor: Option<zdb_core.codec.wire_codec.Cursor>,
 ) -> UnifiedSubscribeOutcome needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
+    validate_watch_query(ast, rt.config.default_budget)?
+    if ast.page_cursor is .Some(_) { fail RealtimeError.QueryExecutionFailed }
     rt.sync_security_version_if_needed()?
     let part_id = try {
         zdb_core.realtime.types.RealtimeHost.resolve_collection_partition(ast.collection_path)?
@@ -3872,6 +3892,15 @@ test "RealtimeEngine O(matching) dirty_subs with 1000 idle subs and zero-leak un
             .Resync(_) => { assert false; 0u64 },
         }
 
+        for counted in [false, true] {
+            let unsupported = try { rt.subscribe_query(99u64, zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.root(),
+                collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "posts" }),
+                count_only: counted,
+            }, .None, .None)? }
+            assert unsupported is .Err(.TooManyPartitions)
+        }
+        assert rt.active_count() == 1001
         let b_ack = rt.subscribe_query(
             99u64,
             zdb_core.codec.wire_payloads.QueryAst {

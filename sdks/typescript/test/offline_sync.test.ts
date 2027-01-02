@@ -672,7 +672,7 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
       async getDirectoryHandle(subName: string, opts?: { create?: boolean }) {
         let child = dir.get(subName);
         if (!child) {
-          if (!opts?.create) throw new Error("NotFound");
+          if (!opts?.create) throw Object.assign(new Error("NotFound"), { name: "NotFoundError" });
           child = new Map();
           dir.set(subName, child);
         }
@@ -681,7 +681,7 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
       async getFileHandle(fileName: string, opts?: { create?: boolean }) {
         let file = dir.get(fileName) as MockFile | undefined;
         if (!file) {
-          if (!opts?.create) throw new Error("NotFound");
+          if (!opts?.create) throw Object.assign(new Error("NotFound"), { name: "NotFoundError" });
           file = { data: new Uint8Array(0) };
           dir.set(fileName, file);
         }
@@ -738,7 +738,16 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
   const opfsEvict = await opfs.checkIntegrityOrReset();
   assert.equal(opfsEvict.intact, false);
   assert.equal(opfsEvict.resetPerformed, true);
+  await opfs.applyCacheUpdates([
+    { namespace: "records", key: "one", value: Uint8Array.of(1) },
+    { namespace: "queryCoverage", key: "gone", value: null },
+  ]);
+  assert.equal((await opfs.checkIntegrityOrReset()).intact, true);
   await opfs.close();
+  const broken = new OpfsStorageAdapter("broken", async () => { throw new Error("storage unavailable"); });
+  await assert.rejects(broken.get("meta", "cache_refresh_v1"), /storage unavailable/);
+  await assert.rejects(broken.delete("meta", "cache_refresh_v1"), /storage unavailable/);
+  await broken.close();
 });
 
 test("Transferable ArrayBuffer Web Worker roundtrip over MessageChannel", async () => {

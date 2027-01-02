@@ -17,7 +17,7 @@ Open [Studio](http://127.0.0.1:7654/studio) to inspect records and queries. The 
 
 ## Write and query a document
 
-In a second terminal at the repository root, run this example with Node.js 24 or newer. It imports the TypeScript SDK directly from the checkout.
+In a second terminal at the repository root, run this example with Node.js 22.18 or newer. It imports the TypeScript SDK directly from the checkout.
 
 ```sh
 node --input-type=module <<'JS'

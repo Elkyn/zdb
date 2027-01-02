@@ -3119,6 +3119,33 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                 assert rq_bob.status == 200u16
                 assert rq_bob.body_str().contains(r#""count":0,"snapshot_revision":0"#)
 
+                for bad in [
+                    r#""minDepth":-1"#, r#""max_depth":2.5"#, r#""min_depth":"2""#,
+                    r#""maxDepth":false"#, r#""min_depth":null"#, r#""minDepth":1"#,
+                    r#""min_depth":2,"minDepth":4"#, r#""max_depth":4,"maxDepth":4"#,
+                    r#""min_depth":4,"maxDepth":2"#, r#""maxDepth":65537"#,
+                    r#""scope_prefix":"/orgs/a","scopePrefix":"/orgs/b""#,
+                ] {
+                    let invalid_depth = zdb_tests.support.http_helpers.send_http_json_bearer(
+                        addr, "POST", "/v1/query", .Some(bob_jwt.clone()),
+                        "{\"collection\":\"/\",\"collection_group\":{\"collection_id\":\"posts\",${bad}}}",
+                    )?
+                    assert invalid_depth.status == 400u16 && invalid_depth.body_str().contains("invalid_argument")
+                }
+                let valid_depth = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/v1/query", .Some(bob_jwt.clone()),
+                    r#"{"collection":"/","collectionGroup":{"id":"posts","minDepth":2,"max_depth":4}}"#,
+                )?
+                // This valid query reaches planning. No collection-group
+                // index is installed for posts in this database.
+                assert valid_depth.status == 400u16 && valid_depth.body_str().contains("INDEX_REQUIRED")
+                let denied_group = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/v1/query", .Some(bob_jwt.clone()),
+                    r#"{"collection":"/","collectionGroup":{"id":"unlisted","minDepth":2,"max_depth":4}}"#,
+                )?
+                assert denied_group.status == 200u16
+                assert denied_group.body_str().contains(r#""count":0,"snapshot_revision":0"#)
+
                 // 3. Authenticated WS SUBSCRIBE_REQ by Bob on victim -> cursor.revision == 0!
                 let host = "127.0.0.1:${port}"
                 let (bws, brx) = connect_ws_and_auth(addr, host, bob_jwt)?

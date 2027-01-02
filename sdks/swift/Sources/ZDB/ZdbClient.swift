@@ -669,6 +669,7 @@ public struct ReconnectReport: Sendable, Equatable {
     public let pulledEvents: Int
     public let identityReset: Bool
     public let incomplete: Bool
+    public let cursorExpired: Bool
 
     public init(
         flushedCount: Int,
@@ -677,7 +678,8 @@ public struct ReconnectReport: Sendable, Equatable {
         epochReset: Bool,
         pulledEvents: Int,
         identityReset: Bool = false,
-        incomplete: Bool = false
+        incomplete: Bool = false,
+        cursorExpired: Bool = false
     ) {
         self.flushedCount = flushedCount
         self.acknowledged = acknowledged
@@ -686,6 +688,7 @@ public struct ReconnectReport: Sendable, Equatable {
         self.pulledEvents = pulledEvents
         self.identityReset = identityReset
         self.incomplete = incomplete
+        self.cursorExpired = cursorExpired
     }
 }
 
@@ -1589,6 +1592,7 @@ public final class ZdbClient: @unchecked Sendable {
 
         // 4. Pull deltas from Cursor & detect databaseEpoch reset
         var epochReset = false
+        var cursorExpired = false
         var incomplete = false
         var pulledEvents = 0
         let meta = store.metadata()
@@ -1687,7 +1691,7 @@ public final class ZdbClient: @unchecked Sendable {
                 }
             } catch let err as ZdbError where err.code == .cursorExpired {
                 try store.assertSessionCurrent(session, operation: "reconnecting")
-                epochReset = true
+                cursorExpired = true
                 if try await !resyncPartitionSnapshot(partitionId: pid, session: session) {
                     incomplete = true
                 }
@@ -1710,7 +1714,8 @@ public final class ZdbClient: @unchecked Sendable {
             epochReset: epochReset,
             pulledEvents: pulledEvents,
             identityReset: identityReset,
-            incomplete: incomplete
+            incomplete: incomplete,
+            cursorExpired: cursorExpired
         )
     }
 
@@ -1741,7 +1746,7 @@ public final class ZdbClient: @unchecked Sendable {
                 break
             }
         }
-        return paths.sorted().map { QueryRequest(path: $0, exactGet: true) } + queries
+        return queries + paths.sorted().map { QueryRequest(path: $0, exactGet: true) }
     }
 
     private func resyncPartitionSnapshot(
@@ -1754,6 +1759,9 @@ public final class ZdbClient: @unchecked Sendable {
         var records: [String: RecordEnvelope] = [:]
         var coverage: [(QueryRequest, UInt64)] = []
         for root in refreshRequests(for: seed) {
+            // Only complete rows enter records. A projection, count or
+            // missing match cannot replace a cached document read.
+            if root.exactGet && records[root.path] != nil { continue }
             var request = root
             var pages = 0
             var snapshot: UInt64?

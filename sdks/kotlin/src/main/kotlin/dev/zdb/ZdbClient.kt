@@ -330,7 +330,8 @@ data class ReconnectReport(
     val epochReset: Boolean,
     val pulledEvents: Int,
     val identityReset: Boolean = false,
-    val incomplete: Boolean = false
+    val incomplete: Boolean = false,
+    val cursorExpired: Boolean = false
 )
 
 private data class WatcherEntry(
@@ -1097,6 +1098,7 @@ class ZdbClient(
         store.assertSessionCurrent(session, "reconnecting")
 
         var epochReset = false
+        var cursorExpired = false
         var incomplete = false
         var pulledEvents = 0
         val meta = store.metadata()
@@ -1185,7 +1187,7 @@ class ZdbClient(
                     }
                 } else if (ex.status == ZdbStatus.CURSOR_EXPIRED) {
                     store.assertSessionCurrent(session, "reconnecting")
-                    epochReset = true
+                    cursorExpired = true
                     if (!resyncPartitionSnapshot(pid, session)) incomplete = true
                 } else {
                     throw ex
@@ -1207,7 +1209,8 @@ class ZdbClient(
             epochReset = epochReset,
             pulledEvents = pulledEvents,
             identityReset = identityReset,
-            incomplete = incomplete
+            incomplete = incomplete,
+            cursorExpired = cursorExpired
         )
     }
 
@@ -1235,7 +1238,7 @@ class ZdbClient(
                 }
             }
         }
-        return paths.map { QueryRequest(path = it, exactGet = true) } + queries
+        return queries + paths.map { QueryRequest(path = it, exactGet = true) }
     }
 
     private fun resyncPartitionSnapshot(partitionId: String, session: OfflineSessionToken): Boolean {
@@ -1245,6 +1248,9 @@ class ZdbClient(
         val records = linkedMapOf<String, RecordEnvelope>()
         val coverage = mutableListOf<Pair<QueryRequest, Long>>()
         for (root in refreshRequests(seed)) {
+            // Only complete rows enter records. A projection, count or
+            // missing match cannot replace a cached document read.
+            if (root.exactGet && root.path in records) continue
             var request = root
             var pages = 0
             var snapshot: Long? = null
@@ -1270,7 +1276,7 @@ class ZdbClient(
                 ) return false
                 epoch = page.databaseEpoch
                 snapshot = page.snapshotRevision
-                // Masked empty pages contribute zero to the safe replay position.
+                // A masked empty page prevents this refresh from advancing the checkpoint.
                 floor = minOf(floor ?: page.snapshotRevision, page.snapshotRevision)
                 if (root.projection.isEmpty() && !root.countOnly) {
                     for (row in page.items) {

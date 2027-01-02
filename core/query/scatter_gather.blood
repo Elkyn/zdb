@@ -402,89 +402,43 @@ priv fn resolve_included_refs_across_targets(
     if include_refs.len() == 0u64 || base_records.len() == 0u64 || targets.len() == 0u64 {
         return Vec.new()
     }
-    let collected: Vec<zdb_core.query.ref_resolver.RefResult> = Vec.new()
-    let seen_ok: Map<str, bool> = Map.new()
-    let rem_bytes: u64 = zdb_core.query.ref_resolver.max_included_bytes
-
-    // Resolve from primary target first; propagate QueryTooExpensive and account retained bytes across shards.
-    let primary_refs = try {
-        zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
-            targets[0].engine,
-            base_records,
-            include_refs,
-            auth,
-            .Some(snapshots[0].seq),
-            zdb_core.query.ref_resolver.max_included_targets,
-            rem_bytes,
+    let missing = try {
+        zdb_core.query.ref_resolver.RefResolver.collect_paths(
+            base_records, include_refs, zdb_core.query.ref_resolver.max_included_targets,
         )?
-    } catch {
-        zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail zdb_core.query.executor.QueryError.QueryTooExpensive,
-        zdb_core.query.ref_resolver.RefError.StorageFailure => fail zdb_core.query.executor.QueryError.StorageFailure,
-        zdb_core.query.ref_resolver.RefError.CorruptData => fail zdb_core.query.executor.QueryError.CorruptData,
-    }
-
-    let missing_paths: Vec<zdb_core.model.path.Path> = Vec.new()
-    for rr in move primary_refs {
-        if rr.status == .Ok || rr.status == .CycleSkipped || rr.status == .BudgetExceeded {
-            if rr.status == .Ok {
-                if rr.record is .Some(rec) {
-                    let rb = zdb_core.query.ref_resolver.estimate_record_bytes(rec)
-                    rem_bytes = if rem_bytes > rb { rem_bytes - rb } else { 0u64 }
-                }
+    } catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
+    if missing.len() == 0u64 { return Vec.new() }
+    let page_keys = zdb_core.query.ref_resolver.RefResolver.page_keys(base_records)
+    let collected: Vec<zdb_core.query.ref_resolver.RefResult> = Vec.with_capacity(missing.len())
+    let remaining = zdb_core.query.ref_resolver.max_included_bytes
+    // Each distinct path leaves the work list exactly once. Resolve
+    // cycles in the registry of the target about to perform the read.
+    for i in 0u64..targets.len() {
+        let refs = try {
+            zdb_core.query.ref_resolver.RefResolver.get_page_refs_checked(
+                targets[i].engine, missing.view_of(), page_keys, auth, snapshots[i].seq, remaining,
+            )?
+        } catch {
+            zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail zdb_core.query.executor.QueryError.QueryTooExpensive,
+            zdb_core.query.ref_resolver.RefError.StorageFailure => fail zdb_core.query.executor.QueryError.StorageFailure,
+            zdb_core.query.ref_resolver.RefError.CorruptData => fail zdb_core.query.executor.QueryError.CorruptData,
+        }
+        let next: Vec<zdb_core.model.path.Path> = Vec.new()
+        for rr in move refs {
+            if rr.status == .NotFound && i + 1u64 < targets.len() {
+                next.push(move rr.path)
+                continue
             }
-            seen_ok.insert(rr.path.bytes.clone(), true)
+            if rr.status == .BudgetExceeded { fail zdb_core.query.executor.QueryError.QueryTooExpensive }
+            if rr.record is .Some(rec) {
+                let bytes = zdb_core.query.ref_resolver.estimate_record_bytes(rec)
+                if bytes > remaining { fail zdb_core.query.executor.QueryError.QueryTooExpensive }
+                remaining = remaining - bytes
+            }
             collected.push(move rr)
-        } else {
-            missing_paths.push(move rr.path)
         }
-    }
-
-    if missing_paths.len() > 0u64 && targets.len() > 1u64 {
-        let ti: u64 = 1u64
-        while ti < targets.len() && missing_paths.len() > 0u64 {
-            let sub = try {
-                zdb_core.query.ref_resolver.RefResolver.get_many_checked(
-                    targets[ti].engine,
-                    missing_paths.view_of(),
-                    auth,
-                    .Some(snapshots[ti].seq),
-                    zdb_core.query.ref_resolver.max_included_targets,
-                    rem_bytes,
-                )?
-            } catch {
-                zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail zdb_core.query.executor.QueryError.QueryTooExpensive,
-                zdb_core.query.ref_resolver.RefError.StorageFailure => fail zdb_core.query.executor.QueryError.StorageFailure,
-                zdb_core.query.ref_resolver.RefError.CorruptData => fail zdb_core.query.executor.QueryError.CorruptData,
-            }
-            let next_missing: Vec<zdb_core.model.path.Path> = Vec.new()
-            for rr in move sub {
-                if rr.status == .Ok {
-                    if !(seen_ok.get_view_str(rr.path.bytes) is .Some(_)) {
-                        if rr.record is .Some(rec) {
-                            let rb = zdb_core.query.ref_resolver.estimate_record_bytes(rec)
-                            rem_bytes = if rem_bytes > rb { rem_bytes - rb } else { 0u64 }
-                        }
-                        seen_ok.insert(rr.path.bytes.clone(), true)
-                        collected.push(move rr)
-                    }
-                } else if rr.status == .BudgetExceeded {
-                    fail zdb_core.query.executor.QueryError.QueryTooExpensive
-                } else {
-                    next_missing.push(move rr.path)
-                }
-            }
-            missing_paths = move next_missing
-            ti = ti + 1u64
-        }
-    }
-    for mp in move missing_paths {
-        if !(seen_ok.get_view_str(mp.bytes) is .Some(_)) {
-            collected.push(zdb_core.query.ref_resolver.RefResult {
-                path: move mp,
-                status: .NotFound,
-                record: .None,
-            })
-        }
+        if next.len() == 0u64 { break }
+        missing = move next
     }
     collected
 }
@@ -526,7 +480,7 @@ pub fn ScatterGatherExecutor.execute_targets(
 
 priv struct CursorSet {
     hashes: Vec<u64> = Vec.new(),
-    versions: Vec<(u64, u64)> = Vec.new(),
+    denied: bool = false,
     epoch: u64 = 0u64,
     security: u64 = 0u64,
 }
@@ -537,6 +491,7 @@ priv struct CursorSet {
 // wire. This is a query identity check, never an authorization decision.
 priv fn target_cursor_set(
     targets: [PartitionTarget],
+    versions: [(u64, u64)],
     jobs: [(u64, zdb_core.model.path.Path)],
     group_ids: [str],
     ast: zdb_core.codec.wire_payloads.QueryAst,
@@ -566,11 +521,11 @@ priv fn target_cursor_set(
     // from the record path, including on a switch of execution mode.
     if ast.collection_group is .Some(cg) && group_ids.len == 0u64 && partitions.len() == jobs.len {
         let dir = targets[0].engine.lsm.storage_dir()
-        let epoch = targets[0].engine.database_epoch()
-        let security = targets[0].engine.cursor_security_version()
-        let direct = for t in targets {
-            if t.collection_prefix is .Some(_) || t.engine.lsm.storage_dir() != dir ||
-                t.engine.database_epoch() != epoch || t.engine.cursor_security_version() != security {
+        let epoch = versions[0].0
+        let security = versions[0].1
+        let direct = for i in 0u64..targets.len() {
+            if targets[i].collection_prefix is .Some(_) || targets[i].engine.lsm.storage_dir() != dir ||
+                versions[i].0 != epoch || versions[i].1 != security {
                 break false
             }
         } else { true }
@@ -595,11 +550,13 @@ priv fn target_cursor_set(
                     if partitions.get_view_str(pid) is .None { break false }
                 } else { true }
                 if exact && discovered.len() == jobs.len { return CursorSet { epoch, security } }
+            } else if ast.page_cursor is .Some(pc) && pc.query_hash == query_hash {
+                zdb_core.query.executor.validate_denied_group_cursor(ast, epoch, security)?
+                return CursorSet { epoch, security, denied: true }
             }
         }
     }
     let order: Vec<u64> = Vec.with_capacity(jobs.len)
-    let versions: Vec<(u64, u64)> = Vec.with_capacity(jobs.len)
     let hashes: Vec<u64> = Vec.with_capacity(jobs.len)
     let distinct: Map<u64, bool> = Map.new()
     for i in 0u64..jobs.len {
@@ -612,7 +569,6 @@ priv fn target_cursor_set(
         if distinct.get_view(tag) is .Some(_) { fail zdb_core.query.executor.QueryError.InvalidQueryAst }
         distinct.insert(tag, true)
         hashes.push(tag)
-        versions.push((targets[i].engine.database_epoch(), targets[i].engine.cursor_security_version()))
         order.push(i)
     }
     // Stable across fanout and worker order. Keep the ordinary scalar
@@ -646,7 +602,7 @@ priv fn target_cursor_set(
         if pc.database_epoch != epoch { fail zdb_core.query.executor.QueryError.StaleCursorEpoch }
         if pc.security_version != security { fail zdb_core.query.executor.QueryError.StaleCursorSecurity }
     }
-    CursorSet { hashes: move hashes, versions: move versions, epoch: epoch, security: security }
+    CursorSet { hashes: move hashes, epoch: epoch, security: security }
 }
 
 priv fn execute_targets_impl(
@@ -700,6 +656,45 @@ priv fn execute_targets_impl(
         })
     }
 
+    // Pin the versions before any per-target policy checks. A change
+    // during planning, execution or reference expansion invalidates
+    // the whole response, including counts and explain-only results.
+    let versions: Vec<(u64, u64)> = Vec.with_capacity(targets.len())
+    for t in targets {
+        versions.push((t.engine.database_epoch(), t.engine.cursor_security_version()))
+    }
+    let result = try { execute_versioned_targets(targets, ast, auth, budget, mode, group_ids, versions.view_of())? }
+    verify_target_versions(targets, versions.view_of())?
+    match move result {
+        .Ok(outcome) => move outcome,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn verify_target_versions(
+    targets: [PartitionTarget],
+    versions: [(u64, u64)],
+) fails { zdb_core.query.executor.QueryError } {
+    for i in 0u64..targets.len() {
+        if targets[i].engine.database_epoch() != versions[i].0 {
+            fail zdb_core.query.executor.QueryError.StaleCursorEpoch
+        }
+        if targets[i].engine.cursor_security_version() != versions[i].1 {
+            fail zdb_core.query.executor.QueryError.StaleCursorSecurity
+        }
+    }
+}
+
+priv fn execute_versioned_targets(
+    targets: [PartitionTarget],
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    mode: ExecutionMode,
+    group_ids: [str],
+    versions: [(u64, u64)],
+) -> ScatterGatherOutcome needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    let is_cg = ast.collection_group is .Some(_)
     let orig_qhash = zdb_core.query.ast.query_hash(ast)
     let eff_lim: u32 = match ast.limit {
         .Some(l) => std.num.min(l, budget.max_results),
@@ -730,7 +725,16 @@ priv fn execute_targets_impl(
         ti = ti + 1u64
     }
 
-    let cursors = target_cursor_set(targets, jobs.view_of(), group_ids, ast, orig_qhash, auth, budget.max_partitions)?
+    let cursors = target_cursor_set(targets, versions, jobs.view_of(), group_ids, ast, orig_qhash, auth, budget.max_partitions)?
+    if cursors.denied {
+        return ScatterGatherOutcome.Ok(ScatterGatherResult {
+            explain: ScatterExplainReport {
+                kind: .ShortCircuitDenied,
+                database_epoch: cursors.epoch,
+                explain_only: budget.explain_only,
+            },
+        })
+    }
     let target_hashes = cursors.hashes.view_of()
     let validated_hash = if target_hashes.len() > 0u64 && ast.page_cursor is .Some(pc) { pc.query_hash } else { orig_qhash }
 
@@ -911,10 +915,10 @@ priv fn execute_targets_impl(
             for i in j_idx..(j_idx + width) {
                 let t_idx = jobs[i].0
                 let concrete_ast = clone_query_ast_for_collection(ast, jobs[i].1)
-                if cursors.versions.len() > 0u64 && ast.page_cursor is .Some(pc) {
+                if target_hashes.len() > 0u64 && ast.page_cursor is .Some(pc) {
                     let local = pc.clone()
-                    local.database_epoch = cursors.versions[i].0
-                    local.security_version = cursors.versions[i].1
+                    local.database_epoch = versions[i].0
+                    local.security_version = versions[i].1
                     concrete_ast.page_cursor = .Some(move local)
                 }
                 let po = build_concrete_plan_for_target(
@@ -1562,11 +1566,15 @@ test "explicit target identity and policy updates invalidate obsolete cursors" {
         let .Ok(final_page) = ScatterGatherExecutor.execute_targets(single.view_of(), q, .None, budget, .Sequential)?
             else { assert false; return }
         assert final_page.records.len() == 1u64 && !final_page.has_more
+        let before = [(pe_a.database_epoch(), pe_a.cursor_security_version()),
+                      (pe_b.database_epoch(), pe_b.cursor_security_version())]
+        verify_target_versions(pair.view_of(), before)?
         let catalog_version = pe_a.current_security_version()
         pe_a.register_policy(zdb_core.security.rls_parser.RawPolicy {
             pattern: r#"/orgs/$org/items/$id"#, can_list: .Some("true"),
         })?
         assert pe_a.current_security_version() == catalog_version
+        assert (try { verify_target_versions(pair.view_of(), before)? }) is .Err(.StaleCursorSecurity)
         assert (try { ScatterGatherExecutor.execute_targets(single.view_of(), q, .None, budget, .Sequential)? }) is .Err(.StaleCursorSecurity)
 
         let _ = pe_b.mutate(zdb_core.model.mutation.MutationEnvelope {
@@ -1759,10 +1767,11 @@ test "scatter_gather_cross_partition_aggregate_and_include_refs" {
         let lsm_b = zdb_core.storage.lsm.LsmEngine.open("agg_b", zdb_core.storage.lsm.LsmConfig {})?
         defer lsm_b.close()
 
+        let primary = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
         let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
         let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
         let pe_a = zdb_core.partition.partition_engine.PartitionEngine.new(
-            lsm_a, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            lsm_a, move primary, zdb_core.model.schema.SchemaRegistry.new(),
             zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
         )
         defer pe_a.close()
@@ -1844,6 +1853,24 @@ test "scatter_gather_cross_partition_aggregate_and_include_refs" {
         assert ref_r.records.len() == 2u64
         assert ref_r.included_refs.len() == 1u64
         assert ref_r.included_refs[0].status == .Ok
+
+        // A treats this path as a subfield of /orgs/b. B stores a
+        // document here and must suppress the cycle before loading it.
+        let owner = zdb_core.model.path.Path.parse("/orgs/b/items/i1")?
+        let _ = pe_b.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m3", op: .Set, path: owner.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "self", value: .Reference(owner.clone()) },
+            ])?,
+        }, .None)?
+        let snapshots = [pe_a.lsm.open_snapshot(), pe_b.lsm.open_snapshot()]
+        defer pe_a.lsm.release_snapshot(snapshots[0])
+        defer pe_b.lsm.release_snapshot(snapshots[1])
+        let rec = pe_b.get_envelope_in_partition("orgs", owner, .Some(snapshots[1].seq))?.get()?
+        let skipped = resolve_included_refs_across_targets(
+            targets.view_of(), snapshots, [move rec], ["self", "self"], .None,
+        )?
+        assert skipped.len() == 1u64 && skipped[0].status == .CycleSkipped && skipped[0].record is .None
     }
 }
 

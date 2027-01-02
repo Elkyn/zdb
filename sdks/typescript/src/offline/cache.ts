@@ -29,6 +29,7 @@ import {
   decodeJsonBytes,
   encodeJsonBytes,
   type IntegrityReport,
+  type CacheUpdate,
   type StorageBackend,
 } from "./idb_opfs_adapter.ts";
 import {
@@ -878,6 +879,39 @@ function isCheckpointAhead(
 }
 
 const META_STATE_KEY = "cache_meta_v1";
+const REFRESH_KEY = "cache_refresh_v1";
+
+// The adapter is the unit of ownership. Sessions sharing one adapter must
+// serialize cache writes, including identity changes and startup recovery.
+const cacheWriters = new WeakMap<StorageBackend, Promise<void>>();
+
+const interrupted = new WeakSet<StorageBackend>();
+
+function withCacheWriter<T>(storage: StorageBackend, write: () => Promise<T>, recovering = false): Promise<T> {
+  const previous = cacheWriters.get(storage) ?? Promise.resolve();
+  const result = previous.then(async () => {
+    if (!recovering && interrupted.has(storage)) {
+      throw new ZdbError(ErrorCode.INTERNAL_ERROR, "Reopen the offline store after an interrupted refresh");
+    }
+    return write();
+  });
+  const done = result.then(() => {}, () => {});
+  cacheWriters.set(storage, done);
+  void done.then(() => {
+    if (cacheWriters.get(storage) === done) cacheWriters.delete(storage);
+  });
+  return result;
+}
+
+interface PendingRefresh {
+  format: 1;
+  partition: string;
+  owner: string;
+  records: PersistedRecordEnvelope[];
+  coverage: PersistedQueryCoverageEntry[];
+  removeCoverage: string[];
+  state: CacheMetaState;
+}
 
 interface PersistedRecordEnvelope extends RecordEnvelope {
   _ownerIdentityKey?: string;
@@ -896,6 +930,7 @@ function ownerKeyMatches(entryOwnerKey: string | undefined, activeIdentityKey: s
 
 export async function readPersistedIdentity(
   storage: StorageBackend,
+  strict = false,
 ): Promise<OfflineIdentityBinding | null> {
   try {
     const idRaw = await storage.get("meta", IDENTITY_META_KEY);
@@ -906,7 +941,8 @@ export async function readPersistedIdentity(
         return isIdentityBound(norm) ? norm : null;
       }
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     // Ignore corrupt dedicated identity record; fallback to cache_meta_v1 below
   }
   try {
@@ -918,7 +954,8 @@ export async function readPersistedIdentity(
         return isIdentityBound(norm) ? norm : null;
       }
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     // Ignore corrupt cache_meta_v1
   }
   return null;
@@ -993,6 +1030,7 @@ export class NormalizedRecordCache {
   private securityVersion = 0n;
   private persistedIdentity: OfflineIdentityBinding | null = null;
   private authGeneration = 1;
+  private recoveryRequired = false;
   private onOwnershipLost?: (observedPersisted: OfflineIdentityBinding | null) => void;
 
   constructor(storage: StorageBackend, boundaries = BoundaryRegistryTs.createAuto()) {
@@ -1021,6 +1059,9 @@ export class NormalizedRecordCache {
 
   async assertStorageOwnership(expectedGeneration?: number): Promise<void> {
     this.assertGeneration(expectedGeneration);
+    if (this.recoveryRequired) {
+      throw new ZdbError(ErrorCode.INTERNAL_ERROR, "Reopen the offline cache to finish a pending refresh");
+    }
     const storageIdentity = await readPersistedIdentity(this.storage);
     const expectedKey = this.getIdentityKey();
     const actualKey = canonicalIdentityKey(storageIdentity);
@@ -1036,6 +1077,14 @@ export class NormalizedRecordCache {
   }
 
   async writeIdentityFence(
+    identity: OfflineIdentityBinding | null,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.writeIdentityFenceLocked(identity, gen));
+  }
+
+  private async writeIdentityFenceLocked(
     identity: OfflineIdentityBinding | null,
     expectedGeneration?: number,
   ): Promise<void> {
@@ -1077,6 +1126,14 @@ export class NormalizedRecordCache {
     expectedGeneration?: number,
   ): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.setIdentityBindingLocked(identity, gen));
+  }
+
+  private async setIdentityBindingLocked(
+    identity: OfflineIdentityBinding | null,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
     this.assertGeneration(gen);
     const normalized = identity && isIdentityBound(identity) ? normalizeIdentity(identity) : null;
     this.persistedIdentity = normalized;
@@ -1090,6 +1147,11 @@ export class NormalizedRecordCache {
   }
 
   async adoptIdentityKey(expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.adoptIdentityKeyLocked(gen));
+  }
+
+  private async adoptIdentityKeyLocked(expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     for (const rec of this.records.values()) {
@@ -1149,6 +1211,23 @@ export class NormalizedRecordCache {
   }
 
   async load(): Promise<{ evicted: boolean; report: IntegrityReport }> {
+    return withCacheWriter(this.storage, async () => {
+      const report = await this.loadLocked();
+      interrupted.delete(this.storage);
+      return report;
+    }, true);
+  }
+
+  private async loadLocked(): Promise<{ evicted: boolean; report: IntegrityReport }> {
+    // Integrity checks may discard an unfinished view. Finish a committed
+    // refresh first and never expose rows while the adapter is unavailable.
+    const pending = await this.storage.get("meta", REFRESH_KEY);
+    if (pending) {
+      interrupted.add(this.storage);
+      this.recoveryRequired = true;
+      await this.materializeRefresh(decodeJsonBytes<PendingRefresh>(pending));
+    }
+    this.recoveryRequired = false;
     const report = await this.storage.checkIntegrityOrReset();
     this.records.clear();
     this.coverage.clear();
@@ -1346,6 +1425,11 @@ export class NormalizedRecordCache {
     } else {
       await this.assertStorageOwnership(expectedGeneration);
     }
+    await this.storage.set("meta", META_STATE_KEY, encodeJsonBytes(this.metaState(this.databaseEpoch)));
+    this.assertGeneration(expectedGeneration);
+  }
+
+  private metaState(epoch: bigint): CacheMetaState {
     const partObj: Record<string, bigint> = {};
     for (const [pid, rev] of this.partitionRevisions.entries()) {
       defineOwnField(partObj, pid, rev);
@@ -1360,16 +1444,71 @@ export class NormalizedRecordCache {
         defineOwnField(bootObj, pid, Array.from(cols));
       }
     }
-    const state: CacheMetaState = {
-      databaseEpoch: this.databaseEpoch,
+    return {
+      databaseEpoch: epoch,
       securityVersion: this.securityVersion,
       partitionRevisions: partObj,
       partitionCheckpoints: cpObj,
       partitionBootstrappedCollections: bootObj,
       identity: this.persistedIdentity,
     };
-    await this.storage.set("meta", META_STATE_KEY, encodeJsonBytes(state));
-    this.assertGeneration(expectedGeneration);
+  }
+
+  // A successful write of REFRESH_KEY is the commit point. Replaying the
+  // same replacements is idempotent, even after a crash during a deletion.
+  // Keep the marker through the final durable metadata update.
+  private async commitRefresh(plan: PendingRefresh, gen: number): Promise<void> {
+    const bytes = encodeJsonBytes(plan);
+    try {
+      this.assertGeneration(gen);
+      interrupted.add(this.storage);
+      await this.storage.set("meta", REFRESH_KEY, bytes);
+      await this.materializeRefresh(plan);
+      interrupted.delete(this.storage);
+      await this.assertStorageOwnership(gen);
+    } catch (err) {
+      // The commit point may have been reached. Do not serve this cache
+      // until a fresh load has resolved any outstanding publication.
+      if (gen === this.authGeneration) {
+        this.recoveryRequired = true;
+        this.invalidateInMemoryOnly();
+        this.onOwnershipLost?.(this.persistedIdentity);
+      }
+      throw err;
+    }
+  }
+
+  private async materializeRefresh(plan: PendingRefresh): Promise<void> {
+    const owner = canonicalIdentityKey(await readPersistedIdentity(this.storage, true));
+    const matches = (item: PersistedRecordEnvelope | PersistedQueryCoverageEntry) =>
+      item.partitionId === plan.partition && item._ownerIdentityKey === owner;
+    if (plan.format !== 1 || plan.owner !== owner ||
+        canonicalIdentityKey(plan.state.identity ?? null) !== owner ||
+        !Array.isArray(plan.records) || !Array.isArray(plan.coverage) ||
+        !Array.isArray(plan.removeCoverage) ||
+        !plan.records.every((r) => matches(r) && typeof r.path === "string") ||
+        !plan.coverage.every((c) => matches(c) && typeof c.queryKey === "string") ||
+        !plan.removeCoverage.every((key) => typeof key === "string")) {
+      throw new ZdbError(ErrorCode.PERMISSION_DENIED, "Cannot publish a refresh for another offline identity");
+    }
+    const updates: CacheUpdate[] = [];
+    for (const row of plan.records) {
+      updates.push({ namespace: "records", key: row.path, value: encodeJsonBytes(row) });
+    }
+    for (const key of plan.removeCoverage) updates.push({ namespace: "queryCoverage", key, value: null });
+    for (const entry of plan.coverage) {
+      updates.push({ namespace: "queryCoverage", key: entry.queryKey, value: encodeJsonBytes(entry) });
+    }
+    if (this.storage.applyCacheUpdates) {
+      await this.storage.applyCacheUpdates(updates);
+    } else {
+      for (const { namespace, key, value } of updates) {
+        if (value === null) await this.storage.delete(namespace, key);
+        else await this.storage.set(namespace, key, value);
+      }
+    }
+    await this.storage.set("meta", META_STATE_KEY, encodeJsonBytes(plan.state));
+    await this.storage.delete("meta", REFRESH_KEY);
   }
 
   getRecord(boundaryPath: string): RecordEnvelope | undefined {
@@ -1468,6 +1607,11 @@ export class NormalizedRecordCache {
 
   async putRecord(rec: RecordEnvelope, expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.putRecordLocked(rec, gen));
+  }
+
+  private async putRecordLocked(rec: RecordEnvelope, expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     const cloned = stripQueryMetadata(rec);
     await this.persistRecord(cloned, gen);
@@ -1488,6 +1632,11 @@ export class NormalizedRecordCache {
   }
 
   async putRecords(recs: RecordEnvelope[], expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.putRecordsLocked(recs, gen));
+  }
+
+  private async putRecordsLocked(recs: RecordEnvelope[], expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     let metaDirty = false;
@@ -1520,10 +1669,19 @@ export class NormalizedRecordCache {
     expectedGeneration?: number,
   ): Promise<boolean> {
     const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.applyQueryResponseLocked(req, resp, gen));
+  }
+
+  private async applyQueryResponseLocked(
+    req: QueryRequest,
+    resp: QueryResponse,
+    expectedGeneration?: number,
+  ): Promise<boolean> {
+    const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     let epochReset = false;
     if (this.databaseEpoch !== 0n && resp.databaseEpoch !== this.databaseEpoch) {
-      await this.resetForEpochChange(resp.databaseEpoch, gen);
+      await this.resetForEpochChangeLocked(resp.databaseEpoch, gen);
       epochReset = true;
     } else if (this.databaseEpoch === 0n && resp.databaseEpoch !== 0n) {
       this.databaseEpoch = resp.databaseEpoch;
@@ -1652,6 +1810,16 @@ export class NormalizedRecordCache {
     opts?: { skipPersistMeta?: boolean },
   ): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.applyChangeEventLocked(ev, newSecurityVersion, gen, opts));
+  }
+
+  private async applyChangeEventLocked(
+    ev: ChangeEvent,
+    newSecurityVersion?: bigint,
+    expectedGeneration?: number,
+    opts?: { skipPersistMeta?: boolean },
+  ): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     if (newSecurityVersion !== undefined) {
       this.securityVersion = newSecurityVersion;
@@ -1748,6 +1916,15 @@ export class NormalizedRecordCache {
     expectedGeneration?: number,
   ): Promise<{ epochReset: boolean; nextCheckpoint: PartitionJournalCheckpoint }> {
     const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.applySyncPullPageLocked(partitionId, resp, gen));
+  }
+
+  private async applySyncPullPageLocked(
+    partitionId: string,
+    resp: SyncPullResp,
+    expectedGeneration?: number,
+  ): Promise<{ epochReset: boolean; nextCheckpoint: PartitionJournalCheckpoint }> {
+    const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
 
     if (this.databaseEpoch !== 0n && resp.databaseEpoch !== this.databaseEpoch) {
@@ -1764,7 +1941,7 @@ export class NormalizedRecordCache {
     // 1. Persist all event records before advancing the durable journal checkpoint
     for (const ev of resp.events) {
       this.assertGeneration(gen);
-      await this.applyChangeEvent(ev, resp.securityVersion, gen, { skipPersistMeta: true });
+      await this.applyChangeEventLocked(ev, resp.securityVersion, gen, { skipPersistMeta: true });
     }
     this.assertGeneration(gen);
 
@@ -1805,10 +1982,22 @@ export class NormalizedRecordCache {
     ordinal: number | null = null,
   ): Promise<boolean> {
     const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.updatePartitionCursorLocked(partitionId, revision, databaseEpoch, securityVersion, gen, ordinal));
+  }
+
+  private async updatePartitionCursorLocked(
+    partitionId: string,
+    revision: bigint,
+    databaseEpoch: bigint,
+    securityVersion: bigint,
+    expectedGeneration?: number,
+    ordinal: number | null = null,
+  ): Promise<boolean> {
+    const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     let reset = false;
     if (this.databaseEpoch !== 0n && databaseEpoch !== this.databaseEpoch) {
-      await this.resetForEpochChange(databaseEpoch, gen);
+      await this.resetForEpochChangeLocked(databaseEpoch, gen);
       reset = true;
     } else {
       this.databaseEpoch = databaseEpoch;
@@ -1873,6 +2062,18 @@ export class NormalizedRecordCache {
   }
 
   async markQueryCoverageComplete(
+    req: QueryRequest,
+    revision: bigint,
+    databaseEpoch: bigint,
+    recordPaths: string[],
+    partitionIdHint?: string,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.markQueryCoverageCompleteLocked(req, revision, databaseEpoch, recordPaths, partitionIdHint, gen));
+  }
+
+  private async markQueryCoverageCompleteLocked(
     req: QueryRequest,
     revision: bigint,
     databaseEpoch: bigint,
@@ -1947,9 +2148,8 @@ export class NormalizedRecordCache {
   }
 
   /**
-   * Stage reads without mutating the cache. The storage adapter has no
-   * cross-key transaction, so keep the journal checkpoint untouched even
-   * after success. A failed write can always be retried from that checkpoint.
+   * Collect reads without changing the visible cache. Preserve the journal
+   * position because the response can hide the partition's real revision.
    */
   preparePartitionRefresh(id: string, gen: number) {
     this.assertGeneration(gen);
@@ -1971,13 +2171,16 @@ export class NormalizedRecordCache {
         if (existing.get(row.path) !== row) return false;
         count++;
       }
-      return count === existing.size && coverage.every((c) => this.coverage.get(c.queryKey) === c);
+      let covered = 0;
+      for (const entry of this.coverage.values()) if (entry.partitionId === id) covered++;
+      return count === existing.size && covered === coverage.length &&
+        coverage.every((c) => this.coverage.get(c.queryKey) === c);
     };
     const publish = async (
       replacements: ReadonlyMap<string, RecordEnvelope>,
       scopes: readonly RefreshedScope[],
       snapshotEpoch: bigint,
-    ): Promise<boolean> => {
+    ): Promise<boolean> => withCacheWriter(this.storage, async () => {
       await this.assertStorageOwnership(gen);
       if (!current() || (epoch !== 0n && epoch !== snapshotEpoch)) return false;
       const rows = new Map<string, RecordEnvelope>();
@@ -2005,33 +2208,21 @@ export class NormalizedRecordCache {
         });
       }
 
-      // Persist records before any complete coverage claim. Recheck auth
-      // ownership at every await, then swap in the in-memory view together.
-      for (const [path, row] of rows) {
-        if (this.records.get(path) !== existing.get(path)) return false;
-        await this.persistRecord(row, gen);
-      }
-      if (!current()) return false;
-      for (const old of coverage) {
-        const replacement = updated.get(old.queryKey);
-        if (replacement) {
-          await this.persistCoverage(replacement, gen);
-        } else {
-          await this.assertStorageOwnership(gen);
-          await this.storage.delete("queryCoverage", old.queryKey);
-        }
-      }
-      await this.assertStorageOwnership(gen);
-      if (!current()) return false;
+      const owner = this.getIdentityKey();
+      const plan: PendingRefresh = {
+        format: 1, partition: id, owner,
+        records: Array.from(rows.values(), (row) => ({ ...row, _ownerIdentityKey: owner })),
+        coverage: Array.from(updated.values(), (entry) => ({ ...entry, _ownerIdentityKey: owner })),
+        removeCoverage: coverage.filter((entry) => !updated.has(entry.queryKey)).map((entry) => entry.queryKey),
+        state: this.metaState(epoch === 0n ? snapshotEpoch : epoch),
+      };
+      await this.commitRefresh(plan, gen);
       for (const row of rows.values()) this.records.set(row.path, row);
       for (const old of coverage) this.coverage.delete(old.queryKey);
       for (const [key, value] of updated) this.coverage.set(key, value);
-      if (epoch === 0n && snapshotEpoch !== 0n) {
-        this.databaseEpoch = snapshotEpoch;
-        await this.persistMeta(gen);
-      }
+      this.databaseEpoch = plan.state.databaseEpoch;
       return true;
-    };
+    });
     return {
       paths: Array.from(existing.keys()),
       coverage,
@@ -2039,7 +2230,56 @@ export class NormalizedRecordCache {
     };
   }
 
+  // Keep the tombstone durable. A separate delete could run after a
+  // newer writer and erase a record that is already visible in memory.
+  async invalidateDeniedPath(path: string, gen: number): Promise<void> {
+    return withCacheWriter(this.storage, async () => {
+      await this.assertStorageOwnership(gen);
+      const existing = this.records.get(path);
+      if (!existing || existing.deleted) return;
+      const partition = existing.partitionId;
+      const owner = this.getIdentityKey();
+      const tombstone = { ...existing, deleted: true, payload: {}, _ownerIdentityKey: owner };
+      const removeCoverage = this.listCoveredQueries()
+        .filter((entry) => entry.partitionId === partition && entry.exactGet && entry.path === path)
+        .map((entry) => entry.queryKey);
+      await this.commitRefresh({
+        format: 1, owner, partition, records: [tombstone], coverage: [], removeCoverage,
+        state: this.metaState(this.databaseEpoch),
+      }, gen);
+      this.records.set(path, stripQueryMetadata(tombstone));
+      for (const key of removeCoverage) this.coverage.delete(key);
+    });
+  }
+
+  // Denial covers the current partition, including records added while
+  // the network fetch was pending. Ignore a stale fetch's old path list.
+  async invalidateDeniedPartition(partition: string, gen: number): Promise<void> {
+    return withCacheWriter(this.storage, async () => {
+      await this.assertStorageOwnership(gen);
+      const owner = this.getIdentityKey();
+      const records: PersistedRecordEnvelope[] = [];
+      for (const row of this.records.values()) {
+        if (row.partitionId === partition && !row.deleted) {
+          records.push({ ...row, deleted: true, payload: {}, _ownerIdentityKey: owner });
+        }
+      }
+      const removeCoverage = this.listCoveredQueries()
+        .filter((entry) => entry.partitionId === partition).map((entry) => entry.queryKey);
+      await this.commitRefresh({
+        format: 1, owner, partition, records, coverage: [], removeCoverage, state: this.metaState(this.databaseEpoch),
+      }, gen);
+      for (const row of records) this.records.set(row.path, stripQueryMetadata(row));
+      for (const key of removeCoverage) this.coverage.delete(key);
+    });
+  }
+
   async resetForEpochChange(newEpoch: bigint, expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    return withCacheWriter(this.storage, () => this.resetForEpochChangeLocked(newEpoch, gen));
+  }
+
+  private async resetForEpochChangeLocked(newEpoch: bigint, expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     this.records.clear();
@@ -2059,6 +2299,14 @@ export class NormalizedRecordCache {
     newIdentity: OfflineIdentityBinding | null,
     expectedGeneration?: number,
   ): Promise<void> {
+    const gen = expectedGeneration ?? this.advanceAuthGeneration();
+    return withCacheWriter(this.storage, () => this.resetForIdentityChangeLocked(newIdentity, gen));
+  }
+
+  private async resetForIdentityChangeLocked(
+    newIdentity: OfflineIdentityBinding | null,
+    expectedGeneration?: number,
+  ): Promise<void> {
     if (expectedGeneration !== undefined) {
       this.assertGeneration(expectedGeneration);
     }
@@ -2072,7 +2320,7 @@ export class NormalizedRecordCache {
     this.databaseEpoch = 0n;
     this.securityVersion = 0n;
     this.persistedIdentity = normalized;
-    await this.writeIdentityFence(normalized, gen);
+    await this.writeIdentityFenceLocked(normalized, gen);
     await this.storage.clearNamespace("records");
     this.assertGeneration(gen);
     await this.storage.clearNamespace("queryCoverage");

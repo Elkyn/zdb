@@ -32,7 +32,21 @@ export interface IntegrityReport {
   reason?: string;
 }
 
+export interface CacheUpdate {
+  namespace: "records" | "queryCoverage";
+  key: string;
+  value: Uint8Array | null;
+}
+
+/**
+ * One live client per store. Serialize access across tabs/processes.
+ * A successful operation must survive reopen for persistent adapters.
+ * Replace each key atomically, preserve acknowledged write order and
+ * reject I/O errors. Only a missing key is a successful null read.
+ */
 export interface StorageBackend {
+  /** Optional bulk write. Recovery can repeat this exact set after interruption. */
+  applyCacheUpdates?(updates: readonly CacheUpdate[]): Promise<void>;
   get(ns: StorageNamespace, key: string): Promise<Uint8Array | null>;
   set(ns: StorageNamespace, key: string, value: Uint8Array): Promise<void>;
   delete(ns: StorageNamespace, key: string): Promise<void>;
@@ -305,7 +319,16 @@ export class MemoryPersistenceAdapter implements StorageBackend {
     }
   }
 
+  private diskTail: Promise<void> = Promise.resolve();
+
   private async persistToDisk(): Promise<void> {
+    if (!this.filePath) return;
+    const next = this.diskTail.then(() => this.writeSnapshot());
+    this.diskTail = next.catch(() => {});
+    return next;
+  }
+
+  private async writeSnapshot(): Promise<void> {
     if (!this.filePath) return;
     const fs = await import("node:fs/promises");
     const pathMod = await import("node:path");
@@ -320,8 +343,13 @@ export class MemoryPersistenceAdapter implements StorageBackend {
     const dir = pathMod.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true });
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
-    await fs.writeFile(tmpPath, JSON.stringify(out), "utf8");
-    await fs.rename(tmpPath, this.filePath);
+    try {
+      await fs.writeFile(tmpPath, JSON.stringify(out), "utf8");
+      await fs.rename(tmpPath, this.filePath);
+    } catch (error) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw error;
+    }
   }
 
   async get(ns: StorageNamespace, key: string): Promise<Uint8Array | null> {
@@ -347,6 +375,17 @@ export class MemoryPersistenceAdapter implements StorageBackend {
       const manifest = await computeCacheManifestInternal(this.stores);
       this.stores.meta.set(INTEGRITY_KEY, encodeJsonBytes(manifest));
     }
+    await this.persistToDisk();
+  }
+
+  async applyCacheUpdates(updates: readonly CacheUpdate[]): Promise<void> {
+    await this.ensureLoaded();
+    for (const { namespace, key, value } of updates) {
+      if (value === null) this.stores[namespace].delete(key);
+      else this.stores[namespace].set(key, value.slice());
+    }
+    const manifest = await computeCacheManifestInternal(this.stores);
+    this.stores.meta.set(INTEGRITY_KEY, encodeJsonBytes(manifest));
     await this.persistToDisk();
   }
 
@@ -563,6 +602,18 @@ export class IndexedDbStorageAdapter implements StorageBackend {
     }
   }
 
+  async applyCacheUpdates(updates: readonly CacheUpdate[]): Promise<void> {
+    const db = await this.openDb();
+    const tx = db.transaction(["records", "queryCoverage"], "readwrite");
+    const done = waitIdbTxComplete(tx);
+    const writes = updates.map(({ namespace, key, value }) => {
+      const store = tx.objectStore(namespace);
+      return wrapIdbRequest(value === null ? store.delete(key) : store.put(value.slice(), key));
+    });
+    await Promise.all([done, ...writes]);
+    await refreshIntegrityManifest(this);
+  }
+
   async entries(ns: StorageNamespace): Promise<Array<{ key: string; value: Uint8Array }>> {
     const db = await this.openDb();
     const tx = db.transaction(ns, "readonly");
@@ -642,6 +693,7 @@ export class IndexedDbStorageAdapter implements StorageBackend {
 // --- OPFS Storage Adapter ---
 
 interface OpfsWritableLike {
+  abort?(): Promise<void>;
   write(data: Uint8Array): Promise<void>;
   close(): Promise<void>;
 }
@@ -694,6 +746,10 @@ function decodeFilenameToKey(filename: string): string | null {
   }
 }
 
+function isMissingOpfsEntry(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "name" in error && error.name === "NotFoundError";
+}
+
 export class OpfsStorageAdapter implements StorageBackend {
   private readonly rootDirName: string;
   private readonly getRootFn: () => Promise<OpfsDirectoryHandleLike>;
@@ -742,32 +798,46 @@ export class OpfsStorageAdapter implements StorageBackend {
       const fh = await dir.getFileHandle(encodeKeyToFilename(key), { create: false });
       const file = await fh.getFile();
       return new Uint8Array(await file.arrayBuffer());
-    } catch {
-      return null;
+    } catch (error) {
+      if (isMissingOpfsEntry(error)) return null;
+      throw error;
+    }
+  }
+
+  private async writeEntry(ns: StorageNamespace, key: string, value: Uint8Array | null): Promise<void> {
+    const dir = await this.getNsDir(ns, true);
+    if (value === null) {
+      try {
+        await dir.removeEntry(encodeKeyToFilename(key));
+      } catch (error) {
+        if (!isMissingOpfsEntry(error)) throw error;
+      }
+      return;
+    }
+    const fh = await dir.getFileHandle(encodeKeyToFilename(key), { create: true });
+    const writable = await fh.createWritable();
+    try {
+      await writable.write(value.slice());
+      await writable.close();
+    } catch (error) {
+      await writable.abort?.().catch(() => {});
+      throw error;
     }
   }
 
   async set(ns: StorageNamespace, key: string, value: Uint8Array): Promise<void> {
-    const dir = await this.getNsDir(ns, true);
-    const fh = await dir.getFileHandle(encodeKeyToFilename(key), { create: true });
-    const writable = await fh.createWritable();
-    await writable.write(value.slice());
-    await writable.close();
-    if (ns === "records" || ns === "queryCoverage") {
-      await refreshIntegrityManifest(this);
-    }
+    await this.writeEntry(ns, key, value);
+    if (ns === "records" || ns === "queryCoverage") await refreshIntegrityManifest(this);
   }
 
   async delete(ns: StorageNamespace, key: string): Promise<void> {
-    try {
-      const dir = await this.getNsDir(ns, true);
-      await dir.removeEntry(encodeKeyToFilename(key));
-      if (ns === "records" || ns === "queryCoverage") {
-        await refreshIntegrityManifest(this);
-      }
-    } catch {
-      // ignore missing entry
-    }
+    await this.writeEntry(ns, key, null);
+    if (ns === "records" || ns === "queryCoverage") await refreshIntegrityManifest(this);
+  }
+
+  async applyCacheUpdates(updates: readonly CacheUpdate[]): Promise<void> {
+    for (const { namespace, key, value } of updates) await this.writeEntry(namespace, key, value);
+    await refreshIntegrityManifest(this);
   }
 
   async entries(ns: StorageNamespace): Promise<Array<{ key: string; value: Uint8Array }>> {
@@ -863,6 +933,13 @@ export class HybridWebStorageAdapter implements StorageBackend {
     if (ns === "records" || ns === "queryCoverage") {
       await refreshIntegrityManifest(this);
     }
+  }
+
+  async applyCacheUpdates(updates: readonly CacheUpdate[]): Promise<void> {
+    if (!this.opfs) return this.idb.applyCacheUpdates(updates);
+    await this.opfs.applyCacheUpdates(updates.filter((update) => update.namespace === "records"));
+    await this.idb.applyCacheUpdates(updates.filter((update) => update.namespace === "queryCoverage"));
+    await refreshIntegrityManifest(this);
   }
 
   async entries(ns: StorageNamespace): Promise<Array<{ key: string; value: Uint8Array }>> {

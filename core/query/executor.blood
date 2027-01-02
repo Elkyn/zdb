@@ -1388,7 +1388,7 @@ priv fn scan_candidate(
             .None => fail QueryError.CorruptData,
         }
     }
-    if seen_paths.get_view_str(path.bytes) is .Some(_) {
+    if seen_paths.len() > 0u64 && seen_paths.get_view_str(path.bytes) is .Some(_) {
         cache.charge(.Duplicate)?
         cost.duplicates = cost.duplicates + 1u64
         if cost.duplicates > cost.max_duplicates { fail QueryError.QueryTooExpensive }
@@ -1914,6 +1914,23 @@ pub fn collection_group_targets(
         catch { _ => fail QueryError.StorageFailure }
 }
 
+// A denied page validates only the public envelope. Resolving its
+// partition or sampling a retention watermark would reveal hidden state.
+pub fn validate_denied_group_cursor(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    epoch: u64,
+    security: u64,
+) fails { QueryError } {
+    let stamp = CursorVersions { epoch, security }
+    if ast.page_cursor is .Some(pc) {
+        let scored = ast.order_by.len() == 0u64 &&
+            (ast.hybrid is .Some(_) || ast.fulltext is .Some(_) || ast.fulltext_score ||
+             ast.vector is .Some(_) || (ast.geo is .Some(g) && g.kind == .Near))
+        validate_cursor_fields(stamp, pc, zdb_core.query.ast.query_hash(ast),
+            ast.order_by.len(), scored, ast.geo is .Some(_))?
+    }
+}
+
 priv fn execute_cg_on_pe(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     ast: zdb_core.codec.wire_payloads.QueryAst,
@@ -1938,13 +1955,7 @@ priv fn execute_cg_on_pe(
         if !pe.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx) {
             // Validate the envelope without discovering partitions or
             // consulting a hidden partition's retention watermark.
-            if ast.page_cursor is .Some(pc) {
-                let scored = ast.order_by.len() == 0u64 &&
-                    (ast.hybrid is .Some(_) || ast.fulltext is .Some(_) || ast.fulltext_score ||
-                     ast.vector is .Some(_) || (ast.geo is .Some(g) && g.kind == .Near))
-                validate_cursor_fields(stamp, pc, zdb_core.query.ast.query_hash(ast),
-                    ast.order_by.len(), scored, ast.geo is .Some(_))?
-            }
+            validate_denied_group_cursor(ast, stamp.epoch, stamp.security)?
             let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
                 .Some(spec) => {
                     let empty = try {
@@ -2744,6 +2755,7 @@ priv fn execute_plan_at_snapshot(
                 .None => .None,
             }
             let seen_paths: Map<str, bool> = Map.new()
+            let dedup = is_idx && def_opt is .Some(def) && def.kind == .ArrayContains
             let it = try {
                 pe.lsm.iterator(scan_r.start_key.view_of(), scan_r.end_key.view_of(), snap_seq)?
             } catch {
@@ -2783,7 +2795,7 @@ priv fn execute_plan_at_snapshot(
                         .None => continue,
                     }
                     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    seen_paths.insert(rec.path.bytes.clone(), true)
+                    if dedup { seen_paths.insert(rec.path.bytes.clone(), true) }
                     authorized_rows = authorized_rows + 1u64
 
                     let kv: Vec<zdb_core.model.value.Value> = Vec.with_capacity(agg_spec.group_by.len())
@@ -2818,11 +2830,8 @@ priv fn execute_plan_at_snapshot(
                         if group_results.len() >= max_groups {
                             fail QueryError.AggregateFailed(.TooManyGroups)
                         }
-                        let key_mem: u64 = enc.len() + 64u64 + (agg_spec.aggs.len() * 64u64)
-                        for gkv in kv.view_of() {
-                            key_mem = key_mem + zdb_core.query.aggregate.estimate_value_mem_bytes(gkv)
-                        }
-                        if stream_mem_bytes + key_mem > plan.budget.max_agg_memory_bytes {
+                        let key_mem = zdb_core.query.aggregate.group_memory(enc.len(), 0u64, kv.view_of(), agg_spec.aggs.len())
+                        if key_mem > plan.budget.max_agg_memory_bytes - stream_mem_bytes {
                             fail QueryError.AggregateFailed(.MemoryLimitExceeded)
                         }
                         stream_mem_bytes = stream_mem_bytes + key_mem
@@ -2845,12 +2854,13 @@ priv fn execute_plan_at_snapshot(
                         } else {
                             0u64
                         }
-                        let delta = try {
+                        let before = cur_accs[ei].stored_bytes
+                        let _ = try {
                             cur_accs[ei].add_value(vo, rem)?
                         } catch {
                             e => fail QueryError.AggregateFailed(e)
                         }
-                        stream_mem_bytes = stream_mem_bytes + delta
+                        stream_mem_bytes = stream_mem_bytes - before + cur_accs[ei].stored_bytes
                         ei = ei + 1u64
                     }
                 }
@@ -2919,7 +2929,7 @@ priv fn execute_plan_at_snapshot(
                     .None => continue,
                 }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                seen_paths.insert(rec.path.bytes.clone(), true)
+                if dedup { seen_paths.insert(rec.path.bytes.clone(), true) }
                 authorized_rows = authorized_rows + 1u64
                 try { tbl.add_record(rec.payload)? } catch { e => fail QueryError.AggregateFailed(e) }
             }
@@ -3041,10 +3051,15 @@ priv fn execute_plan_at_snapshot(
                 let window = std.num.min(vec_k * 4u64, ceiling)
                 while window > 0u64 && vec_docs.len() < vec_k && checked.len() < ceiling {
                     let nearest = try {
-                        vi.search(meta.id, vq.values.view_of(), window, ef, .Some(rev))?
+                        vi.search_window(meta.id, vq.values.view_of(), window, ef, .Some(rev))?
                     } catch { _ => fail QueryError.IndexError }
-                    for hit in nearest.view_of() {
+                    let exhausted = false
+                    for hit in nearest.hits.view_of() {
                         if checked.len() == ceiling { break }
+                        if vq.max_distance is .Some(cap) && hit.distance > cap {
+                            exhausted = nearest.exact
+                            break
+                        }
                         // Wider approximate beams may include a better hit
                         // than a previous window. Stop only when the sorted
                         // suffix cannot displace the current worst winner.
@@ -3067,7 +3082,8 @@ priv fn execute_plan_at_snapshot(
                             bm25_docs.push(ranking_row(move rec, plan, hits[i].score))
                         }
                     }
-                    window = next_window(window, nearest.len())
+                    if exhausted { break }
+                    window = next_window(window, nearest.hits.len())
                 }
             }
             for h in hits.view_of() {
@@ -3252,16 +3268,28 @@ priv fn execute_plan_at_snapshot(
                 target_k
             }
             let seen_vec_paths: Map<str, bool> = Map.new()
-            let post_cursor_hits: u64 = 0u64
             while fetch_k > 0u64 && seen_vec_paths.len() < ceiling {
                 let ef_k = std.num.max(vq.ef_search.to_u64(), fetch_k)
-                let hits = try {
-                    zdb_core.partition.vector_index.VectorIndex.search(vi, vi_meta.id, vq.values.view_of(), fetch_k, .Some(ef_k), .Some(rev))?
+                let window = try {
+                    vi.search_window(vi_meta.id, vq.values.view_of(), fetch_k, .Some(ef_k), .Some(rev))?
                 } catch {
                     _ => fail QueryError.IndexError
                 }
-                for h in hits.view_of() {
+                let exhausted = false
+                for h in window.hits.view_of() {
                     if seen_vec_paths.len() == ceiling { break }
+                    if vq.max_distance is .Some(cap) && h.distance > cap {
+                        exhausted = window.exact
+                        break
+                    }
+                    // Only authorized, matching rows enter the heap. Once full,
+                    // skip a sorted suffix that cannot beat the lookahead row.
+                    if rows.len() == target_k {
+                        let worst = rows[0]
+                        if h.distance.to_f64() > worst.distance ||
+                            (h.distance.to_f64() == worst.distance &&
+                             zdb_core.model.path.Path.order(h.path, worst.record.path) != .Less) { break }
+                    }
                     if seen_vec_paths.get_view_str(h.path.bytes) is .Some(_) { continue }
                     seen_vec_paths.insert(h.path.bytes.clone(), true)
                     let .Some(rec) = ranked_candidate(
@@ -3275,12 +3303,10 @@ priv fn execute_plan_at_snapshot(
                         let (ft_ok, _) = match_fulltext(rec.payload, vec_ft_flds.view_of(), vec_ft_terms.view_of(), vec_ft_mode)
                         if !ft_ok { continue }
                     }
-                    if offer_distance(mut rows, move rec, dist.to_f64(), plan, by_distance) {
-                        post_cursor_hits = post_cursor_hits + 1u64
-                    }
+                    let _ = offer_distance(mut rows, move rec, dist.to_f64(), plan, by_distance)
                 }
-                if post_cursor_hits >= target_k { break }
-                fetch_k = next_window(fetch_k, hits.len())
+                if exhausted || rows.len() == target_k { break }
+                fetch_k = next_window(fetch_k, window.hits.len())
             }
         } else {
             let pr = match plan.primary_range {
@@ -3542,6 +3568,9 @@ priv fn execute_plan_at_snapshot(
     }
     let in_order = !base_range.reverse && scan_order_matches_plan(plan)
 
+    // A single MVCC primary range yields one visible row per path.
+    // Only a multi-valued index can repeat a path within this range.
+    let dedup = is_idx && def_opt is .Some(def) && def.kind == .ArrayContains
     let seen_paths: Map<str, bool> = Map.new()
     let out_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
     let count_matched: u64 = 0u64
@@ -3580,7 +3609,7 @@ priv fn execute_plan_at_snapshot(
                 .None => continue,
             }
             if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-            seen_paths.insert(rec.path.bytes.clone(), true)
+            if dedup { seen_paths.insert(rec.path.bytes.clone(), true) }
             if plan.count_only {
                 count_matched = count_matched + 1u64
                 continue
@@ -3693,6 +3722,7 @@ priv fn execute_plan_aggregate_partials_at_snapshot(
             .Some(m) => .Some(owned_meta_to_index_def(m)),
             .None => .None,
         }
+        let dedup = is_idx && def_opt is .Some(def) && def.kind == .ArrayContains
         let it = try {
             pe.lsm.iterator(scan_r.start_key.view_of(), scan_r.end_key.view_of(), snap_seq)?
         } catch {
@@ -3718,7 +3748,7 @@ priv fn execute_plan_aggregate_partials_at_snapshot(
                 .None => continue,
             }
             if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-            seen_paths.insert(rec.path.bytes.clone(), true)
+            if dedup { seen_paths.insert(rec.path.bytes.clone(), true) }
             authorized_rows = authorized_rows + 1u64
             try { tbl.add_record(rec.payload)? } catch { e => fail QueryError.AggregateFailed(e) }
         }

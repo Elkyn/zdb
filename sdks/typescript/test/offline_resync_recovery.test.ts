@@ -1813,6 +1813,10 @@ test("A masked partition refresh stages every page without clearing siblings or 
       const second = Boolean(req.pageCursor);
       const initial = mode === "initial";
       if (second && mode === "failed") throw new Error("disconnected between pages");
+      if (mode === "denied") {
+        await client.getCache().putRecord(row("/notes/during-fetch", 18n));
+        throw new ZdbError(ErrorCode.PERMISSION_DENIED, "partition no longer readable");
+      }
       const revision = initial ? 4n : 15n;
       const item = row(second ? "/notes/b" : "/notes/a", revision, mode === "foreign" ? "other" : "notes");
       return {
@@ -1868,5 +1872,113 @@ test("A masked partition refresh stages every page without clearing siblings or 
     assert.deepEqual(cache.getPartitionCheckpoint("notes"), { revision: 5n, ordinal: 8 });
     assert.deepEqual(cache.getPartitionCheckpoint("other"), { revision: 95n, ordinal: null });
   }
+  mode = "denied";
+  await assert.rejects(client.reconnect(), { code: ErrorCode.PERMISSION_DENIED });
   await client.close();
+  client = open();
+  await client.init();
+  for (const path of ["/notes/a", "/notes/b", "/notes/during-fetch"]) {
+    assert.equal(client.getCache().getRecord(path)?.deleted, true);
+  }
+  assert.equal(client.getCache().checkQueryCoverage({ path: "/notes" }).complete, false);
+  assert.equal(client.getCache().getRecord("/other/x")?.revision, 90n);
+  await client.close();
+});
+
+test("A committed refresh survives interruption after every store write without exposing a mixed view", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "hemefox-refresh-"));
+  const row = (name: string, revision: bigint, partitionId = "notes"): RecordEnvelope => ({
+    path: `/${partitionId}/${name}`, revision, generation: 1n, deleted: false, partitionId,
+    payload: { value: revision, bytes: new Uint8Array([3, 5, 8]) },
+  });
+  const query = { path: "/notes" };
+  try {
+    for (const bulk of [false, true]) {
+      const count = bulk ? 4 : 8;
+      for (let fault = 0; fault <= count; fault++) {
+        const filePath = path.join(root, `state-${bulk}-${fault}.json`);
+        const storage = new MemoryStorage({ filePath });
+        // Exercise both the built-in batch and custom adapters with only individual writes.
+        if (!bulk) Object.defineProperty(storage, "applyCacheUpdates", { value: undefined });
+        const cache = new NormalizedRecordCache(storage);
+        await cache.load();
+        await cache.applyQueryResponse(query, {
+          items: [row("a", 4n), row("gone", 4n)], databaseEpoch: 1n, snapshotRevision: 4n,
+          count: 2n, nextPageCursor: null, includedRefs: [],
+        });
+        await cache.markQueryCoverageComplete({ path: "/notes/gone", exactGet: true }, 4n, 1n, ["/notes/gone"], "notes");
+        await cache.updatePartitionCursor("notes", 5n, 1n, 1n, undefined, 8);
+        await cache.putRecord(row("keep", 80n, "other"));
+        await storage.set("outbox", "pending", Uint8Array.of(1, 2));
+        const seed = cache.preparePartitionRefresh("notes", cache.getAuthGeneration());
+        const set = storage.set.bind(storage);
+        const remove = storage.delete.bind(storage);
+        let writes = 0;
+        const stop = () => { if (++writes === fault) throw new Error("disk interrupted"); };
+        if (bulk) {
+          const commit = storage.applyCacheUpdates.bind(storage);
+          storage.applyCacheUpdates = async (updates) => {
+            assert.equal(updates.length, 5);
+            await commit(updates);
+            stop();
+          };
+        }
+        storage.set = async (...args) => {
+          if (fault === 0) throw new Error("disk interrupted");
+          await set(...args);
+          stop();
+        };
+        storage.delete = async (...args) => { await remove(...args); stop(); };
+        await assert.rejects(seed.publish(
+          new Map([["/notes/a", row("a", 10n)], ["/notes/b", row("b", 10n)]]),
+          [{ request: query, paths: ["/notes/a", "/notes/b"], revision: 10n }], 1n,
+        ), /disk interrupted/);
+        assert.equal(cache.checkQueryCoverage(query).complete, false);
+
+        // Discard the adapter as well as the in-memory cache, without close().
+        const recovered = new MemoryStorage({ filePath });
+        for (let reopen = 0; reopen < 2; reopen++) {
+          const fresh = new NormalizedRecordCache(recovered);
+          assert.equal((await fresh.load()).evicted, false);
+          const committed = fault > 0;
+          const expected = committed ? 10n : 4n;
+          assert.equal(fresh.getRecord("/notes/a")?.revision, expected);
+          assert.equal(fresh.getRecord("/notes/b")?.revision, committed ? 10n : undefined);
+          assert.equal(fresh.getRecord("/notes/gone")?.deleted, committed);
+          assert.equal(fresh.getRecord("/other/keep")?.revision, 80n);
+          assert.equal(fresh.checkQueryCoverage(query).revision, expected);
+          assert.equal(fresh.checkQueryCoverage(query).complete, true);
+          assert.equal(fresh.listCoveredQueries().length, committed ? 1 : 2);
+          assert.deepEqual(fresh.getPartitionCheckpoint("notes"), { revision: 5n, ordinal: 8 });
+          assert.deepEqual(await recovered.get("outbox", "pending"), Uint8Array.of(1, 2));
+          assert.equal(await recovered.get("meta", "cache_refresh_v1"), null);
+        }
+      }
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("A path denial and a later write keep the same order after reopening the cache", async () => {
+  const storage = new MemoryStorage();
+  const cache = new NormalizedRecordCache(storage);
+  await cache.load();
+  const row: RecordEnvelope = {
+    path: "/notes/x", partitionId: "notes", revision: 4n, generation: 1n, deleted: false, payload: { text: "old" },
+  };
+  await cache.putRecord(row);
+  const gen = cache.getAuthGeneration();
+  await cache.markQueryCoverageComplete({ path: row.path, exactGet: true }, 4n, 1n, [row.path], "notes");
+  const replacement = { ...row, revision: 6n, payload: { text: "current" } };
+  await Promise.all([cache.invalidateDeniedPath(row.path, gen), cache.putRecord(replacement, gen)]);
+  const reopened = new NormalizedRecordCache(storage);
+  await reopened.load();
+  assert.deepEqual(reopened.getRecord(row.path), replacement);
+  assert.equal(reopened.listCoveredQueries().length, 0);
+  await reopened.invalidateDeniedPath(row.path, reopened.getAuthGeneration());
+  const final = new NormalizedRecordCache(storage);
+  await final.load();
+  assert.equal(final.getRecord(row.path)?.deleted, true);
+  assert.deepEqual(final.getRecord(row.path)?.payload, {});
 });

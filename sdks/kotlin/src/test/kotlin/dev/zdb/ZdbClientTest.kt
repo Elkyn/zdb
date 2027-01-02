@@ -949,6 +949,70 @@ class ZdbClientTest {
     }
 
     @Test
+    fun maskedEmptyPageRetainsSplitCheckpointAndReportsExpirationSeparately() {
+        for (gcFloor in listOf(0L, 3L, 7L)) {
+            val dir = java.nio.file.Files.createTempDirectory("empty-watch").toFile()
+            try {
+                val store = OfflineStore(dir)
+                val transport = SnapshotTransport()
+                val client = ZdbClient(transport, store, online = false)
+                val stop = client.at("/notes").orderBy("rank", SortDirection.ASC).watch {}
+                store.putRecord(note("deleted", 3), 1L)
+                store.applySyncPull(SyncPullResp(1L, 6L, 0L, 1L, emptyList(), true, 7L), "notes")
+                val paths = mutableListOf<String>()
+                var pulls = 0
+                transport.pull = { pid, rev, ord ->
+                    assertEquals("notes", pid)
+                    assertEquals(6L, rev)
+                    assertEquals(7L, ord)
+                    pulls++
+                    if (rev < gcFloor) throw ZdbException(ZdbStatus.CURSOR_EXPIRED, "expired")
+                    SyncPullResp(1L, rev, 0L, 1L, emptyList(), lastOrdinal = ord, snapshotRequired = true)
+                }
+                transport.query = {
+                    paths.add(it.path)
+                    QueryResponse(0L, 1L, 0L, emptyList(), null, emptyList())
+                }
+                repeat(2) {
+                    val report = client.reconnect()
+                    assertFalse(report.incomplete || report.epochReset)
+                    assertEquals(gcFloor == 7L, report.cursorExpired)
+                    val reopened = OfflineStore(dir)
+                    assertNull(reopened.cachedRecord("/notes/deleted"))
+                    assertEquals(PartitionJournalCheckpoint(6L, 7L), reopened.partitionCheckpoint("notes"))
+                }
+                assertEquals(2, pulls)
+                assertEquals(listOf("/notes", "/notes/deleted", "/notes"), paths)
+                stop()
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun completeQueryPageReplacesCoveredReadsOnly() {
+        val store = OfflineStore()
+        val transport = SnapshotTransport()
+        val client = ZdbClient(transport, store, online = false)
+        val stop = client.at("/notes").orderBy("rank", SortDirection.ASC).watch {}
+        val rows = (1..100).map { note(it.toString(), 3L) }
+        store.putRecords(rows + note("other", 2L), 1L)
+        val calls = mutableListOf<String>()
+        transport.query = { req ->
+            calls.add(req.path)
+            if (req.exactGet) QueryResponse(9L, 1L, 1L, listOf(note("other", 9L)), null, emptyList())
+            else QueryResponse(8L, 1L, 100L, rows, null, emptyList())
+        }
+        assertFalse(client.reconnect().incomplete)
+        assertEquals(listOf("/notes", "/notes/other"), calls)
+        assertEquals(8L, store.partitionCheckpoint("notes").revision)
+        assertTrue(rows.all { it == store.cachedRecord(it.path) })
+        assertEquals(9L, store.cachedRecord("/notes/other")?.revision)
+        stop()
+    }
+
+    @Test
     fun refreshPagesOnlyWatchedPartitionAndRequiresEveryPage() {
         for (cap in listOf(1, 2)) {
             val store = OfflineStore()
