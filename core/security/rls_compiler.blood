@@ -330,10 +330,7 @@ pub fn PreparedListPolicy.try_eval_doc(
     if !prep.has_rule {
         return .Some(false)
     }
-    let rule = match prep.compiled_rule {
-        .Some(r) => r,
-        .None => return .None,
-    }
+    let .Some(rule) = prep.compiled_rule else { return .None }
     let empty_spans: [PathVarSpan; 0] = []
     if prep.last_var_name is .Some(vname) {
         return .Some(eval_bool_fast(

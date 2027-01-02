@@ -33,6 +33,7 @@ pub enum SstGetCallbackOutcome {
 pub struct RestartSearchBounds {
     start_pos: u64,
     data_end: u64,
+    exact: bool = false,
 }
 
 @derive(Copy, Eq, Show)
@@ -801,6 +802,7 @@ priv struct SstableReaderInner {
     file_id: u64,
     file_size: u64,
     blocks: Vec<BlockHandle>,
+    fences: BlockFences,
     bloom: zdb_core.storage.bloom.BloomFilter,
     prefix_bloom: zdb_core.storage.bloom.BloomFilter,
     range_tombstones: zdb_core.storage.memtable.RangeSet,
@@ -1077,6 +1079,7 @@ pub fn SstableReader.open_with_cache(
             path: path.clone(),
             file_id: file_id,
             file_size: fsize,
+            fences: BlockFences.build(blocks.view_of()),
             blocks: move blocks,
             bloom: move bf,
             prefix_bloom: move pbf,
@@ -1321,18 +1324,116 @@ pub fn SstableReader.may_contain_prefix(r: SstableReader, prefix: [u8]) -> bool 
     std.sync.Shared.with(r.inner) { s => s.prefix_bloom.may_contain(prefix) }
 }
 
-priv fn find_block_index_inner(s: SstableReaderInner, target_key: [u8]) -> u64 {
-    let lo: u64 = 0
-    let hi: u64 = s.blocks.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if zdb_core.storage.key_order.compare(s.blocks[mid].last_key.view_of(), target_key) == .Less {
-            lo = mid + 1
-        } else {
-            hi = mid
+// Each run of last keys with the same leading word usually has a long
+// shared prefix (family, partition, collection). Compare that prefix
+// once, then lower-bound contiguous big-endian words. A tie always falls
+// back to the full key. This is an in-memory view of SST index metadata.
+priv struct FenceRun {
+    first: u64,
+    prefix: u64,
+    start: u64,
+    end: u64,
+}
+
+priv struct BlockFences {
+    runs: Vec<FenceRun>,
+    words: Vec<u64>,
+}
+
+@inline(always)
+priv fn fence_word(key: [u8], offset: u64) -> u64 {
+    if key.len - offset >= 8u64 { return std.bytes.load_u64_be(key, offset) }
+    let out = 0u64
+    for i in offset..key.len { out = out | (key[i].to_u64() << (56u64 - (i - offset) * 8u64)) }
+    out
+}
+
+priv fn BlockFences.build(blocks: [BlockHandle]) -> BlockFences {
+    let result = BlockFences { runs: Vec.new(), words: Vec.new() }
+    if blocks.len < 8u64 || blocks[0].last_key.is_empty() { return result }
+    let start = 0u64
+    while start < blocks.len {
+        if result.runs.len() == 32u64 {
+            // Too many disjoint prefixes. Use the full sorted index.
+            return BlockFences { runs: Vec.new(), words: Vec.new() }
         }
+        let low = blocks[start].last_key.view_of()
+        let first = fence_word(low, 0u64)
+        let end = start + 1u64
+        while end < blocks.len && fence_word(blocks[end].last_key.view_of(), 0u64) == first {
+            end = end + 1u64
+        }
+        let high = blocks[end - 1u64].last_key.view_of()
+        let limit = std.num.min(low.len, high.len)
+        let prefix = 1u64
+        while prefix < limit && low[prefix] == high[prefix] { prefix = prefix + 1u64 }
+        result.runs.push(FenceRun { first, prefix, start, end })
+        start = end
     }
-    lo
+    result.words = Vec.with_capacity(blocks.len)
+    for r in result.runs.view_of() {
+        for i in r.start..r.end { result.words.push(fence_word(blocks[i].last_key.view_of(), r.prefix)) }
+    }
+    result
+}
+
+priv fn lower_block(blocks: [BlockHandle], target: [u8], lo: u64, hi: u64) -> u64 {
+    let left = lo
+    let right = hi
+    while left < right {
+        let mid = left + ((right - left) >> 1u64)
+        if zdb_core.storage.key_order.compare(blocks[mid].last_key.view_of(), target) == .Less {
+            left = mid + 1u64
+        } else { right = mid }
+    }
+    left
+}
+
+priv fn BlockFences.lookup(fences: BlockFences, blocks: [BlockHandle], key: [u8]) -> u64 {
+    if fences.runs.is_empty() { return lower_block(blocks, key, 0u64, blocks.len) }
+    if key.len == 0u64 { return 0u64 }
+    let first = fence_word(key, 0u64)
+    let runs = fences.runs.view_of()
+    let lo = 0u64
+    let hi = runs.len
+    while hi - lo > 5u64 {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if runs[mid].first < first { lo = mid + 1u64 } else { hi = mid }
+    }
+    for i in lo..runs.len {
+        let run = runs[i]
+        if first < run.first { return run.start }
+        if first > run.first { continue }
+        let common = blocks[run.start].last_key.view_of()[0u64..run.prefix]
+        if key.len < run.prefix || !std.bytes.eq(common, key[0u64..run.prefix]) {
+            return if zdb_core.storage.key_order.compare(common, key) == .Less { run.end } else { run.start }
+        }
+        let word = fence_word(key, run.prefix)
+        let words = fences.words.view_of()
+        let base = run.start
+        let count = run.end - base
+        while count > 1u64 {
+            let half = count >> 1u64
+            let mid = base + half
+            base = if words[mid - 1u64] < word { mid } else { base }
+            count = count - half
+        }
+        if words[base] < word { return base + 1u64 }
+        if words[base] > word { return base }
+        if zdb_core.storage.key_order.compare(blocks[base].last_key.view_of(), key) != .Less { return base }
+        if base + 1u64 >= run.end || words[base + 1u64] != word { return base + 1u64 }
+        // Two adjacent separators often differ only after another
+        // shared segment. Limit the full search to the equal-word group.
+        let last = base + 2u64
+        while last < run.end && last < base + 8u64 && words[last] == word { last = last + 1u64 }
+        if last < run.end && words[last] == word { last = run.end }
+        return lower_block(blocks, key, base + 1u64, last)
+    }
+    blocks.len
+}
+
+priv fn find_block_index_inner(s: SstableReaderInner, target_key: [u8]) -> u64 {
+    s.fences.lookup(s.blocks.view_of(), target_key)
 }
 
 pub fn SstableReader.find_block_handle_for_key(r: SstableReader, key: [u8]) -> Option<BlockHandle> {
@@ -1459,8 +1560,9 @@ priv fn BlockSlice.with_point_bytes<R: ?Discard>(
 }
 
 // A first-hit directory inside a verified block, bounded to one u16 per
-// 32 data bytes. A hash collision keeps the earlier offset, including the
-// newest version when a key repeats. Only an exact key can use a hint.
+// 32 data bytes. Four adjacent slots absorb collisions. Insertion and
+// lookup both walk forward in the same order, so even across wraparound
+// an exact match always selects the first (newest) version of a key.
 pub fn build_point_offsets(block: [u8]) -> Vec<u16> {
     if block.len < 512u64 || block.len > 65535u64 {
         return Vec.new()
@@ -1484,7 +1586,14 @@ pub fn build_point_offsets(block: [u8]) -> Vec<u16> {
         let dec = decode_entry_slice(data, pos) catch { _ => return Vec.new() }
         let (hash, _) = zdb_core.storage.bloom.hash_pair_v2(data[dec.key_start..dec.key_end])
         let index = (hash.to_u64() * count) >> 32u64
-        if offsets[index] == std.u16.MAX { offsets[index] = pos.to_u16() }
+        for _probe in 0u64..4u64 {
+            if offsets[index] == std.u16.MAX {
+                offsets[index] = pos.to_u16()
+                break
+            }
+            index = index + 1u64
+            if index == count { index = 0u64 }
+        }
         pos = dec.next_pos
         entries = entries + 1u64
     }
@@ -1496,13 +1605,17 @@ priv fn point_search_bounds(
     block: [u8], offsets: [u16], has_restarts: bool, probe: zdb_core.storage.bloom.Probe,
 ) -> RestartSearchBounds fails { SstableError } {
     if offsets.len != 0u64 && has_restarts {
-        let pos = offsets[(probe.hash().to_u64() * offsets.len) >> 32u64].to_u64()
-        if pos < block.len {
-            let end = data_block_payload_end(block, true)?
+        let index = (probe.hash().to_u64() * offsets.len) >> 32u64
+        let end = data_block_payload_end(block, true)?
+        for _probe in 0u64..4u64 {
+            let pos = offsets[index].to_u64()
+            if pos >= block.len { break }
             let key = peek_entry_key(block[0..end], pos)?
             if std.bytes.eq(key, probe.bytes()) {
-                return RestartSearchBounds { start_pos: pos, data_end: end }
+                return RestartSearchBounds { start_pos: pos, data_end: end, exact: true }
             }
+            index = index + 1u64
+            if index == offsets.len { index = 0u64 }
         }
     }
     find_restart_offset(block, has_restarts, probe.bytes())?
@@ -1712,6 +1825,100 @@ pub fn SstableReader.get_with_probe(
     get_with_callback_ext(r, probe, snap_seq, .Some(cache), on_found)?
 }
 
+// An index scan can revisit the same small set of verified SST blocks
+// in a different order from the primary keys. Keep at most eight pins
+// within the scan allowance. Each lookup still searches the LSM and
+// resolves visibility and range tombstones at its original sequence.
+pub const point_pin_budget: u64 = 128u64 * 1024u64
+
+priv linear struct ScanPin {
+    source: u64,
+    index: u64,
+    data: BlockSlice,
+}
+
+priv fn ScanPin.close(move pin: ScanPin) {
+    let ScanPin { data, .. } = move pin
+    data.release()
+}
+
+priv linear struct PointSlot {
+    source: u64 = std.u64.MAX,
+    index: u64 = std.u64.MAX,
+    data: Option<BlockSlice> = .None,
+    retain: bool = false,
+    recent: Vec<ScanPin> = Vec.new_linear(),
+}
+
+priv fn PointSlot.close(move slot: PointSlot) {
+    let PointSlot { data, recent, .. } = move slot
+    if move data is .Some(block) { block.release() }
+    std.Vec.drain_with(move recent) { move pin => pin.close() }
+}
+
+priv fn PointSlot.select(
+    mut slot: PointSlot, reader: SstableReader, source: u64, index: u64,
+    cache: Option<view zdb_core.storage.block_cache.BlockCache>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    if slot.retain {
+        let pins = std.Vec.view_linear(slot.recent)
+        for i in 0u64..pins.len {
+            if pins[i].index == index && pins[i].source == source { return i }
+        }
+    }
+    let next = get_data_block_slice_ext(reader, index, true, cache)?
+    if slot.retain && next is .Pinned(block) && block.retained_bytes() <= point_pin_budget / 8u64 - 256u64 {
+        let n = slot.recent.len()
+        std.Vec.push_linear(mut slot.recent, ScanPin { source, index, data: move next })
+        if n < 8u64 { return n }
+        let pos = index & 7u64
+        std.Vec.swap(mut slot.recent, pos, n)
+        if (try { std.Vec.pop_linear(mut slot.recent)? }) is .Ok(old) { old.close() }
+        return pos
+    }
+    let old = std.mem.replace(mut slot.data, .Some(move next))
+    if move old is .Some(block) { block.release() }
+    std.u64.MAX
+}
+
+priv fn PointSlot.with_block(
+    slot: PointSlot, position: u64,
+    visit: ([u8], [u16]) -> Result<Option<SstGetCallbackOutcome>, SstableError> from { visit },
+) -> Result<Option<SstGetCallbackOutcome>, SstableError> {
+    if position < slot.recent.len() {
+        let pins = std.Vec.view_linear(slot.recent)
+        return BlockSlice.with_point_bytes(pins[position].data, visit)
+    }
+    let .Some(block) = slot.data else { return .Err(.CorruptSstable) }
+    BlockSlice.with_point_bytes(block, visit)
+}
+
+pub linear struct PointFiles {
+    priv readers: Vec<SstableReader>,
+    priv slot: PointSlot,
+}
+
+pub fn PointFiles.new(move readers: Vec<SstableReader>, retain: bool = false) -> PointFiles {
+    PointFiles { readers: move readers, slot: PointSlot { retain } }
+}
+
+pub fn PointFiles.close(move set: PointFiles) needs { zdb_core.io.storage_io.StorageIo } {
+    let PointFiles { slot, readers } = move set
+    slot.close()
+    std.Vec.drain_with(move readers) { move f => f.release() }
+}
+
+pub fn PointFiles.len(set: PointFiles) -> u64 { set.readers.len() }
+
+pub fn PointFiles.lookup(
+    mut set: PointFiles, source: u64, probe: zdb_core.storage.bloom.Probe,
+    snapshot_seq: u64, cache: zdb_core.storage.block_cache.BlockCache,
+    on_found: ([u8]) -> () from { on_found },
+) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let sources = std.Vec.view_linear(set.readers)
+    probe_block(sources[source], probe, snapshot_seq, .Some(cache), mut set.slot, source, on_found)?
+}
+
 priv fn get_with_callback_ext(
     r: SstableReader,
     probe: zdb_core.storage.bloom.Probe,
@@ -1719,12 +1926,32 @@ priv fn get_with_callback_ext(
     ext_cache: Option<view zdb_core.storage.block_cache.BlockCache>,
     on_found: ([u8]) -> () from { on_found },
 ) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let slot = PointSlot {}
+    defer slot.close()
+    probe_block(r, probe, snap_seq, ext_cache, mut slot, 0u64, on_found)?
+}
+
+priv fn probe_block(
+    r: SstableReader,
+    probe: zdb_core.storage.bloom.Probe,
+    snap_seq: u64,
+    ext_cache: Option<view zdb_core.storage.block_cache.BlockCache>,
+    mut slot: PointSlot, source: u64,
+    on_found: ([u8]) -> () from { on_found },
+) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
     let user_key = probe.bytes()
     let (rt_seq, start_blk, num_blocks, has_restarts): (Option<u64>, u64, u64, bool) =
         std.sync.Shared.with(r.inner) { s =>
             let rt = s.range_tombstones.covering(user_key, snap_seq)
             let n = s.blocks.len()
-            let first = if n > 0u64 && s.bloom.may_contain_probe(probe) {
+            // The first possible block includes the upper fence and excludes
+            // the lower one. A version chain can span that lower fence.
+            let idx = slot.index
+            let first = if source == slot.source && idx < n &&
+                zdb_core.storage.key_order.compare(user_key, s.blocks[idx].last_key.view_of()) != .Greater &&
+                (idx == 0u64 || zdb_core.storage.key_order.compare(user_key, s.blocks[idx - 1u64].last_key.view_of()) == .Greater) {
+                idx
+            } else if n > 0u64 && s.bloom.may_contain_probe(probe) {
                 find_block_index_inner(s, user_key)
             } else { n }
             (rt, first, n, s.has_restarts)
@@ -1738,17 +1965,20 @@ priv fn get_with_callback_ext(
 
     let bidx = start_blk
     while bidx < num_blocks {
-        let bs = get_data_block_slice_ext(r, bidx, true, ext_cache)?
-        let block_out: Result<Option<SstGetCallbackOutcome>, SstableError> = BlockSlice.with_point_bytes(bs) { decomp, offsets =>
+        let position = slot.select(r, source, bidx, ext_cache)?
+        slot.source = source
+        slot.index = bidx
+        let block_out = slot.with_block(position) { decomp, offsets =>
             try {
                 let bounds = point_search_bounds(decomp, offsets, has_restarts, probe)?
                 let data = decomp[0..bounds.data_end]
                 let pos = bounds.start_pos
                 while pos < data.len() {
+                    let exact = bounds.exact && pos == bounds.start_pos
                     let dec = decode_entry_slice(data, pos)?
                     pos = dec.next_pos
                     let ekey = data[dec.key_start..dec.key_end]
-                    let ord = zdb_core.storage.key_order.compare(ekey, user_key)
+                    let ord: std.Ordering = if exact { .Equal } else { zdb_core.storage.key_order.compare(ekey, user_key) }
                     if ord == .Less {
                         continue
                     }
@@ -1777,7 +2007,11 @@ priv fn get_with_callback_ext(
                 e => Result.Err(e)
             }
         }
-        bs.release()
+        if position == std.u64.MAX {
+            // Oversized and one-shot blocks last only for this probe.
+            let transient = std.mem.replace(mut slot.data, .None)
+            if move transient is .Some(block) { block.release() }
+        }
         match block_out {
             .Ok(.Some(outcome)) => return outcome,
             .Ok(.None) => {},
@@ -2440,5 +2674,111 @@ test "SstableReader malformed block directory inputs never produce an offset" {
             v[1u64] = 255u8
             assert build_point_offsets(v.view_of()).is_empty()
         }
+    }
+}
+
+test "SST fence runs agree with full key lower bounds for binary and duplicate separators" {
+    let blocks: Vec<BlockHandle> = Vec.new()
+    for family in 1u64..8u64 {
+        for i in 0u64..(11u64 + family) {
+            let key = [family.to_u8(), 42u8, (i / 6u64).to_u8()].to_vec()
+            if i % 6u64 > 0u64 {
+                key.push_u64_be(0u64)
+                key.push((i / 2u64).to_u8())
+            }
+            blocks.push(BlockHandle { last_key: move key, offset: i, size: 12u32 })
+        }
+    }
+    for n in 0u64..(blocks.len() + 1u64) {
+        let handles = blocks.view_of()[0..n]
+        let fences = BlockFences.build(handles)
+        for h in blocks.view_of() {
+            let key = h.last_key.clone()
+            for end in 0u64..(key.len() + 1u64) {
+                let probe = key.view_of()[0..end]
+                assert fences.lookup(handles, probe) == lower_block(handles, probe, 0u64, n)
+            }
+            for marker in [41u8, 43u8] {
+                key[1] = marker
+                assert fences.lookup(handles, key.view_of()) == lower_block(handles, key.view_of(), 0u64, n)
+            }
+        }
+    }
+}
+
+test "SST fence runs include padded zeros and repeated long partition prefixes" {
+    let blocks: Vec<BlockHandle> = Vec.new()
+    for group in 0u64..22u64 {
+        for part in 0u64..4u64 {
+            for i in 0u64..7u64 {
+                let key: Vec<u8> = Vec.new()
+                key.push(group.to_u8())
+                key.push_bytes("/tenant/documents/")
+                key.push(part.to_u8())
+                key.push_bytes("/long-path/")
+                key.push((i / 2u64).to_u8())
+                blocks.push(BlockHandle { last_key: move key, size: 0u32, offset: i })
+            }
+        }
+    }
+    let handles = blocks.view_of()
+    let fences = BlockFences.build(handles)
+    assert fences.runs.len() == 22u64
+    for it in handles {
+        let key = it.last_key.view_of()
+        for i in 0u64..key.len + 1u64 {
+            let probe = key[0..i]
+            assert fences.lookup(handles, probe) == lower_block(handles, probe, 0u64, handles.len)
+        }
+        let tail = it.last_key.clone()
+        tail.push(0u8)
+        assert fences.lookup(handles, tail.view_of()) == lower_block(handles, tail.view_of(), 0u64, handles.len)
+    }
+}
+
+test "point scan pin window respects file identity, duplicate separators, snapshots and eviction" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8912u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+        let cache = zdb_core.storage.block_cache.BlockCache.with_shards(512u64, 1u64)
+        defer cache.close()
+        let sources = PointFiles.new(Vec.new_linear(), true)
+        defer sources.close()
+        for f in 0u64..2u64 {
+            let path = "sst/series-$f.sst"
+            let b = SstableBuilder.init(path, SstableConfig { block_bytes: 48u64 })?
+            defer b.close()
+            for i in 100u64..121u64 {
+                b.add_entry_slices("key-$i", 50u64, .Put, "latest-$f-$i")?
+                b.add_entry_slices("key-$i", 12u64, .Put, "prior-$f-$i")?
+            }
+            b.add_range_tombstone_slices("key-104", "key-107", 24u64)
+            let _ = b.finish()?
+            let r = SstableReader.open_with_cache(path, 160u64 + f, .Some(cache.share()))?
+            std.Vec.push_linear(mut sources.readers, move r)
+        }
+        for i in 100u64..121u64 {
+            for f in [0u64, 1u64] {
+                let key = "key-$i"
+                let probe = zdb_core.storage.bloom.Probe.new(key)
+                for snap in [12u64, 49u64, 50u64, 1u64, 50u64] {
+                    let row: Vec<u8> = Vec.new()
+                    let outcome = sources.lookup(f, probe, snap, cache) { v => row.push_bytes(v) }?
+                    if snap < 12u64 {
+                        assert outcome == .NotFound && row.is_empty()
+                    } else if snap == 49u64 && i >= 104u64 && i < 107u64 {
+                        assert outcome == .Tombstone && row.is_empty()
+                    } else {
+                        let expected = if snap == 50u64 { "latest-$f-$i" } else { "prior-$f-$i" }
+                        assert outcome == .Found && std.bytes.eq(row.view_of(), expected)
+                    }
+                    cache.invalidate_file(160u64 + f)
+                    assert sources.slot.recent.len() <= 8u64
+                    assert sources.slot.data is .None
+                }
+            }
+        }
+        assert sources.slot.recent.len() == 8u64
     }
 }

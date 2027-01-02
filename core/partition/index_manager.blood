@@ -1647,8 +1647,24 @@ pub fn IndexManager.extract_index_key_path_view(
     key: [u8],
     def: zdb_core.model.schema.IndexDef,
 ) -> zdb_core.model.path.Path fails { IndexManagerError } {
+    let (path, _) = IndexManager.indexed_path(key, def)?
+    move path
+}
+
+pub fn IndexManager.indexed_path(
+    key: [u8], def: zdb_core.model.schema.IndexDef,
+) -> (zdb_core.model.path.Path, zdb_core.model.path.SegmentInfo) fails { IndexManagerError } {
+    let raw = IndexManager.index_path_suffix(key, def)?
+    try { zdb_core.model.path.Path.parse_with_segments(raw)? }
+        catch { _ => fail IndexManagerError.CorruptIndexKey }
+}
+
+/// Framing is checked here. The suffix still needs path validation.
+pub fn IndexManager.index_path_suffix(
+    key: [u8], def: zdb_core.model.schema.IndexDef,
+) -> [u8] from { key } fails { IndexManagerError } {
     let off = locate_index_key_components_end(key, def)?
-    try { zdb_core.codec.storage_codec.decode_key_path(key, off)? }
+    try { zdb_core.codec.storage_codec.key_path_suffix(key, off)? }
         catch { _ => fail IndexManagerError.CorruptIndexKey }
 }
 

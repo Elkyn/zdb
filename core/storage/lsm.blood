@@ -3021,6 +3021,7 @@ pub linear struct PointReadView {
     priv low: Vec<u8>,
     priv high: Vec<u8>,
     priv seq: u64,
+    priv retain_blocks: bool,
     priv mems: Vec<zdb_core.storage.mvcc.SharedMemTable>,
     priv files: Vec<zdb_core.storage.sstable.SstableReader>,
     priv bounds: Vec<zdb_core.storage.manifest.SstableMeta>,
@@ -3049,6 +3050,7 @@ pub fn LsmEngine.pin_points(
     let files: Vec<zdb_core.storage.sstable.SstableReader> = Vec.new_linear()
     let bounds: Vec<zdb_core.storage.manifest.SstableMeta> = Vec.new()
     let level_ends: Vec<u64> = Vec.new()
+    let retain_blocks = false
     let limit = false
     let corrupt = false
     let seq = std.sync.Shared.with_mutex(eng.state_lock) { st =>
@@ -3088,6 +3090,9 @@ pub fn LsmEngine.pin_points(
             level_ends.push(files.len())
             li = li + 1u64
         }
+        // Reserve up to 128 KiB for shared block pins only when the
+        // range metadata leaves that much of the 1 MiB allowance free.
+        retain_blocks = bytes <= 1048576u64 - zdb_core.storage.sstable.point_pin_budget
         at
     }
     if limit || corrupt || eng.is_poisoned() {
@@ -3099,14 +3104,55 @@ pub fn LsmEngine.pin_points(
     }
     .Some(PointReadView {
         read_scope: applied_read_scope(eng, seq),
-        seq, low: low.to_vec(), high: high.to_vec(), mems: move mems,
+        seq, retain_blocks, low: low.to_vec(), high: high.to_vec(), mems: move mems,
         files: move files, bounds: move bounds, level_ends: move level_ends,
         cache: eng.block_cache.share(), poisoned: eng.poisoned.share(),
     })
 }
 
+/// A sequential query owns the reader handles and its block pins.
+/// Sharing a read view between jobs still uses independent lookups.
+pub linear struct PointScan {
+    priv pinned: Option<PointReadView>,
+    priv series: zdb_core.storage.sstable.PointFiles,
+}
+
+pub fn PointScan.init(move pinned: Option<PointReadView>) -> PointScan {
+    match move pinned {
+        .None => PointScan { pinned: .None, series: zdb_core.storage.sstable.PointFiles.new(Vec.new_linear()) },
+        .Some(v) => {
+            let files = std.mem.replace(mut v.files, Vec.new_linear())
+            let series = zdb_core.storage.sstable.PointFiles.new(move files, v.retain_blocks)
+            PointScan { pinned: .Some(move v), series: move series }
+        },
+    }
+}
+
+pub fn PointScan.close(move scan: PointScan) needs { zdb_core.io.storage_io.StorageIo } {
+    let PointScan { pinned, series } = move scan
+    series.close()
+    if move pinned is .Some(v) { v.close() }
+}
+
+pub fn PointScan.present(scan: PointScan) -> bool { scan.pinned is .Some(_) }
+
+pub fn PointScan.visit(
+    mut scan: PointScan, key: [u8], on_found: ([u8]) -> () from { on_found },
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
+    let .Some(v) = scan.pinned else { fail LsmError.OutsideSnapshot }
+    visit_points(v, key, mut scan.series, on_found)?
+}
+
 pub fn PointReadView.get_pinned_with_callback(
     v: PointReadView, key: [u8], on_found: ([u8]) -> () from { on_found },
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
+    let series = zdb_core.storage.sstable.PointFiles.new(Vec.new_linear())
+    defer series.close()
+    visit_points(v, key, mut series, on_found)?
+}
+
+priv fn visit_points(
+    v: PointReadView, key: [u8], mut series: zdb_core.storage.sstable.PointFiles, on_found: ([u8]) -> () from { on_found },
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
     if atomic_load_bool(v.poisoned) { fail LsmError.EnginePoisoned }
     if v.read_scope is .Some(permit) && !permit.permitted() { fail LsmError.Sstable(.VisibilityExpired) }
@@ -3125,7 +3171,7 @@ pub fn PointReadView.get_pinned_with_callback(
         }
     }
     let files = std.Vec.view_linear(v.files)
-    if files.len() == 0u64 { return false }
+    if v.bounds.len() == 0u64 { return false }
     let probe = zdb_core.storage.bloom.Probe.new(key)
     let bounds = v.bounds.view_of()
     let start: u64 = 0
@@ -3141,8 +3187,13 @@ pub fn PointReadView.get_pinned_with_callback(
             if zdb_core.storage.key_order.compare(meta.min_key.view_of(), key) == .Greater {
                 if li > 0u64 { break }
             } else if !meta_max_less_than(meta, key) {
-                let out = files[i].get_with_probe(probe, v.seq, v.cache, on_found) catch {
-                    e => fail wrap_sst(e) }
+                let out = try {
+                    if series.len() > 0u64 {
+                        series.lookup(i, probe, v.seq, v.cache, on_found)?
+                    } else {
+                        files[i].get_with_probe(probe, v.seq, v.cache, on_found)?
+                    }
+                } catch { e => fail wrap_sst(e) }
                 match out {
                     .Found => return true,
                     .Tombstone => return false,

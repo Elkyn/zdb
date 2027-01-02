@@ -367,6 +367,7 @@ pub fn matches_shallow_and_depth(
             return false
         }
     }
+    if !shallow && depth is .None { return !rec_path.is_root() }
     let col_d = fast_path_depth(col_prefix)
     let rec_d = fast_path_depth(rec_path)
     if rec_d <= col_d {
@@ -388,10 +389,19 @@ priv fn path_matches_plan(
     plan: zdb_core.query.planner.PhysicalPlan,
     boundaries: zdb_core.model.path.BoundaryRegistry,
     rec_path: zdb_core.model.path.Path,
+    info: Option<zdb_core.model.path.SegmentInfo> = .None,
 ) -> bool {
     match plan.collection_group {
-        .Some(cg) => matches_collection_group_path(cg, boundaries, rec_path),
-        .None => matches_shallow_and_depth(plan.collection_prefix, rec_path, plan.shallow, plan.depth),
+        .Some(cg) => matches_collection_group_path(cg, boundaries, rec_path, info),
+        .None => {
+            if info is .Some(parts) && plan.shallow {
+                let prefix = plan.collection_prefix
+                let len = if prefix.is_root() { 0u64 } else { prefix.bytes.len() }
+                return parts.depth > 0u64 && parts.parent_end == len && rec_path.has_prefix(prefix) &&
+                    !(plan.depth is .Some(limit) && limit == 0u16)
+            }
+            matches_shallow_and_depth(plan.collection_prefix, rec_path, plan.shallow, plan.depth)
+        },
     }
 }
 
@@ -903,18 +913,19 @@ priv fn scanned_explain(
 
 priv linear struct ScanContext {
     quota: Option<std.sync.Shared<std.sync.Mutex<zdb_core.query.budgets.FanoutBudget>>> = .None,
-    reader: Option<zdb_core.storage.lsm.PointReadView> = .None,
+    reader: zdb_core.storage.lsm.PointScan = zdb_core.storage.lsm.PointScan.init(.None),
     key: Vec<u8> = Vec.new(),
     prefix_len: u64 = 0u64,
     single_prep: Option<zdb_core.security.rls_compiler.PreparedListPolicy> = .None,
     is_cg: bool = false,
+    denied_parents: Vec<str> = Vec.new(),
     cg_cache: Map<str, Option<zdb_core.security.rls_compiler.PreparedListPolicy>> = Map.new(),
 }
 
 priv fn ScanContext.close(move c: ScanContext) needs { zdb_core.io.storage_io.StorageIo } {
     let ScanContext { reader, quota, .. } = move c
     if move quota is .Some(q) { std.sync.Shared.release_mutex(move q) }
-    if move reader is .Some(r) { r.close() }
+    reader.close()
 }
 
 @derive(Copy)
@@ -974,28 +985,22 @@ priv fn init_scan_context(
 
 // Keep a bounded, query-local policy for each direct parent. An
 // unpreparable parent stays cached as None and always uses exact RLS.
-priv fn collection_group_decision(
+priv fn prepared_parent(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     mut cache: ScanContext,
     auth: zdb_core.security.jwt.AuthContext,
     path: zdb_core.model.path.Path,
-) -> Option<bool> {
-    let slash = find_last_slash_pos(path.bytes)
+    slash: u64,
+) -> Option<u64> {
     if slash == 0u64 { return .None }
     let key = path.bytes[0..slash]
-    if cache.cg_cache.get_view_str(key) is .Some(cached) {
-        if cached is .Some(policy) { return policy.static_for_child(path) }
-        return .None
-    }
+    let found: Option<u64> = try { .Some(cache.cg_cache.index_of_str(key)?) } catch { std.NotFound => .None }
+    if found is .Some(_) { return found }
     if cache.cg_cache.len() >= 64u64 { return .None }
-    let parent = match path.parent() { .Some(p) => move p, .None => return .None }
+    let parent = zdb_core.model.path.Path { bytes: key.clone() }
     let policy = pe.rls_prepare_list_policy(parent, auth)
-    let decision: Option<bool> = match policy {
-        .Some(prep) => prep.static_for_child(path),
-        .None => .None,
-    }
-    cache.cg_cache.insert(parent.bytes.clone(), move policy)
-    decision
+    cache.cg_cache.insert(move parent.bytes, move policy)
+    try { .Some(cache.cg_cache.index_of_str(key)?) } catch { std.NotFound => .None }
 }
 
 priv fn eval_record_rls(
@@ -1003,6 +1008,7 @@ priv fn eval_record_rls(
     mut rls_cache: ScanContext,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
     env: zdb_core.model.record.RecordEnvelope,
+    parent_slot: Option<u64> = .None,
 ) -> bool {
     let ctx = match auth_opt {
         .Some(c) => c,
@@ -1022,35 +1028,13 @@ priv fn eval_record_rls(
             rls.can_list_doc(env.path, ctx, env.payload, mem)
         }
     }
-    // Fail-closed per-parent PreparedListPolicy cache for CollectionGroup scans (bounded to 64 parents).
-    // Every cache hit verifies `env.path` is a direct child of `prep.collection_path` via `try_eval_doc`;
-    // non-preparable parents (e.g. literal child overrides) and cache misses > 64 fall back to `can_list_doc`.
-    let last_slash = find_last_slash_pos(env.path.bytes)
-    if last_slash > 0u64 {
-        let parent_slice = env.path.bytes[0..last_slash]
-        if rls_cache.cg_cache.get_view_str(parent_slice) is .Some(cached_opt) {
-            if cached_opt is .Some(prep) {
-                if prep.try_eval_doc(ctx, env.path, env.payload, mem) is .Some(allowed) {
-                    return allowed
-                }
-            }
-            return std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-                rls.can_list_doc(env.path, ctx, env.payload, mem)
-            }
-        }
-        if rls_cache.cg_cache.len() < 64u64 {
-            if env.path.parent() is .Some(par) {
-                let prep_opt = pe.rls_prepare_list_policy(par, ctx)
-                let eval_res: Option<bool> = match prep_opt {
-                    .Some(prep) => prep.try_eval_doc(ctx, env.path, env.payload, mem),
-                    .None => .None,
-                }
-                rls_cache.cg_cache.insert(par.bytes.clone(), move prep_opt)
-                if eval_res is .Some(allowed) {
-                    return allowed
-                }
-            }
-        }
+    // A scan keeps the same slot across the primary read. No lookup
+    // inserts into this query-local map between these two checks.
+    let slot = if parent_slot is .Some(_) { parent_slot } else {
+        prepared_parent(pe, mut rls_cache, ctx, env.path, find_last_slash_pos(env.path.bytes))
+    }
+    if slot is .Some(i) && rls_cache.cg_cache.values_view()[i] is .Some(prep) {
+        if prep.try_eval_doc(ctx, env.path, env.payload, mem) is .Some(allowed) { return allowed }
     }
     std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
         rls.can_list_doc(env.path, ctx, env.payload, mem)
@@ -1187,26 +1171,24 @@ priv fn ScanBranch.skip_hidden(
 }
 
 priv fn ScanContext.visit_primary(
-    c: ScanContext, pe: zdb_core.partition.partition_engine.PartitionEngine,
+    mut c: ScanContext, pe: zdb_core.partition.partition_engine.PartitionEngine,
     snap_seq: Option<u64>, visit: ([u8]) -> () from { visit },
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.lsm.LsmError } {
-    match c.reader {
-        .Some(reader) => reader.get_pinned_with_callback(c.key.view_of(), visit)?,
-        .None => pe.lsm.get_pinned_with_callback(c.key.view_of(), snap_seq, visit)?,
-    }
+    if c.reader.present() { return c.reader.visit(c.key.view_of(), visit)? }
+    pe.lsm.get_pinned_with_callback(c.key.view_of(), snap_seq, visit)?
 }
 
 /// Pin the record family once per index scan. Reuse the partition
 /// prefix and the key buffer. Even a static denial checks the MVCC
 /// header so missing targets and soft deletes spend the hidden budget.
-priv fn ScanContext.read_primary(
+priv fn ScanContext.visit_live(
     mut c: ScanContext,
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     partition_id: str,
-    path: zdb_core.model.path.Path,
+    path_bytes: [u8],
     snap_seq: Option<u64>,
-    header_only: bool,
-) -> (bool, Option<zdb_core.model.record.RecordEnvelope>) needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
+    visit: ([u8]) -> () from { visit },
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
     if c.prefix_len == 0u64 {
         c.key.push(zdb_core.codec.storage_codec.KeyFamily.Record.to_u8())
         zdb_core.codec.storage_codec.encode_bytes(mut c.key, partition_id)
@@ -1215,35 +1197,40 @@ priv fn ScanContext.read_primary(
         end[end.len() - 1u64] = 1u8
         let pinned = try { pe.lsm.pin_points(c.key.view_of(), end.view_of(), snap_seq)? }
             catch { _ => fail QueryError.StorageFailure }
-        let prev = std.mem.replace(mut c.reader, move pinned)
-        if move prev is .Some(reader) { reader.close() }
+        let prev = std.mem.replace(mut c.reader, zdb_core.storage.lsm.PointScan.init(move pinned))
+        prev.close()
     }
     c.key.truncate(c.prefix_len)
-    // Index keys have already passed Path.parse_bytes, which excludes NUL.
-    c.key.push_bytes(path.bytes)
+    // The path passed full validation or matched a validated parent
+    // and passed the identical segment checks on its own basename.
+    c.key.push_bytes(path_bytes)
     c.key.push(0u8)
     c.key.push(0u8)
     let live = false
     let corrupt = false
-    let row: Option<zdb_core.model.record.RecordEnvelope> = .None
     let _ = try { c.visit_primary(pe, snap_seq) { raw =>
         if raw.len < 18u64 || raw[16u64] > 1u8 {
             corrupt = true
         } else if raw[16u64] == 0u8 {
             live = true
-            if !header_only {
-                let decoded: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                    zdb_core.codec.storage_codec.decode_record_value_trusted(partition_id, path, raw)?
-                }
-                match move decoded {
-                    .Ok(r) => row = .Some(move r),
-                    .Err(_) => corrupt = true,
-                }
-            }
+            visit(raw)
         }
     }? } catch { _ => fail QueryError.StorageFailure }
     if corrupt { fail QueryError.CorruptData }
-    (live, move row)
+    live
+}
+
+priv fn ScanContext.read_primary(
+    mut c: ScanContext, pe: zdb_core.partition.partition_engine.PartitionEngine,
+    partition_id: str, path: zdb_core.model.path.Path, snap_seq: Option<u64>,
+) -> Option<zdb_core.model.record.RecordEnvelope> needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
+    let row: Option<zdb_core.model.record.RecordEnvelope> = .None
+    let live = c.visit_live(pe, partition_id, path.bytes, snap_seq) { raw =>
+        let decoded = try { zdb_core.codec.storage_codec.decode_record_value_trusted(partition_id, path, raw)? }
+        if move decoded is .Ok(r) { row = .Some(move r) }
+    }?
+    if live && row is .None { fail QueryError.CorruptData }
+    move row
 }
 
 priv fn ScanBranch.deny(mut branch: ScanBranch, mut cost: zdb_core.query.budgets.CostBudget) fails { QueryError } {
@@ -1303,6 +1290,32 @@ priv fn position_geo_scan(
     }
 }
 
+// This cache belongs to one scan, plan, snapshot and principal. It only
+// records static denials for which policy preparation ruled out overrides.
+// All siblings have the same depth, collection and enclosing scope.
+priv fn ScanContext.denied_sibling(c: ScanContext, raw: [u8]) -> bool {
+    for parent in c.denied_parents.view_of() {
+        if zdb_core.model.path.is_sibling_under(parent, raw) { return true }
+    }
+    false
+}
+
+priv fn charge_denied_index(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    partition_id: str, path: [u8], snap_seq: Option<u64>, index_bytes: u64,
+    mut cache: ScanContext, mut cost: zdb_core.query.budgets.CostBudget, mut branch: ScanBranch,
+) needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
+    let live = cache.visit_live(pe, partition_id, path, snap_seq) { _raw => () }?
+    if !live {
+        cache.charge(.Hidden)?
+        branch.skip_hidden(mut cost)?
+        return
+    }
+    cost.record_raw_doc(index_bytes)
+    cache.charge(.Denied)?
+    branch.deny(mut cost)?
+}
+
 /// Check the full policy and charge the scan before applying user filters,
 /// cursor or LIMIT. Only an exact parent decision can avoid a payload read.
 priv fn scan_candidate(
@@ -1320,14 +1333,22 @@ priv fn scan_candidate(
     mut branch: ScanBranch,
     allow_lookahead: bool,
 ) -> Option<zdb_core.model.record.RecordEnvelope> needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
-    let path = if is_index {
-        let def = match index_def_opt { .Some(d) => d, .None => fail QueryError.IndexError }
+    let (path, info): (zdb_core.model.path.Path, Option<zdb_core.model.path.SegmentInfo>) = if is_index {
+        let .Some(def) = index_def_opt else { fail QueryError.IndexError }
         cost.index_entries_scanned = cost.index_entries_scanned + 1u64
-        try { zdb_core.partition.index_manager.IndexManager.extract_index_key_path_view(ent.key.view_of(), def)? }
+        let raw = try { zdb_core.partition.index_manager.IndexManager.index_path_suffix(ent.key.view_of(), def)? }
             catch { _ => fail QueryError.IndexError }
+        if seen_paths.len() == 0u64 && cache.denied_sibling(raw) {
+            charge_denied_index(pe, plan.partition_id, raw, snap_seq, ent.key.len() + ent.value.len(),
+                mut cache, mut cost, mut branch)?
+            return .None
+        }
+        let (parsed, parts) = try { zdb_core.model.path.Path.parse_with_segments(raw)? }
+            catch { _ => fail QueryError.IndexError }
+        (move parsed, Option.Some(parts))
     } else {
         match decode_record_key_path(plan.partition_id, ent.key.view_of()) {
-            .Some(p) => move p,
+            .Some(p) => (move p, .None),
             .None => fail QueryError.CorruptData,
         }
     }
@@ -1337,26 +1358,34 @@ priv fn scan_candidate(
         if cost.duplicates > cost.max_duplicates { fail QueryError.QueryTooExpensive }
         return .None
     }
-    if !path_matches_plan(plan, boundaries, path) ||
+    if !path_matches_plan(plan, boundaries, path, info) ||
         (!is_index && ent.value.len() >= 17u64 && ent.value[16u64] == 1u8) {
         cache.charge(.Hidden)?; branch.skip_hidden(mut cost)?
         return .None
     }
-    let precheck: Option<bool> = if cache.is_cg && auth is .Some(ctx) {
-        collection_group_decision(pe, mut cache, ctx, path)
+    let parent_slot: Option<u64> = if cache.is_cg && auth is .Some(ctx) {
+        let slash = match info { .Some(p) => p.parent_end, .None => find_last_slash_pos(path.bytes) }
+        prepared_parent(pe, mut cache, ctx, path, slash)
+    } else { .None }
+    let precheck: Option<bool> = if parent_slot is .Some(i) && cache.cg_cache.values_view()[i] is .Some(prep) {
+        prep.static_for_child(path)
     } else { .None }
     let denied = precheck is .Some(false)
     let rec = if is_index {
-        let (live, row) = cache.read_primary(pe, plan.partition_id, path, snap_seq, denied)?
-        if !live { cache.charge(.Hidden)?; branch.skip_hidden(mut cost)?; return .None }
         if denied {
-            cost.record_raw_doc(ent.key.len() + ent.value.len())
-            cache.charge(.Denied)?; branch.deny(mut cost)?
+            // Only direct children of the exact, already matched parent.
+            // Odd depths can have a different record boundary per child.
+            if seen_paths.len() == 0u64 && info is .Some(parts) && parts.depth % 2u64 == 0u64 &&
+                cache.denied_parents.len() < 8u64 {
+                cache.denied_parents.push(path.bytes[0..parts.parent_end].clone())
+            }
+            charge_denied_index(pe, plan.partition_id, path.bytes, snap_seq, ent.key.len() + ent.value.len(),
+                mut cache, mut cost, mut branch)?
             return .None
         }
-        match move row {
+        match move cache.read_primary(pe, plan.partition_id, path, snap_seq)? {
             .Some(r) => move r,
-            .None => fail QueryError.CorruptData,
+            .None => { cache.charge(.Hidden)?; branch.skip_hidden(mut cost)?; return .None },
         }
     } else {
         if denied {
@@ -1372,7 +1401,7 @@ priv fn scan_candidate(
         return .None
     }
     cost.record_raw_doc(if is_index { zdb_core.query.ref_resolver.estimate_record_bytes(rec) } else { ent.key.len() + ent.value.len() })
-    if !(precheck is .Some(true)) && !eval_record_rls(pe, mut cache, auth, rec) {
+    if !(precheck is .Some(true)) && !eval_record_rls(pe, mut cache, auth, rec, parent_slot) {
         cache.charge(.Denied)?; branch.deny(mut cost)?
         return .None
     }
@@ -1400,7 +1429,7 @@ priv fn ranked_candidate(
         branch.skip_hidden(mut cost)?
         return .None
     }
-    let (_, envelope) = cache.read_primary(pe, plan.partition_id, path, snap_seq, false)?
+    let envelope = cache.read_primary(pe, plan.partition_id, path, snap_seq)?
     let .Some(rec) = move envelope else {
         cache.charge(.Hidden)?
         branch.skip_hidden(mut cost)?
@@ -1754,7 +1783,7 @@ priv fn finish_ranked_page(
     for winner in top.view_of() {
         // Use the original pinned sequence. Never advance the read view
         // or count these same authorized candidates a second time.
-        let (_, envelope) = cache.read_primary(pe, plan.partition_id, winner.path, snap_seq, false)?
+        let envelope = cache.read_primary(pe, plan.partition_id, winner.path, snap_seq)?
         let .Some(row) = move envelope else { fail QueryError.CorruptData }
         if !eval_record_rls(pe, mut cache, auth, row) { fail QueryError.StaleCursorSecurity }
         out.push(move row)
@@ -1786,30 +1815,25 @@ priv fn matches_collection_group_path(
     cg: zdb_core.codec.wire_payloads.CollectionGroupSpec,
     boundaries: zdb_core.model.path.BoundaryRegistry,
     rec_path: zdb_core.model.path.Path,
+    info: Option<zdb_core.model.path.SegmentInfo>,
 ) -> bool {
-    if rec_path.is_root() {
-        return false
-    }
-    let bytes = rec_path.bytes
-    let n = bytes.len()
-    let d: u64 = 0u64
-    let prev_slash: u64 = 0u64
-    let last_slash: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        if bytes.byte(i) == '/' {
-            prev_slash = last_slash
-            last_slash = i
-            d = d + 1u64
+    let bytes: [u8] = rec_path.bytes
+    let parts = match info {
+        .Some(p) => p,
+        .None => {
+            let p = zdb_core.model.path.SegmentInfo {}
+            for i in 0u64..bytes.len {
+                if bytes[i] == '/' {
+                    p.collection_start = p.parent_end + 1u64
+                    p.parent_end = i
+                    p.depth = p.depth + 1u64
+                }
+            }
+            p
         }
-        i = i + 1u64
     }
-    if d < 2u64 || last_slash == 0u64 {
-        return false
-    }
-    if !std.bytes.eq(bytes[(prev_slash + 1u64)..last_slash], cg.collection_id) {
-        return false
-    }
+    let d = parts.depth
+    if d < 2u64 || !std.bytes.eq(bytes[parts.collection_start..parts.parent_end], cg.collection_id) { return false }
     // BoundaryRegistry.is_record_boundary always returns true for depth >= 2 with even depth;
     // only check explicit rules when depth is odd.
     if (d % 2u64) != 0u64 {

@@ -50,11 +50,18 @@ pub fn Path.root() -> Path {
 // All key and API paths pass through the same validation. Path segments
 // cannot contain NUL, so the suffix of a valid encoded path needs no
 // unescaping. Validate the borrowed bytes before allocating the result.
-priv fn check_path_segments(raw: [u8]) fails { PathError } {
+@derive(Copy)
+pub struct SegmentInfo {
+    pub depth: u64 = 0u64,
+    pub parent_end: u64 = 0u64,
+    pub collection_start: u64 = 0u64,
+}
+
+priv fn check_path_segments(raw: [u8]) -> SegmentInfo fails { PathError } {
     let n = raw.len
     if n == 0u64 || raw[0] != '/' { fail PathError.InvalidPath }
-    if n == 1u64 { return }
-    let depth = 0u64
+    if n == 1u64 { return SegmentInfo {} }
+    let info = SegmentInfo {}
     let start = 1u64
     let i = 1u64
     while i <= n {
@@ -65,26 +72,48 @@ priv fn check_path_segments(raw: [u8]) fails { PathError } {
                (size == 2u64 && raw[start] == '.' && raw[start + 1u64] == '.') {
                 fail PathError.InvalidPath
             }
-            depth = depth + 1u64
-            if depth > max_depth { fail PathError.InvalidPath }
+            info.depth = info.depth + 1u64
+            if info.depth > max_depth { fail PathError.InvalidPath }
+            info.collection_start = info.parent_end + 1u64
+            info.parent_end = start - 1u64
             start = i + 1u64
         } else if raw[i] == 0u8 {
             fail PathError.InvalidPath
         }
         i = i + 1u64
     }
+    info
+}
+
+/// A validated sibling proves the common parent and depth. Validate
+/// the remaining segment with the same grammar and UTF-8 checks as parse.
+pub fn is_sibling_under(parent: str, raw: [u8]) -> bool {
+    let n = parent.len()
+    if raw.len <= n + 1u64 || raw[n] != '/' || !std.bytes.eq(raw[0..n], parent) { return false }
+    let tail = raw[n..raw.len]
+    let parts = check_path_segments(tail) catch { _ => return false }
+    if parts.depth != 1u64 { return false }
+    try { std.bytes.validate_utf8(tail)? } catch { _ => return false }
+    true
 }
 
 pub fn Path.parse(raw: str) -> Path fails { PathError } {
-    check_path_segments(raw)?
+    let _ = check_path_segments(raw)?
     try { std.bytes.validate_utf8(raw)? } catch { std.Malformed { .. } => fail PathError.InvalidPath }
     Path { bytes: raw.clone() }
 }
 
 pub fn Path.parse_bytes(raw: [u8]) -> Path fails { PathError } {
-    check_path_segments(raw)?
+    let (path, _) = Path.parse_with_segments(raw)?
+    move path
+}
+
+// Index scans also need depth and the exact parent. Reuse the offsets
+// collected during validation instead of scanning the path a second time.
+pub fn Path.parse_with_segments(raw: [u8]) -> (Path, SegmentInfo) fails { PathError } {
+    let info = check_path_segments(raw)?
     let bytes = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail PathError.InvalidPath }
-    Path { bytes: move bytes }
+    (Path { bytes: move bytes }, info)
 }
 
 pub fn Path.is_root(p: Path) -> bool {
@@ -406,205 +435,125 @@ pub fn BoundaryRegistry.add_or_replace_rule(
     reg.add_rule(pattern, partition_source, partition_is_literal, bucket_var, bucket_count)?
 }
 
-priv fn collect_segments(path: Path) -> Vec<str> fails { BoundaryError } {
-    let segs: Vec<str> = Vec.new()
-    let it = path.segments()
-    while it.next() is .Some(s) {
-        if segs.len() >= max_depth {
-            fail BoundaryError.NoMatchingBoundary
-        }
-        segs.push(move s)
+// The maximum encoded path is 32 * (512 + 1) bytes. Keep separator
+// offsets on the stack, and materialize only the winning partition and
+// the requested prefix. Rules compete by depth, literals, then insertion.
+priv struct PathCuts {
+    ends: [u16; 33] = [0u16; 33],
+    depth: u64 = 0u64,
+}
+
+priv fn path_cuts(bytes: [u8]) -> PathCuts fails { BoundaryError } {
+    if bytes.len == 0u64 || bytes.len > max_depth * (max_segment_bytes + 1u64) || bytes[0] != '/' {
+        fail BoundaryError.NoMatchingBoundary
     }
-    segs
+    let cuts = PathCuts {}
+    if bytes.len == 1u64 { return cuts }
+    let depth = 1u64
+    for i in 1u64..bytes.len {
+        if bytes[i] == '/' {
+            if depth >= max_depth { fail BoundaryError.NoMatchingBoundary }
+            cuts.ends[depth] = i.to_u16()
+            depth = depth + 1u64
+        }
+    }
+    cuts.ends[depth] = bytes.len.to_u16()
+    cuts.depth = depth
+    cuts
+}
+
+@inline(always)
+priv fn PathCuts.segment(cuts: PathCuts, path: Path, i: u64) -> str {
+    path.bytes[(cuts.ends[i].to_u64() + 1u64)..cuts.ends[i + 1u64].to_u64()].clone()
+}
+
+priv fn best_boundary(reg: BoundaryRegistry, raw: [u8], cuts: PathCuts, collection: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let depth = 0u64
+    let literals = 0u64
+    for idx in 0u64..reg.rules.len() {
+        let rule = reg.rules[idx]
+        let n = rule.segments.len()
+        if collection {
+            if n != cuts.depth + 1u64 { continue }
+        } else if n > cuts.depth { continue }
+        if n < depth || (n == depth && rule.literal_count <= literals) { continue }
+        let count = if collection { cuts.depth } else { n }
+        let ok = true
+        for i in 0u64..count {
+            if rule.segments[i] is .Literal(lit) {
+                let start = cuts.ends[i].to_u64() + 1u64
+                let end = cuts.ends[i + 1u64].to_u64()
+                if end - start != lit.len() || !std.bytes.eq(raw[start..end], lit) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            best = .Some(idx)
+            depth = n
+            literals = rule.literal_count
+        }
+    }
+    best
+}
+
+priv fn resolve_explicit(rule: BoundaryRule, path: Path, cuts: PathCuts) -> str fails { BoundaryError } {
+    let part: Option<str> = if rule.partition_is_literal { .Some(rule.partition_source.clone()) } else { .None }
+    let bucket_segment: Option<u64> = .None
+    for i in 0u64..rule.segments.len() {
+        if rule.segments[i] is .Param(name) {
+            if !rule.partition_is_literal && name == rule.partition_source { part = .Some(cuts.segment(path, i)) }
+            if rule.bucket_var is .Some(bv) && name == bv { bucket_segment = .Some(i) }
+        }
+    }
+    let .Some(base) = move part else { fail BoundaryError.NoMatchingBoundary }
+    if rule.bucket_var is .Some(_) && rule.bucket_count > 1u32 {
+        let .Some(i) = bucket_segment else { fail BoundaryError.NoMatchingBoundary }
+        let b = bucket(cuts.segment(path, i), rule.bucket_count)
+        return "$base#b$b"
+    }
+    base
 }
 
 pub fn BoundaryRegistry.resolve(reg: BoundaryRegistry, path: Path) -> ResolvedBoundary fails { BoundaryError } {
-    let path_segs = collect_segments(path)?
-    let path_seg_len = path_segs.len()
-
-    let best_idx: Option<u64> = .None
-    let idx: u64 = 0
-    for rule in reg.rules {
-        if path_seg_len >= rule.segments.len() {
-            let matched = true
-            let i: u64 = 0
-            for rseg in rule.segments {
-                match rseg {
-                    .Literal(lit) => {
-                        if path_segs[i] != lit {
-                            matched = false
-                            break
-                        }
-                    }
-                    .Param(_) => {}
-                }
-                i = i + 1
-            }
-            if matched {
-                if best_idx is .Some(bi) {
-                    let best_len = reg.rules[bi].segments.len()
-                    let best_lits = reg.rules[bi].literal_count
-                    if rule.segments.len() > best_len ||
-                        (rule.segments.len() == best_len && rule.literal_count > best_lits)
-                    {
-                        best_idx = .Some(idx)
-                    }
-                } else {
-                    best_idx = .Some(idx)
-                }
-            }
+    let cuts = path_cuts(path.bytes)?
+    let (pid, depth, pattern) = match best_boundary(reg, path.bytes, cuts, false) {
+        .Some(i) => {
+            let rule = reg.rules[i]
+            (resolve_explicit(rule, path, cuts)?, rule.segments.len(), rule.pattern.clone())
         }
-        idx = idx + 1
-    }
-
-    let bi = match best_idx {
-        .Some(v) => v,
         .None => {
-            if reg.auto_boundary && path_seg_len >= 2 {
-                let doc_depth: u64 = if (path_seg_len & 1) == 0 { path_seg_len } else { path_seg_len - 1 }
-                let boundary_path = path.prefix_segments(doc_depth)
-                let subpath = path.relative_subpath(boundary_path) ?? ""
-                return ResolvedBoundary {
-                    partition_id: path_segs[0].clone(),
-                    boundary_path: move boundary_path,
-                    subpath: move subpath,
-                    rule_pattern: "/auto",
-                }
-            }
-            fail BoundaryError.NoMatchingBoundary
+            if !reg.auto_boundary || cuts.depth < 2u64 { fail BoundaryError.NoMatchingBoundary }
+            (cuts.segment(path, 0u64), cuts.depth - (cuts.depth & 1u64), "/auto")
         }
     }
-
-    let rule_segs_len = reg.rules[bi].segments.len()
-    let rule_pattern = reg.rules[bi].pattern.clone()
-    let rule_is_lit = reg.rules[bi].partition_is_literal
-    let rule_psrc = reg.rules[bi].partition_source.clone()
-    let rule_bvar = reg.rules[bi].bucket_var.clone()
-    let rule_bcount = reg.rules[bi].bucket_count
-
-    let base_partition: Option<str> = if rule_is_lit { .Some(rule_psrc.clone()) } else { .None }
-    let bucket_val: Option<str> = .None
-
-    let si: u64 = 0
-    for rseg in reg.rules[bi].segments {
-        match rseg {
-            .Param(pname) => {
-                if !rule_is_lit && pname == rule_psrc {
-                    base_partition = .Some(path_segs[si].clone())
-                }
-                if rule_bvar is .Some(bv) {
-                    if pname == bv {
-                        bucket_val = .Some(path_segs[si].clone())
-                    }
-                }
-            }
-            .Literal(_) => {}
-        }
-        si = si + 1
-    }
-
-    let part_base = match base_partition {
-        .Some(p) => p,
-        .None => fail BoundaryError.NoMatchingBoundary,
-    }
-    let partition_id = if rule_bvar is .Some(_) && rule_bcount > 1u32 {
-        let bval = match bucket_val {
-            .Some(v) => v,
-            .None => fail BoundaryError.NoMatchingBoundary,
-        }
-        let b = bucket(bval, rule_bcount)
-        "$part_base#b$b"
-    } else {
-        move part_base
-    }
-
-    let boundary_path = path.prefix_segments(rule_segs_len)
-    let subpath = path.relative_subpath(boundary_path) ?? ""
-
+    let end = cuts.ends[depth].to_u64()
+    let full = end == path.bytes.len()
     ResolvedBoundary {
-        partition_id: move partition_id,
-        boundary_path: move boundary_path,
-        subpath: move subpath,
-        rule_pattern: move rule_pattern,
+        partition_id: move pid,
+        boundary_path: if full { path.clone() } else { Path { bytes: path.bytes[0u64..end].clone() } },
+        subpath: if full { "" } else { path.bytes[(end + 1u64)..path.bytes.len()].clone() },
+        rule_pattern: move pattern,
     }
 }
 
 pub fn BoundaryRegistry.resolve_collection_partition(reg: BoundaryRegistry, target_path: Path) -> str fails { BoundaryError } {
-    let segs = collect_segments(target_path)?
-    let seg_len = segs.len()
-    if seg_len == 0 {
-        fail BoundaryError.NoMatchingBoundary
-    }
-
-    // 1. Explicit rule whose parent collection prefix matches `target_path`
-    let best_rule_idx: Option<u64> = .None
-    let idx: u64 = 0
-    for rule in reg.rules {
-        if rule.segments.len() == seg_len + 1 {
-            let matched = true
-            let i: u64 = 0
-            while i < seg_len {
-                match rule.segments[i] {
-                    .Literal(lit) => {
-                        if lit != segs[i] {
-                            matched = false
-                            break
-                        }
-                    }
-                    .Param(_) => {}
-                }
-                i = i + 1
-            }
-            if matched {
-                if best_rule_idx is .Some(bi) {
-                    if rule.literal_count > reg.rules[bi].literal_count {
-                        best_rule_idx = .Some(idx)
-                    }
-                } else {
-                    best_rule_idx = .Some(idx)
-                }
-            }
-        }
-        idx = idx + 1
-    }
-
-    if best_rule_idx is .Some(bi) {
-        if reg.rules[bi].partition_is_literal {
-            return reg.rules[bi].partition_source.clone()
-        }
-        let i: u64 = 0
-        while i < seg_len {
-            match reg.rules[bi].segments[i] {
-                .Param(pname) => {
-                    if pname == reg.rules[bi].partition_source {
-                        return segs[i].clone()
-                    }
-                }
-                .Literal(_) => {}
-            }
-            i = i + 1
+    let cuts = path_cuts(target_path.bytes)?
+    if cuts.depth == 0u64 { fail BoundaryError.NoMatchingBoundary }
+    if best_boundary(reg, target_path.bytes, cuts, true) is .Some(idx) {
+        let rule = reg.rules[idx]
+        if rule.partition_is_literal { return rule.partition_source.clone() }
+        for i in 0u64..cuts.depth {
+            if rule.segments[i] is .Param(name) && name == rule.partition_source { return cuts.segment(target_path, i) }
         }
     }
-
-    // 2. Explicit rule matching `target_path` directly (without auto_boundary fallback)
-    let saved = BoundaryRegistry {
-        rules: reg.rules.clone(),
-        auto_boundary: false,
+    if best_boundary(reg, target_path.bytes, cuts, false) is .Some(idx) {
+        let direct: Result<str, BoundaryError> = try { resolve_explicit(reg.rules[idx], target_path, cuts)? }
+        if move direct is .Ok(pid) { return move pid }
     }
-    let direct: Option<ResolvedBoundary> = try {
-        .Some(saved.resolve(target_path)?)
-    } catch {
-        BoundaryError.NoMatchingBoundary => .None
-        BoundaryError.InvalidPattern => fail BoundaryError.InvalidPattern
-    }
-    if direct is .Some(res) {
-        return res.partition_id
-    }
-
-    // 3. Zero-config auto-boundary fallback
-    if reg.auto_boundary {
-        return segs[0].clone()
-    }
+    if reg.auto_boundary { return cuts.segment(target_path, 0u64) }
     fail BoundaryError.NoMatchingBoundary
 }
 
@@ -870,4 +819,26 @@ test "BoundaryRegistry.init_auto resolves arbitrary nested collections uniformly
     assert !BoundaryRegistry.is_valid_collection_group_id("*")
     assert !BoundaryRegistry.is_valid_collection_group_id("**")
     assert !BoundaryRegistry.is_valid_collection_group_id(r#"$id"#)
+}
+
+test "validated path suffix accepts only direct canonical siblings" {
+    let parent = "/orgs/acme/posts"
+    assert is_sibling_under(parent, "/orgs/acme/posts/a")
+    assert is_sibling_under(parent, "/orgs/acme/posts/猫")
+    for bad in ["/orgs/acme/other/a", "/orgs/acme/posts", "/orgs/acme/posts/",
+        "/orgs/acme/posts/.", "/orgs/acme/posts/..", "/orgs/acme/posts//a",
+        "/orgs/acme/posts/a/b", "/orgs/acme/postscript/a"] {
+        assert !is_sibling_under(parent, bad)
+    }
+    for b in [0u8, 255u8] {
+        let raw: Vec<u8> = Vec.new()
+        raw.push_bytes("/orgs/acme/posts/a"); raw.push(b)
+        assert !is_sibling_under(parent, raw.view_of())
+    }
+    let large: Vec<u8> = Vec.new()
+    large.push_bytes("/orgs/acme/posts/")
+    for _i in 0u64..max_segment_bytes { large.push(97u8) }
+    assert is_sibling_under(parent, large.view_of())
+    large.push(97u8)
+    assert !is_sibling_under(parent, large.view_of())
 }

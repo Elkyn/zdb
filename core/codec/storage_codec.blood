@@ -94,11 +94,24 @@ pub fn decode_bytes(input: [u8], mut pos: u64) -> Vec<u8> fails { StorageCodecEr
 /// A path is the last component of a record or index key. Its terminator
 /// must be exact, and escaped NULs are invalid path bytes.
 pub fn decode_key_path(key: [u8], offset: u64) -> zdb_core.model.path.Path fails { StorageCodecError } {
+    let (path, _) = decode_key_path_with_segments(key, offset)?
+    move path
+}
+
+pub fn decode_key_path_with_segments(
+    key: [u8], offset: u64,
+) -> (zdb_core.model.path.Path, zdb_core.model.path.SegmentInfo) fails { StorageCodecError } {
+    let bytes = key_path_suffix(key, offset)?
+    try { zdb_core.model.path.Path.parse_with_segments(bytes)? }
+        catch { _ => fail StorageCodecError.InvalidPath }
+}
+
+/// Strip only the storage terminator. Callers must still validate the path.
+pub fn key_path_suffix(key: [u8], offset: u64) -> [u8] from { key } fails { StorageCodecError } {
     if key.len < 3u64 || offset >= key.len - 2u64 || key[key.len - 1u64] != 0u8 || key[key.len - 2u64] != 0u8 {
         fail StorageCodecError.InvalidEncoding
     }
-    try { zdb_core.model.path.Path.parse_bytes(key[offset..key.len - 2u64])? }
-        catch { _ => fail StorageCodecError.InvalidPath }
+    key[offset..key.len - 2u64]
 }
 
 pub fn encode_u16_be(mut buf: Vec<u8>, v: u16) {

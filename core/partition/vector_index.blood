@@ -280,52 +280,73 @@ pub fn extract_vector_from_value(
     }
 }
 
-// --- Heap Priority Wrappers for HNSW ---
-
+// The frontier pops the closest candidate first. The bounded beam keeps
+// its worst candidate at the root, so an accepted neighbor needs only
+// one sift when it replaces that root. Both use slot order on ties.
 @derive(Copy, Eq)
-priv struct MinCand {
+priv struct Neighbor {
     dist: f32,
     id: u32,
 }
 
-impl std.Ord for MinCand {
-    fn unordered(_a: MinCand) -> bool { false }
-    fn cmp(a: MinCand, b: MinCand) -> Ordering {
-        if a.dist < b.dist {
-            .Greater
-        } else if a.dist > b.dist {
-            .Less
-        } else if a.id < b.id {
-            .Greater
-        } else if a.id > b.id {
-            .Less
-        } else {
-            .Equal
-        }
-    }
+@inline(always)
+priv fn nearer(a: Neighbor, b: Neighbor) -> bool {
+    a.dist < b.dist || (a.dist == b.dist && a.id < b.id)
 }
 
-@derive(Copy, Eq)
-priv struct MaxCand {
-    dist: f32,
-    id: u32,
+@inline(always)
+priv fn ordered(a: Neighbor, b: Neighbor, nearest_first: bool) -> bool {
+    if nearest_first { nearer(a, b) } else { nearer(b, a) }
 }
 
-impl std.Ord for MaxCand {
-    fn unordered(_a: MaxCand) -> bool { false }
-    fn cmp(a: MaxCand, b: MaxCand) -> Ordering {
-        if a.dist > b.dist {
-            .Greater
-        } else if a.dist < b.dist {
-            .Less
-        } else if a.id > b.id {
-            .Greater
-        } else if a.id < b.id {
-            .Less
-        } else {
-            .Equal
-        }
+@inline(always)
+priv fn push_neighbor(mut heap: Vec<Neighbor>, candidate: Neighbor, nearest_first: bool) {
+    let i = heap.len()
+    heap.push(candidate)
+    let data = heap.slice_mut(0u64, i + 1u64)
+    while i != 0u64 {
+        let parent = (i - 1u64) >> 1u64
+        if !ordered(candidate, data[parent], nearest_first) { break }
+        data[i] = data[parent]
+        i = parent
     }
+    data[i] = candidate
+}
+
+@inline(always)
+priv fn replace_root(mut heap: [Neighbor], candidate: Neighbor, nearest_first: bool) {
+    let i = 0u64
+    let n = heap.len
+    while i < (n >> 1u64) {
+        let child = i * 2u64 + 1u64
+        if child + 1u64 < n && ordered(heap[child + 1u64], heap[child], nearest_first) {
+            child = child + 1u64
+        }
+        if !ordered(heap[child], candidate, nearest_first) { break }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = candidate
+}
+
+@inline(always)
+priv fn offer_neighbor(mut frontier: Vec<Neighbor>, mut beam: Vec<Neighbor>, candidate: Neighbor, ef: u64) {
+    if beam.len() >= ef {
+        if candidate.dist >= beam[0].dist { return }
+        replace_root(mut beam.slice_mut(0u64, ef), candidate, false)
+    } else { push_neighbor(mut beam, candidate, false) }
+    push_neighbor(mut frontier, candidate, true)
+}
+
+priv fn order_beam(move beam: Vec<Neighbor>) -> Vec<Neighbor> {
+    let n = beam.len()
+    while n > 1u64 {
+        n = n - 1u64
+        let tail = beam[n]
+        beam[n] = beam[0]
+        replace_root(mut beam.slice_mut(0u64, n), tail, false)
+    }
+    beam
 }
 
 // Pruning may leave an edge with no reciprocal link. A slot can be
@@ -490,63 +511,42 @@ priv fn search_layer(
     ep: u32,
     ef: u64,
     layer: u8,
-) -> Vec<MaxCand> {
+) -> Vec<Neighbor> {
     let total_nodes = g.nodes.len()
     let epoch = g.visited.begin(total_nodes)
-    let cands: std.BinaryHeap<MinCand> = std.BinaryHeap.new()
-    let results: std.BinaryHeap<MaxCand> = std.BinaryHeap.new()
+    let cap = std.num.min(total_nodes, ef)
+    let frontier: Vec<Neighbor> = Vec.with_capacity(cap)
+    let beam: Vec<Neighbor> = Vec.with_capacity(cap)
 
-    let ep_dist = compute_prepared_distance(g.metric, query, node_vector(g, ep.to_u64()))
+    let first = Neighbor { dist: compute_prepared_distance(g.metric, query, node_vector(g, ep.to_u64())), id: ep }
     g.visited.marks[ep.to_u64()] = epoch
-    cands.push(MinCand { dist: ep_dist, id: ep })
-    results.push(MaxCand { dist: ep_dist, id: ep })
-
-    while !cands.is_empty() {
-        let cur = match cands.pop() {
-            .Some(c) => c,
-            .None => break,
-        }
-        let worst_dist = match results.peek_view() {
-            .Some(w) => w.dist,
-            .None => std.f32.INFINITY,
-        }
-        if cur.dist > worst_dist && results.len() >= ef {
-            break
-        }
+    frontier.push(first)
+    beam.push(first)
+    let level = layer.to_u64()
+    while !frontier.is_empty() {
+        let cur = frontier[0]
+        if beam.len() >= ef && cur.dist > beam[0].dist { break }
+        let tail = try { frontier.pop()? } catch { std.NotFound => break }
+        let remaining = frontier.len()
+        if remaining > 0u64 { replace_root(mut frontier.slice_mut(0u64, remaining), tail, true) }
 
         let cur_idx = cur.id.to_u64()
-        if layer.to_u64() < g.nodes[cur_idx].neighbors.len() {
-            for edge in g.nodes[cur_idx].neighbors[layer.to_u64()].view_of() {
-                let nb = edge.id
-                let nb_idx = nb.to_u64()
-                if g.visited.marks[nb_idx] == epoch || g.generations[nb_idx] != edge.generation {
-                    continue
-                }
-                g.visited.marks[nb_idx] = epoch
-                let d = compute_prepared_distance(g.metric, query, node_vector(g, nb_idx))
-                let cur_worst = match results.peek_view() {
-                    .Some(w) => w.dist,
-                    .None => std.f32.INFINITY,
-                }
-                if results.len() < ef || d < cur_worst {
-                    cands.push(MinCand { dist: d, id: nb })
-                    results.push(MaxCand { dist: d, id: nb })
-                    if results.len() > ef {
-                        let _ = results.pop()
-                    }
-                }
-            }
+        if level >= g.nodes[cur_idx].neighbors.len() { continue }
+        for edge in g.nodes[cur_idx].neighbors[level].view_of() {
+            let nb_idx = edge.id.to_u64()
+            if g.visited.marks[nb_idx] == epoch || g.generations[nb_idx] != edge.generation { continue }
+            g.visited.marks[nb_idx] = epoch
+            let dist = compute_prepared_distance(g.metric, query, node_vector(g, nb_idx))
+            offer_neighbor(mut frontier, mut beam, Neighbor { dist, id: edge.id }, ef)
         }
     }
-
-    let sorted_asc = results.into_sorted_vec()
-    sorted_asc
+    order_beam(move beam)
 }
 
 priv fn select_neighbors_heuristic(
     g: HnswGraph,
     base_id: u32,
-    candidates: [MaxCand],
+    candidates: [Neighbor],
     max_conn: u64,
 ) -> Vec<u32> {
     if candidates.len <= max_conn {
@@ -715,7 +715,7 @@ pub fn HnswGraph.upsert(
                 let nb_len = g.nodes[nb_idx].neighbors[l.to_u64()].len()
                 if nb_len > max_c {
                     let nb_vec = node_vector(g, nb_idx)
-                    let nb_cands: Vec<MaxCand> = Vec.with_capacity(nb_len)
+                    let nb_cands: Vec<Neighbor> = Vec.with_capacity(nb_len)
                     for edge in g.nodes[nb_idx].neighbors[l.to_u64()].view_of() {
                         let e_id = edge.id
                         if g.generations[e_id.to_u64()] != edge.generation { continue }
@@ -724,9 +724,9 @@ pub fn HnswGraph.upsert(
                             nb_vec,
                             node_vector(g, e_id.to_u64()),
                         )
-                        nb_cands.push(MaxCand { dist: d, id: e_id })
+                        nb_cands.push(Neighbor { dist: d, id: e_id })
                     }
-                    nb_cands.sort_by { (a: MaxCand, b: MaxCand) -> Ordering =>
+                    nb_cands.sort_by { (a: Neighbor, b: Neighbor) -> Ordering =>
                         if a.dist < b.dist { .Less } else if a.dist > b.dist { .Greater } else { a.id.cmp(b.id) }
                     }
                     let pruned = select_neighbors_heuristic(g, nb_id, nb_cands.view_of(), max_c)
@@ -751,13 +751,13 @@ pub fn HnswGraph.upsert(
     }
 }
 
-priv fn compare_hits(g: HnswGraph, a: MaxCand, b: MaxCand) -> Ordering {
+priv fn compare_hits(g: HnswGraph, a: Neighbor, b: Neighbor) -> Ordering {
     if a.dist < b.dist { return .Less }
     if a.dist > b.dist { return .Greater }
     zdb_core.model.path.Path.order(g.nodes[a.id.to_u64()].path, g.nodes[b.id.to_u64()].path)
 }
 
-priv fn offer_exact(g: HnswGraph, mut heap: Vec<MaxCand>, row: MaxCand, k: u64) {
+priv fn offer_exact(g: HnswGraph, mut heap: Vec<Neighbor>, row: Neighbor, k: u64) {
     let slot = heap.len()
     if slot < k {
         heap.push(row)
@@ -782,13 +782,13 @@ priv fn offer_exact(g: HnswGraph, mut heap: Vec<MaxCand>, row: MaxCand, k: u64) 
     }
 }
 
-priv fn exact_search(g: HnswGraph, query: [f32], k: u64) -> Vec<MaxCand> {
-    let best: Vec<MaxCand> = Vec.with_capacity(std.num.min(k, g.active_count))
+priv fn exact_search(g: HnswGraph, query: [f32], k: u64) -> Vec<Neighbor> {
+    let best: Vec<Neighbor> = Vec.with_capacity(std.num.min(k, g.active_count))
     g.path_to_id.for_each { _, id =>
         let d = compute_prepared_distance(g.metric, query, node_vector(g, id.to_u64()))
-        offer_exact(g, mut best, MaxCand { id, dist: d }, k)
+        offer_exact(g, mut best, Neighbor { id, dist: d }, k)
     }
-    best.sort_by { (a: MaxCand, b: MaxCand) -> Ordering => compare_hits(g, a, b) }
+    best.sort_by { (a: Neighbor, b: Neighbor) -> Ordering => compare_hits(g, a, b) }
     best
 }
 
@@ -830,7 +830,7 @@ pub fn HnswGraph.search(
             if ranked[i].dist == ranked[i - 1u64].dist { tied = true; break }
         }
         if tied {
-            ranked.sort_by { (a: MaxCand, b: MaxCand) -> Ordering => compare_hits(g, a, b) }
+            ranked.sort_by { (a: Neighbor, b: Neighbor) -> Ordering => compare_hits(g, a, b) }
         }
         ranked
     }

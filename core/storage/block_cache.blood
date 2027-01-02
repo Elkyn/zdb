@@ -63,6 +63,12 @@ pub fn PinnedBlock.release(move p: PinnedBlock) {
     std.sync.Shared.release(move buf)
 }
 
+pub fn PinnedBlock.retained_bytes(p: PinnedBlock) -> u64 {
+    std.sync.Shared.with(p.buf) { cb =>
+        std.mem.size_of<CachedBuffer>() + cb.data.cap() + 2u64 * cb.point_offsets.cap()
+    }
+}
+
 pub fn PinnedBlock.len(p: PinnedBlock) -> u64 {
     std.sync.Shared.with(p.buf) { cb =>
         cb.slice_end - cb.slice_start
