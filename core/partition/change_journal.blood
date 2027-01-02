@@ -498,6 +498,245 @@ pub fn ChangeJournal.scan_range(
     out
 }
 
+priv fn check_sync_partition_scope(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    pid: str,
+    gc_floor: u64,
+    cur_sv: u64,
+    ctx: zdb_core.security.jwt.AuthContext,
+    now_sec: i64,
+    mem: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } {
+    if ctx.security_version != cur_sv { return false }
+    if ctx.effective_exp_sec() is .Some(exp) {
+        if now_sec >= exp { return false }
+    }
+    let probe_res: Result<zdb_core.partition.change_journal.BoundedScanResult, zdb_core.partition.change_journal.JournalError> = try {
+        Result.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
+            pe.lsm,
+            pid,
+            gc_floor,
+            0u32,
+            .None,
+            zdb_core.partition.change_journal.ScanBudget {
+                max_events: 2048u64,
+                max_bytes: 4u64 * 1024u64 * 1024u64,
+                max_scanned_keys: 8192u64,
+            },
+        )?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if move probe_res is .Ok(ps) {
+        for ev in ps.events.view_of() {
+            let san = std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                zdb_core.security.revocation.sanitize_outbound_change_event(
+                    rls,
+                    .List,
+                    ev,
+                    ctx,
+                    ctx.security_version,
+                    cur_sv,
+                    mem,
+                    ctx.effective_exp_sec(),
+                    .Some(now_sec),
+                )
+            }
+            if san is .Some(_) {
+                return true
+            }
+        }
+    }
+    // 2. Scan a bounded window of live records in pid (up to 512 keys)
+    let range = zdb_core.codec.storage_codec.encode_record_prefix_range(pid, zdb_core.model.path.Path.root())
+    let it_res: Result<zdb_core.storage.mvcc.SnapshotIterator, zdb_core.storage.lsm.LsmError> = try {
+        .Ok(pe.lsm.iterator(range.start.view_of(), range.end.view_of(), .None)?)
+    } catch {
+        e => .Err(e)
+    }
+    if move it_res is .Ok(it) {
+        defer it.close()
+        let scanned: u64 = 0u64
+        while scanned < 512u64 {
+            let nxt = try { it.next()? } catch { _ => break }
+            let kv = match move nxt { .Some(k) => move k, .None => break }
+            scanned = scanned + 1u64
+            let kpos: u64 = 1u64
+            let rpid_res: Result<str, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                let pb = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
+                try { std.bytes.to_str(pb)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
+            }
+            let rpid = match rpid_res { .Ok(s) => s, .Err(_) => continue }
+            let rp_res: Result<zdb_core.model.path.Path, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                let rp = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
+                let ps = try { std.bytes.to_str(rp)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
+                try { zdb_core.model.path.Path.parse(ps)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding }
+            }
+            let p = match rp_res { .Ok(pv) => pv, .Err(_) => continue }
+            let rec_res: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(rpid, p.clone(), kv.value.view_of())?)
+            } catch {
+                e => .Err(e)
+            }
+            if move rec_res is .Ok(rec) {
+                if rec.deleted { continue }
+                if rec.partition_id == pid && pe.rls_can_list_doc(rec.path, ctx, rec.payload) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A bounded page shared by the binary server and embedded bindings.
+/// Callers serialize against policy/catalog changes until this returns.
+pub struct PullPage {
+    epoch: u64,
+    revision: u64,
+    gc_floor: u64,
+    security_version: u64,
+    events: Vec<zdb_core.model.mutation.ChangeEvent>,
+    has_more: bool,
+    last_ordinal: u32,
+}
+
+pub fn ChangeJournal.pull_page(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    part_id: str,
+    after_rev: u64,
+    after_ordinal: Option<u32>,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    is_restricted_auth: bool,
+) -> PullPage needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { JournalError } {
+    let epoch = pe.database_epoch()
+    let cur_rev = try { pe.current_revision(part_id, .None)? }
+        catch { _ => fail JournalError.StorageFailure }
+    let gc_floor = ChangeJournal.read_gc_floor(pe.lsm, part_id, .None)?
+    let cur_sv = pe.current_security_version()
+    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
+        .Some(ms) => .Some(ms.lookup()),
+        .None => .None,
+    }
+    let now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
+    let filtered: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    let resp_rev: u64 = cur_rev
+    let has_more = false
+    let last_ordinal: u32 = std.u32.MAX
+    let cur_after_rev = after_rev
+    let cur_after_ord: Option<u32> = after_ordinal
+    let batch_idx: u64 = 0u64
+    let total_raw_events: u64 = 0u64
+
+    while true {
+        let rem_events = if total_raw_events < 8192u64 { 8192u64 - total_raw_events } else { 1u64 }
+        let max_ev = std.num.min(2048u64, std.num.max(1u64, rem_events))
+        let scan_res: Result<zdb_core.partition.change_journal.BoundedScanResult, zdb_core.partition.change_journal.JournalError> = try {
+            .Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
+                pe.lsm,
+                part_id,
+                cur_after_rev,
+                cur_after_ord,
+                .None,
+                zdb_core.partition.change_journal.ScanBudget {
+                    max_events: max_ev,
+                    max_bytes: 4u64 * 1024u64 * 1024u64,
+                    max_scanned_keys: 8192u64,
+                },
+            )?)
+        } catch {
+            je => .Err(je)
+        }
+        match move scan_res {
+            .Err(.JournalRetentionExpired) => {
+                if batch_idx == 0u64 && is_restricted_auth {
+                    if auth_opt is .Some(a) {
+                        if !check_sync_partition_scope(pe, part_id, gc_floor, cur_sv, a, now_sec, mem) {
+                            has_more = false
+                            resp_rev = after_rev
+                            gc_floor = 0u64
+                            last_ordinal = after_ordinal ?? std.u32.MAX
+                            break
+                        }
+                    }
+                }
+                fail JournalError.JournalRetentionExpired
+            }
+            .Err(other) => fail other,
+            .Ok(sr) => {
+                let trunc = sr.reached_limit || sr.has_more
+                has_more = trunc
+                let ev_count = sr.events.len()
+                let tail_ev_rev = if ev_count > 0u64 { sr.events[ev_count - 1u64].revision } else { sr.next_revision }
+                let tail_ev_ord = if ev_count > 0u64 { sr.events[ev_count - 1u64].ordinal } else { std.u32.MAX }
+                resp_rev = if trunc { tail_ev_rev } else { cur_rev }
+                last_ordinal = if trunc { tail_ev_ord } else { std.u32.MAX }
+                total_raw_events = total_raw_events + ev_count
+                for ev in sr.events.view_of() {
+                    let include_ev: Option<zdb_core.model.mutation.ChangeEvent> = match auth_opt {
+                        .None => .Some(ev.clone()),
+                        .Some(auth) => {
+                            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                                zdb_core.security.revocation.sanitize_outbound_change_event(
+                                    rls,
+                                    .List,
+                                    ev,
+                                    auth,
+                                    auth.security_version,
+                                    cur_sv,
+                                    mem,
+                                    auth.effective_exp_sec(),
+                                    .Some(now_sec),
+                                )
+                            }
+                        }
+                    }
+                    if move include_ev is .Some(fev) {
+                        filtered.push(move fev)
+                    }
+                }
+                if auth_opt is .Some(_) && filtered.len() == 0u64 && trunc {
+                    let prev_ord = cur_after_ord ?? std.u32.MAX
+                    let made_progress = ev_count > 0u64 && (tail_ev_rev != cur_after_rev || tail_ev_ord != prev_ord)
+                    if !made_progress || batch_idx + 1u64 >= 4u64 || total_raw_events >= 8192u64 {
+                        break
+                    }
+                    cur_after_rev = tail_ev_rev
+                    cur_after_ord = if tail_ev_ord < std.u32.MAX { .Some(tail_ev_ord) } else { .None }
+                    batch_idx = batch_idx + 1u64
+                    continue
+                }
+                break
+            }
+        }
+    }
+
+    // Unconditionally redact history metadata when authenticated sync_pull yields zero authorized events.
+    if auth_opt is .Some(_) && filtered.len() == 0u64 {
+        has_more = false
+        resp_rev = after_rev
+        gc_floor = 0u64
+        last_ordinal = after_ordinal ?? std.u32.MAX
+    }
+    PullPage {
+        epoch: epoch, revision: resp_rev, gc_floor: gc_floor, security_version: cur_sv,
+        events: move filtered, has_more: has_more, last_ordinal: last_ordinal,
+    }
+}
+
+pub fn PullPage.encode(page: PullPage, req_id: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u64_le(mut out, page.epoch)
+    zdb_core.codec.wire_codec.write_u64_le(mut out, page.revision)
+    zdb_core.codec.wire_codec.write_u64_le(mut out, page.gc_floor)
+    zdb_core.codec.wire_codec.write_u64_le(mut out, page.security_version)
+    zdb_core.codec.wire_codec.write_u32_le(mut out, page.events.len().to_u32())
+    for ev in page.events.view_of() {
+        zdb_core.codec.wire_payloads.encode_wire_change_event(mut out, ev)
+    }
+    out.push(if page.has_more { 1u8 } else { 0u8 })
+    zdb_core.codec.wire_codec.write_u32_le(mut out, page.last_ordinal)
+    zdb_core.codec.wire_codec.encode_frame(.SyncPullResp, 0u16, req_id, out.view_of())
+}
+
 test "partition_change_journal_append_scan_retention_and_stream" {
     let sim = zdb_core.io.sim_io.SimStorageIo.new(101u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim.close()
@@ -597,5 +836,57 @@ test "partition_change_journal_append_scan_retention_and_stream" {
         }
         assert expired is .Err(.JournalRetentionExpired)
         assert ChangeJournal.check_retention(lsm, pid, 2u64, .None)? == 2u64
+    }
+}
+
+test "change journal pages split revisions by ordinal and mask expired cursors without list scope" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(391u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("cj_pages", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let members: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let versions: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), members, versions, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe.close()
+        if move members is .Some(m) { m.close() }
+        if move versions is .Some(t) { t.close() }
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let next: Vec<u8> = Vec.new()
+        zdb_core.codec.storage_codec.encode_u64_be(mut next, 3u64)
+        batch.put_owned(zdb_core.codec.storage_codec.encode_meta_key("items", meta_next_revision), move next)
+        for i in 0u32..2049u32 {
+            ChangeJournal.append_to_batch(mut batch, "items", zdb_core.model.mutation.ChangeEvent {
+                partition_id: "items", revision: 2u64, ordinal: i, tx_id: 1u64, mutation_id: "m",
+                record_path: zdb_core.model.path.Path.parse("/items/${i}")?, op: .Insert,
+                changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Int64(1),
+            })?
+        }
+        let _ = lsm.apply_write_batch(batch, true)?
+        let page = ChangeJournal.pull_page(pe, "items", 0u64, .None, .None, false)?
+        assert page.events.len() == 2048u64 && page.last_ordinal == 2047u32 && page.has_more
+        let rest = ChangeJournal.pull_page(pe, "items", page.revision, .Some(page.last_ordinal), .None, false)?
+        assert rest.events.len() == 1u64 && rest.events[0].ordinal == 2048u32 && !rest.has_more
+        assert rest.last_ordinal == std.u32.MAX && rest.revision == 2u64
+        let gc = zdb_core.storage.wal.WriteBatch.new()
+        ChangeJournal.write_gc_floor_to_batch(mut gc, "items", 1u64)
+        let _ = lsm.apply_write_batch(gc, true)?
+        let user: Option<zdb_core.security.jwt.AuthContext> = .Some(zdb_core.security.jwt.AuthContext {
+            uid: "member", authenticated: true, security_version: 1u64, claims: .Object(Vec.new()),
+        })
+        let hidden = ChangeJournal.pull_page(pe, "items", 0u64, .None, user, true)?
+        assert hidden.revision == 0u64 && hidden.gc_floor == 0u64 && !hidden.has_more && hidden.events.len() == 0u64
+        pe.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/items/$id"#, can_list: .Some("true"),
+        })?
+        assert (try { ChangeJournal.pull_page(pe, "items", 0u64, .None, user, true)? }) is .Err(.JournalRetentionExpired)
     }
 }

@@ -47,7 +47,7 @@ export interface NativeNapiAddon {
   get(handle: unknown, path: string, authCtx?: string | Buffer): Buffer;
   registerIndex(handle: unknown, defJsonOrBuffer: string | Buffer): number;
   registerPolicy(handle: unknown, pattern: string, rulesJson: string): number;
-  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint): Buffer;
+  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number): Buffer;
   statsJson(handle: unknown): string;
   valueCompare(aBuf: Buffer, bBuf: Buffer): number;
   bucketFnv1a(id: string | Buffer, n: number): number;
@@ -243,10 +243,12 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     this.addon.registerPolicy(h, pattern, JSON.stringify(payload));
   }
 
-  pullChanges(partitionId: string, afterRevision: bigint | number): SyncPullResp {
+  pullChanges(partitionId: string, afterRevision: bigint | number, afterOrdinal?: number, authCtx?: string | Buffer): SyncPullResp {
     const h = this.ensureOpen();
     const after = typeof afterRevision === "bigint" ? afterRevision : BigInt(afterRevision);
-    const respBuf = this.addon.pullChanges(h, partitionId, after);
+    const respBuf = afterOrdinal === undefined
+      ? this.addon.pullChanges(h, partitionId, after, authCtx)
+      : this.addon.pullChanges(h, partitionId, after, authCtx, afterOrdinal);
     return parseResponseFrame(respBuf, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
   }
 

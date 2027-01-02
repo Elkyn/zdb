@@ -107,7 +107,9 @@ priv fn get_many_impl(
         if raw_seen.get_view_str(target.bytes) is .Some(_) {
             continue
         }
-        if unique_inputs >= cap || used_bytes >= byte_cap {
+        // A missing or hidden target retains no record. Apply the byte
+        // budget only when an authorized document is actually retained.
+        if unique_inputs >= cap {
             if fail_on_budget {
                 fail RefError.QueryTooExpensive
             }

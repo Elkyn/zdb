@@ -2022,7 +2022,8 @@ priv fn handle_json_query(
                 },
                 _ => "query_failed",
             }
-            HttpResponseData.error_json(400u16, err_tag, "query execution failed")
+            let status = if qe.to_error_code() == .InternalError { 500u16 } else { 400u16 }
+            HttpResponseData.error_json(status, err_tag, "query execution failed")
         }
         .Ok(.Rejected(pf)) => {
             let status: u16 = if pf.code == .PermissionDenied { 403u16 } else { 400u16 }
@@ -2142,6 +2143,28 @@ priv fn handle_json_query(
                 ri = ri + 1u64
             }
             b.push_str("]")
+            if ast.include_refs.len() > 0u64 {
+                b.push_str(",\"included_refs\":[")
+                let first_ref = true
+                for rr in res.included_refs.view_of() {
+                    if !first_ref { b.push_str(",") }
+                    first_ref = false
+                    b.push_str("{\"path\":")
+                    zdb_server.json_codec.write_json_string(mut b, rr.path.bytes)
+                    if rr.status == .Ok && rr.record is .Some(doc) {
+                        b.push_str(",\"status\":\"ok\",\"revision\":")
+                        b.push_u64(doc.revision)
+                        b.push_str(",\"generation\":")
+                        b.push_u64(doc.generation)
+                        b.push_str(",\"value\":")
+                        zdb_server.json_codec.write_model_value_json(mut b, doc.payload)
+                    } else {
+                        b.push_str(",\"status\":\"not_found\"")
+                    }
+                    b.push_str("}")
+                }
+                b.push_str("]")
+            }
             if res.aggregate is .Some(ar) {
                 b.push_str(",\"groups\":[")
                 let gi: u64 = 0u64

@@ -976,9 +976,16 @@ pub layer PartitionRealtimeHostLayer(
             .None => .None,
         }
         let allow_fb = budget.unindexed_scan_threshold > 0u64
+        let counted = eff_ast.count_only
+        let mode_cap = if counted { budget.max_count_scan_records.to_u64() } else { budget.max_scan_records }
         let qbudget = zdb_core.query.budgets.QueryBudget {
             max_results: budget.max_results.to_u32(),
-            max_scan_records: if allow_fb { budget.unindexed_scan_threshold } else { budget.max_scan_records },
+            max_scan_records: if allow_fb { std.num.min(budget.unindexed_scan_threshold, mode_cap) } else { mode_cap },
+            max_total_scan_records: if counted && eff_ast.collection_group is .None { mode_cap } else { budget.max_total_scan_records },
+            max_rls_filtered_per_branch: if counted { budget.max_count_rls_filtered_per_branch } else { budget.max_rls_filtered_per_branch },
+            max_total_rls_filtered: if counted { budget.max_count_total_rls_filtered } else { budget.max_total_rls_filtered },
+            max_bm25_rls_candidates: budget.max_bm25_rls_candidates,
+            max_geo_radius_meters: budget.max_geo_radius_meters,
             allow_fallback_scan: allow_fb,
             unindexed_scan_threshold: budget.unindexed_scan_threshold,
         }

@@ -857,17 +857,15 @@ priv fn handle_query_req(
         },
         rt.config.unindexed_scan_threshold,
     )
-    if !decoded.exact_get {
-        let vres: Result<(), zdb_core.query.planner.PlanError> = try {
-            zdb_core.query.planner.Planner.validate_ast(decoded.ast, qb)?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        if vres is .Err(pe) {
-            let code: zdb_core.model.record.ErrorCode = if pe == .BudgetExceeded { .QueryTooExpensive } else { .InvalidArgument }
-            return encode_error_frame(req_id, code, "invalid query")
-        }
+    let vres: Result<(), zdb_core.query.planner.PlanError> = try {
+        zdb_core.query.planner.Planner.validate_ast(decoded.ast, qb, decoded.exact_get)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if vres is .Err(pe) {
+        let code: zdb_core.model.record.ErrorCode = if pe == .BudgetExceeded { .QueryTooExpensive } else { .InvalidArgument }
+        return encode_error_frame(req_id, code, "invalid query")
     }
 
     if ensure_linearizable_read_barrier(rt, decoded.ast, decoded.exact_get, auth_opt, qb.max_partitions) is .Err((ec, msg, det)) {
@@ -1037,19 +1035,7 @@ priv fn handle_query_req(
 
     match move qres {
         .Err(qe) => {
-            let code: zdb_core.model.record.ErrorCode = match qe {
-                .BudgetExceeded | .QueryTooExpensive => .QueryTooExpensive,
-                .UnindexedScanExceeded => .IndexRequired,
-                .StaleCursorEpoch | .StaleCursorSecurity | .CursorQueryMismatch | .CursorExpired => .CursorExpired,
-                .InvalidQueryAst | .UnsupportedQuery => .InvalidArgument,
-                .AggregateFailed(ae) => match ae {
-                    .TooManyGroups | .MemoryLimitExceeded => .QueryTooExpensive,
-                    .NumericOverflow => .NumericOverflow,
-                    .NonNumericField => .TypeMismatch,
-                    .InvalidGroupKey | .InvalidSpec => .InvalidArgument,
-                },
-                _ => .InternalError,
-            }
+            let code = qe.to_error_code()
             encode_error_frame(req_id, code, "query failed")
         }
         .Ok(.Rejected(pf)) => {
@@ -1165,18 +1151,7 @@ priv fn handle_explain_req(
 
     match move q_res {
         .Err(qe) => {
-            let code: zdb_core.model.record.ErrorCode = match qe {
-                .BudgetExceeded | .QueryTooExpensive => .QueryTooExpensive,
-                .UnindexedScanExceeded => .IndexRequired,
-                .StaleCursorEpoch | .StaleCursorSecurity | .CursorQueryMismatch | .CursorExpired => .CursorExpired,
-                .AggregateFailed(ae) => match ae {
-                    .TooManyGroups | .MemoryLimitExceeded => .QueryTooExpensive,
-                    .NumericOverflow => .NumericOverflow,
-                    .NonNumericField => .TypeMismatch,
-                    .InvalidGroupKey | .InvalidSpec => .InvalidArgument,
-                },
-                _ => .InvalidArgument,
-            }
+            let code = qe.to_error_code()
             encode_error_frame(req_id, code, "explain failed")
         }
         .Ok(.Rejected(pf)) => {
@@ -1453,97 +1428,6 @@ priv fn handle_unsubscribe_req(
     zdb_core.codec.wire_codec.encode_frame(.Pong, 0u16, req_id, out.view_of())
 }
 
-priv fn check_sync_partition_scope(
-    rt: zdb_server.http_ws.ServerRuntime,
-    pid: str,
-    gc_floor: u64,
-    cur_sv: u64,
-    ctx: zdb_core.security.jwt.AuthContext,
-    now_sec: i64,
-    mem: Option<zdb_core.security.rls_compiler.MembershipLookup>,
-) -> bool needs { zdb_core.io.storage_io.StorageIo } {
-    if ctx.effective_exp_sec() is .Some(exp) {
-        if now_sec >= exp { return false }
-    }
-    let probe_res: Result<zdb_core.partition.change_journal.BoundedScanResult, zdb_core.partition.change_journal.JournalError> = try {
-        Result.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
-            rt.partition_engine.lsm,
-            pid,
-            gc_floor,
-            0u32,
-            .None,
-            zdb_core.partition.change_journal.ScanBudget {
-                max_events: 2048u64,
-                max_bytes: 4u64 * 1024u64 * 1024u64,
-                max_scanned_keys: 8192u64,
-            },
-        )?)
-    } catch {
-        e => Result.Err(e)
-    }
-    if move probe_res is .Ok(ps) {
-        for ev in ps.events.view_of() {
-            let san = std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
-                zdb_core.security.revocation.sanitize_outbound_change_event(
-                    rls,
-                    .List,
-                    ev,
-                    ctx,
-                    ctx.security_version,
-                    cur_sv,
-                    mem,
-                    ctx.effective_exp_sec(),
-                    .Some(now_sec),
-                )
-            }
-            if san is .Some(_) {
-                return true
-            }
-        }
-    }
-    // 2. Scan a bounded window of live records in pid (up to 512 keys)
-    let range = zdb_core.codec.storage_codec.encode_record_prefix_range(pid, zdb_core.model.path.Path.root())
-    let it_res: Result<zdb_core.storage.mvcc.SnapshotIterator, zdb_core.storage.lsm.LsmError> = try {
-        .Ok(rt.partition_engine.lsm.iterator(range.start.view_of(), range.end.view_of(), .None)?)
-    } catch {
-        e => .Err(e)
-    }
-    if move it_res is .Ok(it) {
-        defer it.close()
-        let scanned: u64 = 0u64
-        while scanned < 512u64 {
-            let nxt = try { it.next()? } catch { _ => break }
-            let kv = match move nxt { .Some(k) => move k, .None => break }
-            scanned = scanned + 1u64
-            let kpos: u64 = 1u64
-            let rpid_res: Result<str, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                let pb = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
-                try { std.bytes.to_str(pb)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
-            }
-            let rpid = match rpid_res { .Ok(s) => s, .Err(_) => continue }
-            let rp_res: Result<zdb_core.model.path.Path, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                let rp = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
-                let ps = try { std.bytes.to_str(rp)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
-                try { zdb_core.model.path.Path.parse(ps)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding }
-            }
-            let p = match rp_res { .Ok(pv) => pv, .Err(_) => continue }
-            let rec_res: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(rpid, p.clone(), kv.value.view_of())?)
-            } catch {
-                e => .Err(e)
-            }
-            if move rec_res is .Ok(rec) {
-                if rec.deleted { continue }
-                let ok = std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
-                    rls.can_list(rec.path, ctx, .Some(rec.payload.clone()), mem)
-                }
-                if ok { return true }
-            }
-        }
-    }
-    false
-}
-
 priv fn handle_sync_pull_req(
     rt: zdb_server.http_ws.ServerRuntime,
     req_id: u32,
@@ -1610,152 +1494,25 @@ priv fn handle_sync_pull_req(
         }
     }
 
-    let cur_rev = try {
-        zdb_core.partition.partition_engine.PartitionEngine.current_revision(rt.partition_engine, part_id, .None)?
-    } catch {
-        _ => {
-            rt.engine_lock.unlock_shared()
-            return encode_error_frame(req_id, .InternalError, "cannot read sync metadata")
-        }
-    }
-    let gc_floor = try {
-        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.partition_engine.lsm, part_id, .None)?
-    } catch {
-        _ => {
-            rt.engine_lock.unlock_shared()
-            return encode_error_frame(req_id, .InternalError, "cannot read sync metadata")
-        }
-    }
-    let cur_sv = rt.partition_engine.current_security_version()
-    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match rt.partition_engine.membership {
-        .Some(ms) => .Some(ms.lookup()),
-        .None => .None,
-    }
-    let now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
     let is_restricted_auth = match auth_opt {
         .Some(a) => !zdb_server.http_ws.is_admin_claims(a),
         .None => false,
     }
 
-    let filtered: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
-    let resp_rev: u64 = cur_rev
-    let has_more = false
-    let last_ordinal: u32 = std.u32.MAX
-    // The wire sentinel requests an initial pull. Storage revisions
-    // start at one. The ordinal belongs to a specific real revision.
-    let cur_after_rev = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
-    let cur_after_ord: Option<u32> = if after_rev == std.u64.MAX { .None } else { after_ordinal }
-    let batch_idx: u64 = 0u64
-    let total_raw_events: u64 = 0u64
-
-    while true {
-        let rem_events = if total_raw_events < 8192u64 { 8192u64 - total_raw_events } else { 1u64 }
-        let max_ev = std.num.min(2048u64, std.num.max(1u64, rem_events))
-        let scan_res: Result<zdb_core.partition.change_journal.BoundedScanResult, zdb_core.partition.change_journal.JournalError> = try {
-            .Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
-                rt.partition_engine.lsm,
-                part_id,
-                cur_after_rev,
-                cur_after_ord,
-                .None,
-                zdb_core.partition.change_journal.ScanBudget {
-                    max_events: max_ev,
-                    max_bytes: 4u64 * 1024u64 * 1024u64,
-                    max_scanned_keys: 8192u64,
-                },
-            )?)
-        } catch {
-            je => .Err(je)
-        }
-        match move scan_res {
-            .Err(.JournalRetentionExpired) => {
-                if batch_idx == 0u64 && is_restricted_auth {
-                    if auth_opt is .Some(a) {
-                        if !check_sync_partition_scope(rt, part_id, gc_floor, cur_sv, a, now_sec, mem) {
-                            has_more = false
-                            resp_rev = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
-                            gc_floor = 0u64
-                            last_ordinal = after_ordinal ?? std.u32.MAX
-                            break
-                        }
-                    }
-                }
-                rt.engine_lock.unlock_shared()
-                return encode_error_frame(req_id, .CursorExpired, "change journal retention expired")
-            }
-            .Err(_) => {
-                rt.engine_lock.unlock_shared()
-                return encode_error_frame(req_id, .InternalError, "scan error")
-            }
-            .Ok(sr) => {
-                let trunc = sr.reached_limit || sr.has_more
-                has_more = trunc
-                let ev_count = sr.events.len()
-                let tail_ev_rev = if ev_count > 0u64 { sr.events[ev_count - 1u64].revision } else { sr.next_revision }
-                let tail_ev_ord = if ev_count > 0u64 { sr.events[ev_count - 1u64].ordinal } else { std.u32.MAX }
-                resp_rev = if trunc { tail_ev_rev } else { cur_rev }
-                last_ordinal = if trunc { tail_ev_ord } else { std.u32.MAX }
-                total_raw_events = total_raw_events + ev_count
-                for ev in sr.events.view_of() {
-                    let include_ev: Option<zdb_core.model.mutation.ChangeEvent> = match auth_opt {
-                        .None => .Some(ev.clone()),
-                        .Some(auth) => {
-                            std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
-                                zdb_core.security.revocation.sanitize_outbound_change_event(
-                                    rls,
-                                    .List,
-                                    ev,
-                                    auth,
-                                    auth.security_version,
-                                    cur_sv,
-                                    mem,
-                                    auth.effective_exp_sec(),
-                                    .Some(now_sec),
-                                )
-                            }
-                        }
-                    }
-                    if move include_ev is .Some(fev) {
-                        filtered.push(move fev)
-                    }
-                }
-                if auth_opt is .Some(_) && filtered.len() == 0u64 && trunc {
-                    let prev_ord = cur_after_ord ?? std.u32.MAX
-                    let made_progress = ev_count > 0u64 && (tail_ev_rev != cur_after_rev || tail_ev_ord != prev_ord)
-                    if !made_progress || batch_idx + 1u64 >= 4u64 || total_raw_events >= 8192u64 {
-                        break
-                    }
-                    cur_after_rev = tail_ev_rev
-                    cur_after_ord = if tail_ev_ord < std.u32.MAX { .Some(tail_ev_ord) } else { .None }
-                    batch_idx = batch_idx + 1u64
-                    continue
-                }
-                break
-            }
-        }
-    }
-
-    // Unconditionally redact history metadata when authenticated sync_pull yields zero authorized events.
-    if auth_opt is .Some(_) && filtered.len() == 0u64 {
-        has_more = false
-        resp_rev = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
-        gc_floor = 0u64
-        last_ordinal = after_ordinal ?? std.u32.MAX
+    // The network sentinel requests an initial pull. Revisions start at one.
+    let start = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
+    let ordinal: Option<u32> = if after_rev == std.u64.MAX { Option.None } else { after_ordinal }
+    let response: Result<zdb_core.partition.change_journal.PullPage, zdb_core.partition.change_journal.JournalError> = try {
+        zdb_core.partition.change_journal.ChangeJournal.pull_page(
+            rt.partition_engine, part_id, start, ordinal, auth_opt, is_restricted_auth,
+        )?
     }
     rt.engine_lock.unlock_shared()
-
-    let out: Vec<u8> = Vec.new()
-    zdb_core.codec.wire_codec.write_u64_le(mut out, epoch)
-    zdb_core.codec.wire_codec.write_u64_le(mut out, resp_rev)
-    zdb_core.codec.wire_codec.write_u64_le(mut out, gc_floor)
-    zdb_core.codec.wire_codec.write_u64_le(mut out, cur_sv)
-    zdb_core.codec.wire_codec.write_u32_le(mut out, filtered.len().to_u32())
-    for ev in filtered.view_of() {
-        zdb_core.codec.wire_payloads.encode_wire_change_event(mut out, ev)
+    match move response {
+        .Ok(page) => page.encode(req_id),
+        .Err(.JournalRetentionExpired) => encode_error_frame(req_id, .CursorExpired, "change journal retention expired"),
+        .Err(_) => encode_error_frame(req_id, .InternalError, "cannot read change journal"),
     }
-    write_u8(mut out, if has_more { 1u8 } else { 0u8 })
-    zdb_core.codec.wire_codec.write_u32_le(mut out, last_ordinal)
-    zdb_core.codec.wire_codec.encode_frame(.SyncPullResp, 0u16, req_id, out.view_of())
 }
 
 priv fn index_defs_match(a: zdb_core.model.schema.IndexDef, b: zdb_core.model.schema.IndexDef) -> bool {

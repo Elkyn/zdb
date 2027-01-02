@@ -298,7 +298,7 @@ pub fn prefix_successor(prefix: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn encode_index_prefix_bytes(
+pub fn encode_index_prefix_bytes(
     partition_id: str,
     index_id: u32,
     components: [zdb_core.codec.storage_codec.IndexKeyComponent],
@@ -588,12 +588,28 @@ priv fn effective_hybrid_spec(ast: zdb_core.codec.wire_payloads.QueryAst) -> Opt
 pub fn Planner.validate_ast(
     ast: zdb_core.codec.wire_payloads.QueryAst,
     budget: zdb_core.query.budgets.QueryBudget,
+    exact_get: bool = false,
 ) fails { PlanError } {
     if budget.max_partitions == 0u32 {
         fail PlanError.BudgetExceeded
     }
     if ast.collection_path.bytes.len() == 0u64 {
         fail PlanError.InvalidQueryAst
+    }
+    if exact_get {
+        // An exact read resolves a record or a field boundary. It accepts
+        // one path and optional reference expansion, never a list query.
+        if ast.collection_path.is_root() || ast.collection_path.depth() > zdb_core.model.path.max_depth ||
+            ast.collection_group is .Some(_) || ast.filters.len() != 0u64 ||
+            ast.filter_tree is .Some(_) || ast.or_groups.len() != 0u64 || ast.fulltext is .Some(_) ||
+            ast.vector is .Some(_) || ast.hybrid is .Some(_) || ast.fulltext_score ||
+            ast.aggregate is .Some(_) || ast.geo is .Some(_) || ast.order_by.len() != 0u64 ||
+            (ast.limit is .Some(l) && l != 1u32) || ast.page_cursor is .Some(_) ||
+            ast.depth is .Some(_) || ast.projection.len() != 0u64 || ast.count_only ||
+            ast.include_refs.len() > zdb_core.query.ast.max_include_refs.to_u64() {
+            fail PlanError.InvalidQueryAst
+        }
+        return
     }
     let segs = split_segments(ast.collection_path.bytes)
     if ast.collection_group is .Some(cg) {
@@ -1486,9 +1502,9 @@ priv fn compute_index_eq_and_range_for_fields(
         let dir_determined = false
         while obi < order_by.len() {
             let ob = order_by[obi]
-            if ob.field == "__path__" && ob.direction == .Asc {
-                break
-            }
+            // Index keys always carry the path suffix. A descending
+            // suffix uses the bounded sort when it cannot stream.
+            if ob.field == "__path__" && obi + 1u64 == order_by.len() { break }
             // Any field already equality-pinned in def.fields[0..fi] is trivially constant across all scanned rows
             let is_eq_pinned = false
             let eqi: u64 = 0u64
@@ -1536,7 +1552,8 @@ priv fn compute_index_eq_and_range_for_fields(
     }
 
     let score = (matched_eq_count * 100u32) + (if matched_range { 40u32 } else { 0u32 }) + (order_matched * 50u32)
-    Option.Some((move final_range, score))
+    // Prefer a streaming direction to a reversed scan of equal selectivity.
+    Option.Some((move final_range, score + (if reverse_scan { 0u32 } else { 1u32 })))
 }
 
 priv fn clone_byte_vec(v: Vec<u8>) -> Vec<u8> {
@@ -2095,6 +2112,11 @@ pub fn Planner.plan_with_indexes_in_partition(
                 filters: move eff_filters,
                 filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
                 or_groups: move base_or_grps,
+                fulltext: match ast.fulltext { .Some(v) => .Some(v.clone()), .None => .None },
+                vector: match ast.vector { .Some(v) => .Some(v.clone()), .None => .None },
+                hybrid: ast.hybrid,
+                fulltext_score: ast.fulltext_score,
+                geo: match ast.geo { .Some(v) => .Some(v.clone()), .None => .None },
                 collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
                 aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
                 order_by: move obs,

@@ -1055,11 +1055,22 @@ pub fn execute_query_with_auth(
             let epoch = eng.pe.database_epoch()
 
             if dec.exact_get {
+                try {
+                    zdb_core.query.planner.Planner.validate_ast(dec.ast, zdb_core.query.budgets.QueryBudget {}, true)?
+                } catch {
+                    err => {
+                        let code = if err == .BudgetExceeded { zdb_core.model.record.ErrorCode.QueryTooExpensive } else { zdb_core.model.record.ErrorCode.InvalidArgument }
+                        return FrameOutcome {
+                            status: code,
+                            frame: encode_err_frame(hdr.request_id, code, "invalid exact read", ""),
+                        }
+                    }
+                }
                 let snap = eng.lsm.open_snapshot()
                 defer eng.lsm.release_snapshot(snap)
 
                 let resolved_res: Result<zdb_core.model.path.ResolvedBoundary, zdb_core.model.path.BoundaryError> = try {
-                    eng.boundaries.resolve(dec.ast.collection_path)?
+                    eng.pe.boundaries_snapshot().resolve(dec.ast.collection_path)?
                 }
                 let resolved = match move resolved_res {
                     .Ok(r) => r,
@@ -1184,10 +1195,11 @@ pub fn execute_query_with_auth(
             }
             let outcome = match move exec_res {
                 .Ok(o) => o,
-                .Err(_) => {
+                .Err(err) => {
+                    let code = err.to_error_code()
                     return FrameOutcome {
-                        status: .InternalError,
-                        frame: encode_err_frame(hdr.request_id, .InternalError, "query execution failed", ""),
+                        status: code,
+                        frame: encode_err_frame(hdr.request_id, code, "query execution failed", ""),
                     }
                 }
             }
@@ -1228,7 +1240,9 @@ pub fn execute_query_with_auth(
                     let out_p: Vec<u8> = Vec.new()
                     zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
                         mut out_p,
-                        res.explain.snapshot_revision,
+                        if auth is .Some(_) && res.count == 0u64 && res.records.len() == 0u64 {
+                            0u64
+                        } else { res.explain.snapshot_revision },
                         epoch,
                         res.count,
                         res.records.view_of(),
@@ -1326,10 +1340,11 @@ pub fn execute_explain_with_auth(
             }
             let outcome = match move exec_res {
                 .Ok(o) => o,
-                .Err(_) => {
+                .Err(err) => {
+                    let code = err.to_error_code()
                     return FrameOutcome {
-                        status: .InternalError,
-                        frame: encode_err_frame(hdr.request_id, .InternalError, "explain execution failed", ""),
+                        status: code,
+                        frame: encode_err_frame(hdr.request_id, code, "explain execution failed", ""),
                     }
                 }
             }
@@ -2087,8 +2102,9 @@ pub fn pull_changes_with_auth(
     partition_id: str,
     after_rev: u64,
     auth_raw: Option<[u8]>,
+    after_ordinal: Option<u32> = .None,
 ) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
-    if partition_id.len() > max_option_bytes || auth_too_large(auth_raw) { return oversized_frame() }
+    if partition_id.len() == 0u64 || partition_id.len() > 256u64 || auth_too_large(auth_raw) { return oversized_frame() }
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -2114,101 +2130,22 @@ pub fn pull_changes_with_auth(
                 }
             }
 
-            let cur_epoch = eng.pe.database_epoch()
-            let cur_rev = match (try { eng.pe.current_revision(partition_id, .None)? }) {
-                .Ok(r) => r,
-                .Err(_) => return FrameOutcome { status: .InternalError, frame: .None },
+            let response: Result<zdb_core.partition.change_journal.PullPage, zdb_core.partition.change_journal.JournalError> = try {
+                zdb_core.partition.change_journal.ChangeJournal.pull_page(
+                    eng.pe, partition_id, after_rev, after_ordinal, auth_opt, auth_opt is .Some(_),
+                )?
             }
-            let gc_floor = match (try {
-                zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(eng.lsm, partition_id, .None)?
-            }) {
-                .Ok(f) => f,
-                .Err(_) => return FrameOutcome { status: .InternalError, frame: .None },
+            match move response {
+                .Ok(page) => FrameOutcome { status: .Ok, frame: .Some(page.encode(0u32)) },
+                .Err(.JournalRetentionExpired) => FrameOutcome {
+                    status: .CursorExpired,
+                    frame: encode_err_frame(0u32, .CursorExpired, "change journal retention expired", ""),
+                },
+                .Err(_) => FrameOutcome {
+                    status: .InternalError,
+                    frame: encode_err_frame(0u32, .InternalError, "change journal error", ""),
+                },
             }
-            let cur_sec_ver = eng.pe.current_security_version()
-
-            let ret_chk: Result<u64, zdb_core.partition.change_journal.JournalError> = try {
-                zdb_core.partition.change_journal.ChangeJournal.check_retention(eng.lsm, partition_id, after_rev, .None)?
-            }
-            match ret_chk {
-                .Ok(_) => {}
-                .Err(.JournalRetentionExpired) => {
-                    return FrameOutcome {
-                        status: .CursorExpired,
-                        frame: encode_err_frame(0u32, .CursorExpired, "change journal retention expired", ""),
-                    }
-                }
-                .Err(_) => {
-                    return FrameOutcome {
-                        status: .InternalError,
-                        frame: encode_err_frame(0u32, .InternalError, "change journal error", ""),
-                    }
-                }
-            }
-
-            let filtered: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
-            let now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
-            let mem_lookup: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(eng.membership.lookup())
-
-            if after_rev < std.u64.MAX {
-                let scan_res: Result<Vec<zdb_core.model.mutation.ChangeEvent>, zdb_core.partition.change_journal.JournalError> = try {
-                    zdb_core.partition.change_journal.ChangeJournal.scan_from(
-                        eng.lsm,
-                        partition_id,
-                        after_rev + 1u64,
-                        .None,
-                    )?
-                }
-                match move scan_res {
-                    .Ok(evs) => {
-                        for ev in evs.view_of() {
-                            match auth_opt {
-                                .Some(ctx) => {
-                                    let exp_opt = ctx.effective_exp_sec()
-                                    if zdb_core.security.sanitize_outbound_change_event(
-                                        eng.rls,
-                                        .List,
-                                        ev,
-                                        ctx,
-                                        ctx.security_version,
-                                        cur_sec_ver,
-                                        mem_lookup,
-                                        exp_opt,
-                                        .Some(now_sec),
-                                    ) is .Some(sanitized) {
-                                        filtered.push(move sanitized)
-                                    }
-                                }
-                                .None => filtered.push(ev.clone()),
-                            }
-                        }
-                    }
-                    .Err(.JournalRetentionExpired) => {
-                        return FrameOutcome {
-                            status: .CursorExpired,
-                            frame: encode_err_frame(0u32, .CursorExpired, "change journal retention expired", ""),
-                        }
-                    }
-                    .Err(_) => {
-                        return FrameOutcome {
-                            status: .InternalError,
-                            frame: encode_err_frame(0u32, .InternalError, "change journal error", ""),
-                        }
-                    }
-                }
-            }
-
-            let out_p: Vec<u8> = Vec.new()
-            zdb_core.codec.wire_codec.write_u64_le(mut out_p, cur_epoch)
-            zdb_core.codec.wire_codec.write_u64_le(mut out_p, cur_rev)
-            zdb_core.codec.wire_codec.write_u64_le(mut out_p, gc_floor)
-            zdb_core.codec.wire_codec.write_u64_le(mut out_p, cur_sec_ver)
-            zdb_core.codec.wire_codec.write_u32_le(mut out_p, filtered.len().to_u32())
-            for fev in move filtered {
-                zdb_core.codec.wire_payloads.encode_wire_change_event(mut out_p, fev)
-            }
-            let frame = zdb_core.codec.wire_codec.encode_frame(.SyncPullResp, 0u16, 0u32, out_p.view_of())
-            FrameOutcome { status: .Ok, frame: .Some(move frame) }
     }
 }
 
@@ -2768,6 +2705,19 @@ pub fn zdb_pull_changes_auth(
     auth_len: std.ffi.CSize,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
+    zdb_pull_changes_cursor(handle, partition_id, after_rev, std.u32.MAX, auth_ctx_or_null, auth_len, out)
+}
+
+@export("zdb_pull_changes_cursor")
+pub fn zdb_pull_changes_cursor(
+    handle: Option<std.ffi.MutPtr<u8>>,
+    partition_id: Option<std.ffi.CStr>,
+    after_rev: u64,
+    after_ordinal: u32,
+    auth_ctx_or_null: Option<std.ffi.Ptr<u8>>,
+    auth_len: std.ffi.CSize,
+    out: Option<std.ffi.MutPtr<ZdbBuffer>>,
+) -> i32 {
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
@@ -2813,7 +2763,7 @@ pub fn zdb_pull_changes_auth(
             zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
-            pull_changes_with_auth(h.raw(), pid_str, after_rev, auth)
+            pull_changes_with_auth(h.raw(), pid_str, after_rev, auth, .Some(after_ordinal))
         }
         if outcome.frame is .Some(frame) {
             if !write_zdb_buffer(out_buf, frame.view_of()) {
@@ -2942,6 +2892,37 @@ test "C ABI close retires a busy engine and the final request releases its direc
                     assert false
                 }
                 release_engine(move request)
+            }
+        }
+    }
+}
+
+test "C ABI validates exact reads and returns query and explain errors" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_cabi_query_")?
+        defer tmp.close_quiet()
+        let io = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        let raw = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(io.handle()), zdb_core_posix.real_clock.RealClock,
+        } {
+            open_handle_with_posix(tmp.path(), .None, move io)?
+        }
+        defer zdb_close(.Some(std.ffi.MutPtr.from_raw<u8>(raw)))
+        let files = acquire_posix_handle(raw).get()?
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(move files), zdb_core_posix.real_clock.RealClock } {
+            for flag in [0u8, 0x20u8, 0x22u8] {
+                let payload: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut payload, "/users/alice")
+                payload.push(flag)
+                for _ in 0u64..4u64 { zdb_core.codec.wire_codec.write_u32_le(mut payload, 0u32) }
+                let query = zdb_core.codec.wire_codec.encode_frame(.QueryReq, 0u16, 12u32, payload.view_of())
+                let result = execute_query_with_auth(raw, query.view_of(), .None)
+                if flag == 0x20u8 { assert result.status == .Ok }
+                else { assert result.status == .InvalidArgument }
+                if flag == 0u8 {
+                    let explain = zdb_core.codec.wire_codec.encode_frame(.ExplainReq, 0u16, 13u32, payload.view_of())
+                    assert execute_explain_with_auth(raw, explain.view_of(), .None).status == .InvalidArgument
+                }
             }
         }
     }

@@ -589,6 +589,9 @@ priv fn compare_encoded_keys(a: [u8], b: [u8]) -> Ordering {
     std.bytes.cmp(a, b)
 }
 
+/// Finalize accumulator values, including the identity group of an
+/// ungrouped accumulator. Query execution uses build_empty_aggregate_result
+/// instead when there were no authorized input rows.
 pub fn AggTable.finalize(
     tbl: AggTable,
     limit_opt: Option<u32>,

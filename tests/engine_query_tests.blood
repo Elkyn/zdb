@@ -5790,6 +5790,24 @@ test "query: exact vector counts and field order beyond the neighbor window, hyb
         assert next.records.len() == 2u64 && next.records[0].path.bytes == "/docs/r1102"
         query.page_cursor = .None
         query.order_by = Vec.new()
+        // More than four initial windows fail the residual filter. Both
+        // ranked paths must expand without resetting the authorized cap.
+        query.limit = .Some(1u32)
+        query.filters = [zdb_core.codec.wire_codec.QueryFilter {
+            field: "ordinal", op: .Ge, value: .Int64(260),
+        }].to_vec()
+        let dist = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), standard)?)
+        assert dist.records.len() == 1u64 && dist.records[0].path.bytes == "/docs/r260"
+        query.hybrid = .Some(zdb_core.codec.wire_payloads.HybridRrfSpec {
+            vector_k: 2u32, bm25_weight: 0.0f32,
+        })
+        query.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("text"), text: "copper" })
+        let expanded = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), standard)?)
+        assert expanded.has_more && expanded.records.len() == 1u64 && expanded.records[0].path.bytes == "/docs/r260"
+        assert expanded.explain.records_scanned == 262u64
+        let short = zdb_core.query.budgets.QueryBudget { max_scan_records: 200u64 }
+        assert (try { zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), short)? }) is .Err(.QueryTooExpensive)
+        query.filters = Vec.new()
         query.limit = .Some(64u32)
         query.hybrid = .Some(zdb_core.codec.wire_payloads.HybridRrfSpec {})
         query.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("text"), text: "copper" })

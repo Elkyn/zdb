@@ -25,17 +25,6 @@ pub enum BudgetError {
     BudgetExceeded,
 }
 
-@derive(Copy, Eq, Show)
-pub struct QueryCostCounters {
-    pub records_scanned: u64 = 0u64,
-    pub index_entries_scanned: u64 = 0u64,
-    pub bytes_scanned: u64 = 0u64,
-    pub rls_filtered: u64 = 0u64,
-    pub partitions_scanned: u32 = 0u32,
-    pub or_branches_used: u32 = 0u32,
-    pub results_returned: u64 = 0u64,
-}
-
 @derive(Eq, Show)
 pub struct CostBudget {
     pub records_scanned: u64 = 0u64,
@@ -163,41 +152,9 @@ pub fn CostBudget.record_authorized_doc(mut b: CostBudget, allow_lookahead: bool
     }
 }
 
-pub fn CostBudget.record_scanned_doc(mut b: CostBudget, byte_count: u64) fails { BudgetError } {
-    b.records_scanned = b.records_scanned + 1u64
-    b.bytes_scanned = b.bytes_scanned + byte_count
-    if b.records_scanned > b.max_scan_records {
-        fail BudgetError.BudgetExceeded
-    }
-}
-
 pub fn CostBudget.record_rls_filtered(mut b: CostBudget, branch_rls_filtered: u64) fails { BudgetError } {
     b.rls_filtered = b.rls_filtered + 1u64
     if branch_rls_filtered > b.max_rls_filtered_per_branch || b.rls_filtered > b.max_total_rls_filtered {
-        fail BudgetError.BudgetExceeded
-    }
-}
-
-pub fn CostBudget.check_scan(b: CostBudget) fails { BudgetError } {
-    if b.records_scanned > b.max_scan_records {
-        fail BudgetError.BudgetExceeded
-    }
-}
-
-pub fn CostBudget.check_rls(b: CostBudget) fails { BudgetError } {
-    if b.rls_filtered > b.max_rls_filtered_per_branch {
-        fail BudgetError.BudgetExceeded
-    }
-}
-
-pub fn CostBudget.check_total_rls(b: CostBudget) fails { BudgetError } {
-    if b.rls_filtered > b.max_total_rls_filtered {
-        fail BudgetError.BudgetExceeded
-    }
-}
-
-pub fn CostBudget.check_total_scan(b: CostBudget) fails { BudgetError } {
-    if b.authorized_scanned > b.max_total_scan_records {
         fail BudgetError.BudgetExceeded
     }
 }
@@ -287,10 +244,14 @@ test "budgets_effective_clamps" {
     assert neg.effective_max_geo_radius_meters() == default_max_geo_radius_meters
 
     let cb = CostBudget.new(2u64, 1u64)
-    cb.record_scanned_doc(10u64)?
-    cb.record_scanned_doc(10u64)?
+    for _ in 0u64..2u64 {
+        cb.record_raw_doc(10u64)
+        cb.record_authorized_doc(false)?
+    }
+    assert cb.records_scanned == 2u64 && cb.authorized_scanned == 2u64 && cb.bytes_scanned == 20u64
     let over: Result<(), BudgetError> = try {
-        cb.record_scanned_doc(10u64)?
+        cb.record_raw_doc(10u64)
+        cb.record_authorized_doc(false)?
         .Ok(())
     } catch {
         e => .Err(e)

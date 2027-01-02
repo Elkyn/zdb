@@ -316,6 +316,37 @@ test "server: Studio lossless typed JSON roundtrip, CAS 409 conflict, and /admin
                 assert iv.get_view("big_id").get()?.get_view(r#"$i64"#).get()?.as_str().get()? == "9007199254740993"
                 assert iv.get_view("small_num").get()?.as_i64().get()? == 42i64
 
+                // A denied lookup and a missing lookup have the same response.
+                let rq = r#"{"collection":"/typed","limit":1,"include_refs":["author"]}"#
+                let no_ref = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/v1/query", .Some(bob_jwt.clone()), rq,
+                )?
+                assert no_ref.status == 200u16
+                let hidden = r#""included_refs":[{"path":"/users/alice","status":"not_found"}]"#
+                assert no_ref.body_str().contains(hidden)
+                let policy = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/rls", .Some(admin_jwt.clone()),
+                    r#"{"pattern":"/users/$user","can_get":"auth.uid == 'admin1'","can_create":"true"}"#,
+                )?
+                assert policy.status == 200u16
+                let put_author = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/mutate", .Some(admin_jwt.clone()),
+                    r#"{"path":"/users/alice","op":"set","payload":{"name":"Alice"}}"#,
+                )?
+                assert put_author.status == 200u16
+                let denied_ref = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/v1/query", .Some(bob_jwt.clone()), rq,
+                )?
+                assert denied_ref.status == 200u16 && denied_ref.body_str().contains(hidden)
+                let allowed_ref = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/query", .Some(admin_jwt.clone()), rq,
+                )?
+                assert allowed_ref.status == 200u16
+                let included = std.json.Value.parse_bytes(allowed_ref.body_slice())?
+                let doc = included.get_view("included_refs").get()?.at_view(0u64).get()?
+                assert doc.get_view("status").get()?.as_str().get()? == "ok"
+                assert doc.get_view("value").get()?.get_view("name").get()?.as_str().get()? == "Alice"
+
                 // 2. CAS conflict (409)
                 let cas_ok = zdb_tests.support.http_helpers.send_http_json_bearer(
                     addr, "POST", "/admin/mutate", .Some(admin_jwt.clone()),
@@ -1492,7 +1523,7 @@ test "server: Studio CAS expected_revision and expected_generation return 409 wi
                 let addr = std.sys.SocketAddr.localhost(port)
 
                 // 1. Write integral float64 (5.0), special floats (NaN, Infinity, -Infinity), and >2^53 ns timestamp
-                let body1 = r#"{"path":"/studio_docs/d1","op":"set","payload":{"exact_float":{"$f64":5.0},"nan_val":{"$f64":"NaN"},"inf_val":{"$f64":"Infinity"},"ninf_val":{"$f64":"-Infinity"},"ns_ts":{"$ts":"1735300000123456789"},"count":1}}"#
+                let body1 = r#"{"path":"/studio_docs/d1","op":"set","payload":{"exact_float":{"$f64":5.0},"nan_val":{"$f64":"NaN"},"inf_val":{"$f64":"Infinity"},"ninf_val":{"$f64":"-Infinity"},"large_ts":{"$ts":"1735300000123456789"},"count":1}}"#
                 let r1 = zdb_tests.support.http_helpers.send_http_json_headers(addr, "POST", "/admin/mutate", "X-ZDB-Studio: 1\r\n", body1)?
                 assert r1.status == 200u16
                 let p1 = std.json.Value.parse_bytes(r1.body_slice())?
@@ -1508,10 +1539,10 @@ test "server: Studio CAS expected_revision and expected_generation return 409 wi
                 assert val_obj.get_view("nan_val").get()?.get_view(r#"$f64"#).get()?.as_str().get()? == "NaN"
                 assert val_obj.get_view("inf_val").get()?.get_view(r#"$f64"#).get()?.as_str().get()? == "Infinity"
                 assert val_obj.get_view("ninf_val").get()?.get_view(r#"$f64"#).get()?.as_str().get()? == "-Infinity"
-                assert val_obj.get_view("ns_ts").get()?.get_view(r#"$ts"#).get()?.as_str().get()? == "1735300000123456789"
+                assert val_obj.get_view("large_ts").get()?.get_view(r#"$ts"#).get()?.as_str().get()? == "1735300000123456789"
 
                 // 3. Round-trip with valid CAS
-                let cas_ok_body = "{\"path\":\"/studio_docs/d1\",\"op\":\"set\",\"expected_revision\":${rev1},\"expected_generation\":${gen1},\"payload\":{\"exact_float\":{\"$$f64\":5},\"ns_ts\":{\"$$ts\":\"1735300000123456789\"},\"count\":2}}"
+                let cas_ok_body = "{\"path\":\"/studio_docs/d1\",\"op\":\"set\",\"expected_revision\":${rev1},\"expected_generation\":${gen1},\"payload\":{\"exact_float\":{\"$$f64\":5},\"large_ts\":{\"$$ts\":\"1735300000123456789\"},\"count\":2}}"
                 let r2 = zdb_tests.support.http_helpers.send_http_json_headers(addr, "POST", "/admin/mutate", "", cas_ok_body)?
                 assert r2.status == 200u16
                 let p2 = std.json.Value.parse_bytes(r2.body_slice())?
@@ -1525,7 +1556,7 @@ test "server: Studio CAS expected_revision and expected_generation return 409 wi
                 rt.engine_lock.unlock_shared()
                 assert gm.found
                 assert gm.projected.get_field("exact_float") == zdb_core.model.value.Value.Float64(5.0f64)
-                assert gm.projected.get_field("ns_ts") == zdb_core.model.value.Value.Timestamp(1735300000123456789i64)
+                assert gm.projected.get_field("large_ts") == zdb_core.model.value.Value.Timestamp(1735300000123456789i64)
 
                 // 4. Stale set & patch with rev1 -> 409 Conflict
                 let stale_set = "{\"path\":\"/studio_docs/d1\",\"op\":\"set\",\"expected_revision\":${rev1},\"expected_generation\":${gen1},\"payload\":{\"count\":99}}"

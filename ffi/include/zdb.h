@@ -196,6 +196,21 @@ ZdbStatus zdb_pull_changes_auth(
 );
 
 /**
+ * Resume a bounded SyncPullResp using its revision and last ordinal when
+ * has_more is set. UINT32_MAX skips the remainder of the given revision.
+ * Pass NULL and zero for anonymous access where enabled.
+ */
+ZdbStatus zdb_pull_changes_cursor(
+    ZdbHandle* handle,
+    const char* partition_id,
+    uint64_t after_rev,
+    uint32_t after_ordinal,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
+    ZdbBuffer* out
+);
+
+/**
  * Explains a Wire Codec `QueryReq` / `ExplainReq` (with 16-byte `FrameHeader`).
  * Writes a Wire Codec `ExplainResp` (or `ErrorResp`) frame to `out`.
  */

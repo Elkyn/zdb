@@ -1127,6 +1127,24 @@ test "c2.query: PageCursor GC-floor CursorExpired, Vector/Fulltext cursor contin
         }
         let rp3 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_rev_num3, .None, zdb_core.query.budgets.QueryBudget {})?)
         assert !rp3.has_more
+        assert rp1.explain.index_entries_scanned == 5u64
+        assert rp2.explain.index_entries_scanned == 4u64
+        assert rp3.explain.index_entries_scanned == 3u64
+
+        let reverse_ties = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_rev_num.collection_path.clone(),
+            filters: q_rev_num.filters.clone(),
+            order_by: [
+                zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc },
+                zdb_core.codec.wire_codec.QueryOrderBy { field: "__path__", direction: .Desc },
+            ].to_vec(),
+            limit: .Some(3u32),
+        }
+        let by_path = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, reverse_ties, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert by_path.records.len() == 3u64 && by_path.records[2].path.bytes == "/items/c"
+        reverse_ties.page_cursor = move by_path.page_cursor
+        let remainder = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, reverse_ties, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert remainder.records.len() == 2u64 && remainder.records[0].path.bytes == "/items/b"
         assert rp3.records.len() == 1u64
         assert rp3.records[0].path.bytes == "/items/a"
 

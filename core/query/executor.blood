@@ -17,6 +17,23 @@ pub enum QueryError {
     AggregateFailed(zdb_core.query.aggregate.AggError),
 }
 
+/// The embedded and network gateways expose the same stable error codes.
+pub fn QueryError.to_error_code(err: QueryError) -> zdb_core.model.record.ErrorCode {
+    match err {
+        .BudgetExceeded | .QueryTooExpensive => .QueryTooExpensive,
+        .UnindexedScanExceeded => .IndexRequired,
+        .StaleCursorEpoch | .StaleCursorSecurity | .CursorQueryMismatch | .CursorExpired => .CursorExpired,
+        .InvalidQueryAst | .UnsupportedQuery => .InvalidArgument,
+        .AggregateFailed(ae) => match ae {
+            .TooManyGroups | .MemoryLimitExceeded => .QueryTooExpensive,
+            .NumericOverflow => .NumericOverflow,
+            .NonNumericField => .TypeMismatch,
+            .InvalidGroupKey | .InvalidSpec => .InvalidArgument,
+        },
+        .StorageFailure | .CorruptData | .IndexError => .InternalError,
+    }
+}
+
 pub struct QueryResult {
     pub records: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new(),
     pub count: u64 = 0u64,
@@ -521,15 +538,11 @@ priv fn validate_page_cursor(
         .Some(c) => c,
         .None => return,
     }
-    if pc.database_epoch != pe.database_epoch() {
-        fail QueryError.StaleCursorEpoch
-    }
-    if pc.security_version != pe.current_security_version() {
-        fail QueryError.StaleCursorSecurity
-    }
-    if pc.query_hash != plan.query_hash {
-        fail QueryError.CursorQueryMismatch
-    }
+    let allows_score_tuple = plan.order_by.len() == 0u64 &&
+        (plan.hybrid is .Some(_) || plan.fulltext is .Some(_) || plan.fulltext_score ||
+         plan.vector is .Some(_) ||
+         match plan.geo { .Some(g) => g.kind == .Near, .None => false })
+    validate_cursor_fields(pe, pc, plan.query_hash, plan.order_by.len(), allows_score_tuple, plan.geo is .Some(_))?
     // Revisions are local to a partition. A merged cursor carries the
     // watermark of its last visible row, never a maximum across shards.
     let owns_cursor = if target_hash is .Some(tag) {
@@ -552,10 +565,25 @@ priv fn validate_page_cursor(
             fail QueryError.CursorExpired
         }
     }
-    let allows_score_tuple = plan.order_by.len() == 0u64 &&
-        (plan.hybrid is .Some(_) || plan.fulltext is .Some(_) || plan.fulltext_score ||
-         plan.vector is .Some(_) ||
-         match plan.geo { .Some(g) => g.kind == .Near, .None => false })
+}
+
+priv fn validate_cursor_fields(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    pc: zdb_core.codec.wire_codec.PageCursor,
+    query_hash: u64,
+    order_len: u64,
+    allows_score_tuple: bool,
+    geo: bool,
+) fails { QueryError } {
+    if pc.database_epoch != pe.database_epoch() {
+        fail QueryError.StaleCursorEpoch
+    }
+    if pc.security_version != pe.current_security_version() {
+        fail QueryError.StaleCursorSecurity
+    }
+    if pc.query_hash != query_hash {
+        fail QueryError.CursorQueryMismatch
+    }
     if allows_score_tuple {
         if pc.last_sort_tuple.len() != 1u64 { fail QueryError.InvalidQueryAst }
         let score = match pc.last_sort_tuple[0] {
@@ -563,8 +591,8 @@ priv fn validate_page_cursor(
             _ => fail QueryError.InvalidQueryAst,
         }
         if !std.f64.is_finite(score) { fail QueryError.InvalidQueryAst }
-        if plan.geo is .Some(_) && score < 0.0 { fail QueryError.InvalidQueryAst }
-    } else if pc.last_sort_tuple.len() != plan.order_by.len() {
+        if geo && score < 0.0 { fail QueryError.InvalidQueryAst }
+    } else if pc.last_sort_tuple.len() != order_len {
         fail QueryError.InvalidQueryAst
     }
 }
@@ -619,7 +647,7 @@ priv fn scan_order_matches_plan(plan: zdb_core.query.planner.PhysicalPlan) -> bo
         if ob.field == "__path__" {
             // Trailing path tie-break only matches when all unpinned index columns are consumed!
             return obi + 1u64 == plan.order_by.len() && fi == idx.fields.len() &&
-                   ((ob.direction == .Asc && !reverse) || (ob.direction == .Desc && reverse))
+                   ob.direction == .Asc
         }
         // Any field already equality-pinned in idx.fields[0..eq_len] is constant across scanned rows
         let is_eq_pinned = false
@@ -652,7 +680,7 @@ priv fn scan_order_matches_plan(plan: zdb_core.query.planner.PhysicalPlan) -> bo
         obi = obi + 1u64
         fi = fi + 1u64
     }
-    fi == idx.fields.len() && !reverse
+    fi == idx.fields.len()
 }
 
 priv fn compute_cursor_seek_bounds(
@@ -731,6 +759,19 @@ priv fn compute_cursor_seek_bounds(
                     direction: idx_f.direction,
                 })
             }
+            if base_range.reverse {
+                // The physical tuple runs opposite to the requested
+                // sort, but equal tuples still have ascending paths.
+                // Keep the full tie group and filter it by path later.
+                let prefix = try {
+                    zdb_core.query.planner.encode_index_prefix_bytes(plan.partition_id, idx_meta.id, comps.view_of())?
+                } catch { _ => return (move out_start, move out_end) }
+                let upper = zdb_core.query.planner.prefix_successor(prefix.view_of())
+                if out_end.len() == 0u64 || std.bytes.cmp(upper.view_of(), out_end.view_of()) is .Less {
+                    return (move out_start, move upper)
+                }
+                return (move out_start, move out_end)
+            }
             try {
                 Option.Some(zdb_core.codec.storage_codec.encode_index_key(
                     plan.partition_id, idx_meta.id, comps.view_of(), pc.last_path,
@@ -763,73 +804,9 @@ priv fn compute_cursor_seek_bounds(
             if std.bytes.cmp(seek.view_of(), out_start.view_of()) is .Greater {
                 return (move seek, move out_end)
             }
-        } else {
-            // Reverse scan moves down from end_key toward start_key: keys >= base are <= cursor!
-            // If index direction is flipped (.Desc query on .Asc index), wait: equal-key __path__
-            // ordering differs if idx_f.direction != ob.direction, so only tighten end_key when
-            // no equal-key __path__ inversion is possible or at least skip strictly greater primary values!
-            let can_tighten_rev = if !is_idx {
-                plan.order_by.len() == 1u64 && plan.order_by[0].field == "__path__" && plan.order_by[0].direction == .Desc
-            } else {
-                // Reverse scan of index key skips strictly higher leading key tuples safely; equal tuples
-                // share encoded prefix up to path bytes, so only tighten if __path__ isn't inverted or use prefix_successor
-                false
-            }
-            if can_tighten_rev {
-                if out_end.len() == 0u64 || std.bytes.cmp(base.view_of(), out_end.view_of()) is .Less {
-                    return (move out_start, move base)
-                }
-            } else if is_idx && plan.selected_index is .Some(idx_meta) && idx_meta.fields.len() > 0u64 && plan.order_by.len() > 0u64 {
-                // Tighten exclusive upper bound past `comps` ONLY (keeping equal `comps` with any path so __path__ ASC tie-breaks aren't skipped!)
-                let comps2: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.new()
-                for idx_f in idx_meta.fields.view_of() {
-                    let rv: Option<zdb_core.model.value.Value> = .None
-                    let obi: u64 = 0u64
-                    while obi < plan.order_by.len() {
-                        if plan.order_by[obi].field == idx_f.name {
-                            rv = Option.Some(pc.last_sort_tuple[obi].clone())
-                            break
-                        }
-                        obi = obi + 1u64
-                    }
-                    if rv is .None {
-                        for f in plan.filters.view_of() {
-                            if f.op == .Eq && f.field == idx_f.name {
-                                rv = Option.Some(f.value.clone())
-                                break
-                            }
-                        }
-                    }
-                    if rv is .Some(v) && !(v is .Absent) {
-                        comps2.push(zdb_core.codec.storage_codec.IndexKeyComponent { value: move v, direction: idx_f.direction })
-                    } else {
-                        break
-                    }
-                }
-                if comps2.len() == idx_meta.fields.len() {
-                    let pfx_opt: Option<Vec<u8>> = try {
-                        let tmp_buf = zdb_core.codec.storage_codec.encode_index_key(plan.partition_id, idx_meta.id, comps2.view_of(), zdb_core.model.path.Path.root())?
-                        let tail_len = 2u64 + 1u64 // root path "/" followed by two NUL bytes
-                        let trim_len = if tmp_buf.len() > tail_len { tmp_buf.len() - tail_len } else { tmp_buf.len() }
-                        let pfx: Vec<u8> = Vec.with_capacity(trim_len)
-                        let k: u64 = 0u64
-                        while k < trim_len { pfx.push(tmp_buf[k]); k = k + 1u64 }
-                        Option.Some(zdb_core.query.planner.prefix_successor(pfx.view_of()))
-                    } catch {
-                        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
-                        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
-                        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
-                        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
-                        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 |
-                        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded => Option.None
-                    }
-                    if pfx_opt is .Some(end_succ) {
-                        if out_end.len() == 0u64 || std.bytes.cmp(end_succ.view_of(), out_end.view_of()) is .Less {
-                            return (move out_start, move end_succ)
-                        }
-                    }
-                }
-            }
+        } else if !is_idx && (out_end.len() == 0u64 || std.bytes.cmp(base.view_of(), out_end.view_of()) is .Less) {
+            // A descending primary scan has no separate tie component.
+            return (move out_start, move base)
         }
     }
     (move out_start, move out_end)
@@ -1659,20 +1636,12 @@ priv fn vector_rank(
     })
 }
 
-priv fn hybrid_neighbors(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
-    plan: zdb_core.query.planner.PhysicalPlan,
-    k: u64, rev: u64, snap_seq: Option<u64>,
-) -> Vec<zdb_core.partition.vector_index.VectorHit> needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
-    let .Some(vq) = plan.vector else { fail QueryError.InvalidQueryAst }
-    let .Some(meta) = plan.vector_index else { fail QueryError.IndexError }
-    let vi = pe.vector_for(plan.partition_id)
-    defer vi.close()
-    let ef: Option<u64> = if vq.ef_search > 0u16 { .Some(vq.ef_search.to_u64()) } else { .None }
-    try {
-        vi.catch_up_to_revision(rev, snap_seq)?
-        vi.search(meta.id, vq.values.view_of(), k * 4u64, ef, .Some(rev))?
-    } catch { _ => fail QueryError.IndexError }
+// Grow to the hard ceiling even for a one-row page. Returning fewer
+// neighbors than requested means this search has exhausted its beam.
+priv fn next_window(requested: u64, found: u64) -> u64 {
+    let ceiling = zdb_core.partition.vector_index.max_vector_k
+    if found < requested || requested >= ceiling { return 0u64 }
+    std.num.min(requested * 4u64, ceiling)
 }
 
 priv fn rank_leg(move rows: Vec<RankedRow>, k: u64) -> Vec<RankedRow> {
@@ -1876,6 +1845,15 @@ priv fn execute_cg_on_pe(
     let boundaries = pe.boundaries_snapshot()
     if auth is .Some(ctx) {
         if !pe.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx) {
+            // Validate the envelope without discovering partitions or
+            // consulting a hidden partition's retention watermark.
+            if ast.page_cursor is .Some(pc) {
+                let scored = ast.order_by.len() == 0u64 &&
+                    (ast.hybrid is .Some(_) || ast.fulltext is .Some(_) || ast.fulltext_score ||
+                     ast.vector is .Some(_) || (ast.geo is .Some(g) && g.kind == .Near))
+                validate_cursor_fields(pe, pc, zdb_core.query.ast.query_hash(ast),
+                    ast.order_by.len(), scored, ast.geo is .Some(_))?
+            }
             let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
                 .Some(spec) => {
                     let empty = try {
@@ -2625,7 +2603,7 @@ priv fn execute_plan_at_snapshot(
         }
     }
 
-    if plan.kind == .ShortCircuitDenied {
+    if plan.kind == .ShortCircuitDenied || (plan.kind == .OrUnion && plan.or_branch_plans.len() == 0u64) {
         let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match plan.aggregate {
             .Some(spec) => {
                 let empty = try {
@@ -2638,7 +2616,7 @@ priv fn execute_plan_at_snapshot(
             .None => .None,
         }
         return QueryResult {
-            explain: make_base_explain(pe, plan, 0u64),
+            explain: make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, 0u64)),
             aggregate: move agg_res,
         }
     }
@@ -2963,56 +2941,63 @@ priv fn execute_plan_at_snapshot(
                 bm25_docs.push(ranking_row(move rec, plan, 0.0))
             }
         } else {
-            // Index at most the bounded neighbor window. Mark overlaps
-            // before authorization so a denial cannot be retried by leg two.
-            let nearest: Vec<zdb_core.partition.vector_index.VectorHit> = if want_vectors {
-                hybrid_neighbors(pe, plan, vec_k, rev, snap_seq)?
-            } else { Vec.new() }
-            let by_path: Map<str, u64> = Map.new()
-            let checked: Vec<bool> = Vec.with_capacity(nearest.len())
-            let saved: Vec<Option<RankedRow>> = Vec.with_capacity(nearest.len())
-            for i in 0u64..nearest.len() {
-                if want_text { by_path.insert(nearest[i].path.bytes.clone(), i) }
-                checked.push(false)
-                saved.push(.None)
-            }
-            if want_text {
+            // Hold only path identities and scores between legs. Every
+            // overlapping vector/text hit shares one primary decode and
+            // policy decision, including misses and filtered documents.
+            let hits: Vec<zdb_core.partition.fulltext.Bm25Hit> = if want_text {
                 let ft = pe.fulltext_for(plan.partition_id)
                 defer ft.close()
                 try { ft.catch_up_to_revision(rev, snap_seq)? } catch { _ => fail QueryError.IndexError }
-                let hits = bounded_fulltext_hits(ft, plan, ftq, rev, !rescore, hyb.bm25_k1.to_f64(), hyb.bm25_b.to_f64())?
-                for h in hits.view_of() {
-                    let pos = by_path.get_view_str(h.path.bytes)
-                    if pos is .Some(i) { checked[i] = true }
-                    let .Some(rec) = ranked_candidate(
-                        pe, plan, boundaries, h.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
-                    )? else { continue }
-                    if pos is .Some(i) && plan.vector is .Some(vq) {
-                        saved[i] = vector_rank(rec, vq, plan)
+                bounded_fulltext_hits(ft, plan, ftq, rev, !rescore, hyb.bm25_k1.to_f64(), hyb.bm25_b.to_f64())?
+            } else { Vec.new() }
+            let checked: Map<str, bool> = Map.new()
+            if want_vectors {
+                let .Some(vq) = plan.vector else { fail QueryError.InvalidQueryAst }
+                let .Some(meta) = plan.vector_index else { fail QueryError.IndexError }
+                let by_path: Map<str, u64> = Map.new()
+                for i in 0u64..hits.len() { by_path.insert(hits[i].path.bytes.clone(), i) }
+                let vi = pe.vector_for(plan.partition_id)
+                defer vi.close()
+                try { vi.catch_up_to_revision(rev, snap_seq)? } catch { _ => fail QueryError.IndexError }
+                let ef: Option<u64> = if vq.ef_search > 0u16 { .Some(vq.ef_search.to_u64()) } else { .None }
+                let ceiling = zdb_core.partition.vector_index.max_vector_k
+                let window = std.num.min(vec_k * 4u64, ceiling)
+                while window > 0u64 && vec_docs.len() < vec_k && checked.len() < ceiling {
+                    let nearest = try {
+                        vi.search(meta.id, vq.values.view_of(), window, ef, .Some(rev))?
+                    } catch { _ => fail QueryError.IndexError }
+                    for hit in nearest.view_of() {
+                        if vec_docs.len() == vec_k || checked.len() == ceiling { break }
+                        if checked.get_view_str(hit.path.bytes) is .Some(_) { continue }
+                        checked.insert(hit.path.bytes.clone(), true)
+                        let .Some(rec) = ranked_candidate(
+                            pe, plan, boundaries, hit.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
+                        )? else { continue }
+                        if vector_rank(rec, vq, plan) is .Some(row) { vec_docs.push(move row) }
+                        if by_path.get_view_str(hit.path.bytes) is .Some(i) {
+                            let (ok, stats) = match_fulltext(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
+                            if !ok { continue }
+                            if rescore { corpus.add(stats, q_terms.len()) }
+                            bm25_docs.push(ranking_row(move rec, plan, hits[i].score))
+                        }
                     }
-                    let (ft_ok, stats) = match_fulltext(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
-                    if !ft_ok { continue }
-                    if rescore { corpus.add(stats, q_terms.len()) }
-                    bm25_docs.push(ranking_row(move rec, plan, h.score))
+                    window = next_window(window, nearest.len())
                 }
             }
-            if plan.vector is .Some(vq) {
-                for i in 0u64..nearest.len() {
-                    if vec_docs.len() == vec_k { break }
-                    if checked[i] {
-                        rls_cache.charge(.Duplicate)?
-                        cb.duplicates = cb.duplicates + 1u64
-                        if cb.duplicates > cb.max_duplicates { fail QueryError.QueryTooExpensive }
-                        let reused = std.mem.replace(mut saved[i], .None)
-                        if move reused is .Some(row) { vec_docs.push(move row) }
-                        continue
-                    }
-                    let .Some(rec) = ranked_candidate(
-                        pe, plan, boundaries, nearest[i].path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
-                    )? else { continue }
-                    let .Some(dist) = candidate_distance(rec.payload, vq) else { continue }
-                    vec_docs.push(ranking_row(move rec, plan, -dist.to_f64()))
+            for h in hits.view_of() {
+                if checked.get_view_str(h.path.bytes) is .Some(_) {
+                    rls_cache.charge(.Duplicate)?
+                    cb.duplicates = cb.duplicates + 1u64
+                    if cb.duplicates > cb.max_duplicates { fail QueryError.QueryTooExpensive }
+                    continue
                 }
+                let .Some(rec) = ranked_candidate(
+                    pe, plan, boundaries, h.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
+                )? else { continue }
+                let (ok, stats) = match_fulltext(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
+                if !ok { continue }
+                if rescore { corpus.add(stats, q_terms.len()) }
+                bm25_docs.push(ranking_row(move rec, plan, h.score))
             }
         }
         if rescore && want_text {
@@ -3187,7 +3172,8 @@ priv fn execute_plan_at_snapshot(
             }
             let ceiling = zdb_core.partition.vector_index.max_vector_k
             let target_k = std.num.min(plan.effective_limit.to_u64() + 1u64, ceiling)
-            let has_filters_or_rls = plan.rls_residual_needed || plan.rls_pushed_predicates.len() > 0u64 || plan.filters.len() > 0u64 || plan.or_groups.len() > 0u64 || plan.filter_tree is .Some(_) || plan.fulltext is .Some(_) || plan.page_cursor is .Some(_)
+            let has_filters_or_rls = auth is .Some(_) || vq.max_distance is .Some(_) ||
+                plan.depth is .Some(_) || plan.rls_residual_needed || plan.rls_pushed_predicates.len() > 0u64 || plan.filters.len() > 0u64 || plan.or_groups.len() > 0u64 || plan.filter_tree is .Some(_) || plan.fulltext is .Some(_) || plan.page_cursor is .Some(_)
             let fetch_k = if has_filters_or_rls {
                 std.num.min(std.num.max(target_k * 4u64, 64u64), ceiling)
             } else {
@@ -3195,8 +3181,7 @@ priv fn execute_plan_at_snapshot(
             }
             let seen_vec_paths: Map<str, bool> = Map.new()
             let post_cursor_hits: u64 = 0u64
-            let expansion_attempt: u64 = 0u64
-            while expansion_attempt < 4u64 {
+            while fetch_k > 0u64 && seen_vec_paths.len() < ceiling {
                 let ef_k = std.num.max(vq.ef_search.to_u64(), fetch_k)
                 let hits = try {
                     zdb_core.partition.vector_index.VectorIndex.search(vi, vi_meta.id, vq.values.view_of(), fetch_k, .Some(ef_k), .Some(rev))?
@@ -3204,6 +3189,7 @@ priv fn execute_plan_at_snapshot(
                     _ => fail QueryError.IndexError
                 }
                 for h in hits.view_of() {
+                    if seen_vec_paths.len() == ceiling { break }
                     if seen_vec_paths.get_view_str(h.path.bytes) is .Some(_) { continue }
                     seen_vec_paths.insert(h.path.bytes.clone(), true)
                     let .Some(rec) = ranked_candidate(
@@ -3218,11 +3204,8 @@ priv fn execute_plan_at_snapshot(
                         post_cursor_hits = post_cursor_hits + 1u64
                     }
                 }
-                if post_cursor_hits >= target_k || hits.len() < fetch_k || fetch_k >= ceiling {
-                    break
-                }
-                fetch_k = std.num.min(fetch_k * 4u64, ceiling)
-                expansion_attempt = expansion_attempt + 1u64
+                if post_cursor_hits >= target_k { break }
+                fetch_k = next_window(fetch_k, hits.len())
             }
         } else {
             let pr = match plan.primary_range {
@@ -3528,7 +3511,8 @@ priv fn execute_plan_at_snapshot(
                            std.bytes.cmp(seek_start.view_of(), seek_end.view_of()) != .Less
 
     if !empty_seek_range {
-        // Streaming LSM iterator (forward & bounded reverse) with O(1) path filtering and immediate limit+1 early-stop
+        // The iterator is forward-only. Opposite-direction indexes
+        // retain the best page from the cursor-bounded prefix.
         let it = try {
             pe.lsm.iterator(seek_start.view_of(), seek_end.view_of(), snap_seq)?
         } catch {
@@ -3642,7 +3626,8 @@ priv fn execute_plan_aggregate_partials_at_snapshot(
         try { pe.current_revision(plan.partition_id, snap_seq)? } catch { _ => fail QueryError.StorageFailure }
     }
 
-    if plan.explain_only || plan.kind == .ShortCircuitDenied {
+    if plan.explain_only || plan.kind == .ShortCircuitDenied ||
+        (plan.kind == .OrUnion && plan.or_branch_plans.len() == 0u64) {
         return AggPartialResult {
             partials: Vec.new(),
             explain: make_base_explain(pe, plan, if plan.kind == .ShortCircuitDenied || auth is .Some(_) { 0u64 } else { rev }),

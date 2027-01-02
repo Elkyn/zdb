@@ -90,7 +90,6 @@ pub enum ScatterGatherOutcome {
 priv fn clone_query_ast_for_collection(
     ast: zdb_core.codec.wire_payloads.QueryAst,
     new_col: zdb_core.model.path.Path,
-    clear_cg: bool,
 ) -> zdb_core.codec.wire_payloads.QueryAst {
     let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(ast.filters.len())
     for f in ast.filters.view_of() { filters.push(f.clone()) }
@@ -122,7 +121,15 @@ priv fn clone_query_ast_for_collection(
         fulltext_score: ast.fulltext_score,
         aggregate: match ast.aggregate { .Some(v) => Option.Some(v.clone()), .None => Option.None },
         geo: match ast.geo { .Some(v) => Option.Some(v.clone()), .None => Option.None },
-        collection_group: if clear_cg { Option.None } else { match ast.collection_group { .Some(v) => Option.Some(v.clone()), .None => Option.None } },
+        collection_group: match ast.collection_group {
+            .Some(v) => .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
+                collection_id: v.collection_id.clone(),
+                scope_prefix: if new_col.is_root() { .None } else { .Some(new_col.clone()) },
+                min_depth: v.min_depth,
+                max_depth: v.max_depth,
+            }),
+            .None => .None,
+        },
         order_by: move obs,
         limit: ast.limit,
         page_cursor: match ast.page_cursor { .Some(v) => Option.Some(v.clone()), .None => Option.None },
@@ -316,7 +323,7 @@ pub fn retarget_plan_partition(
 priv fn build_concrete_plan_for_target(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     partition_id: str,
-    concrete_ast: zdb_core.codec.wire_payloads.QueryAst,
+    move concrete_ast: zdb_core.codec.wire_payloads.QueryAst,
     auth: Option<zdb_core.security.jwt.AuthContext>,
     budget: zdb_core.query.budgets.QueryBudget,
     orig_query_hash: u64,
@@ -332,14 +339,10 @@ priv fn build_concrete_plan_for_target(
         }
     }
 
-    // Build concrete AST without projection/include_refs on shard if merging across multiple shards
-    let plan_ast = if strip_projection_and_refs {
-        let stripped = clone_query_ast_for_collection(concrete_ast, concrete_ast.collection_path, false)
-        stripped.projection = Vec.new()
-        stripped.include_refs = Vec.new()
-        stripped
-    } else {
-        clone_query_ast_for_collection(concrete_ast, concrete_ast.collection_path, false)
+    let plan_ast = move concrete_ast
+    if strip_projection_and_refs {
+        plan_ast.projection = Vec.new()
+        plan_ast.include_refs = Vec.new()
     }
 
     let plan_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
@@ -421,7 +424,7 @@ priv fn resolve_included_refs_across_targets(
     }
 
     let missing_paths: Vec<zdb_core.model.path.Path> = Vec.new()
-    for rr in primary_refs.view_of() {
+    for rr in move primary_refs {
         if rr.status == .Ok || rr.status == .CycleSkipped || rr.status == .BudgetExceeded {
             if rr.status == .Ok {
                 if rr.record is .Some(rec) {
@@ -430,9 +433,9 @@ priv fn resolve_included_refs_across_targets(
                 }
             }
             seen_ok.insert(rr.path.bytes.clone(), true)
-            collected.push(rr.duplicate())
+            collected.push(move rr)
         } else {
-            missing_paths.push(rr.path.clone())
+            missing_paths.push(move rr.path)
         }
     }
 
@@ -454,7 +457,7 @@ priv fn resolve_included_refs_across_targets(
                 zdb_core.query.ref_resolver.RefError.CorruptData => fail zdb_core.query.executor.QueryError.CorruptData,
             }
             let next_missing: Vec<zdb_core.model.path.Path> = Vec.new()
-            for rr in sub.view_of() {
+            for rr in move sub {
                 if rr.status == .Ok {
                     if !(seen_ok.get_view_str(rr.path.bytes) is .Some(_)) {
                         if rr.record is .Some(rec) {
@@ -462,22 +465,22 @@ priv fn resolve_included_refs_across_targets(
                             rem_bytes = if rem_bytes > rb { rem_bytes - rb } else { 0u64 }
                         }
                         seen_ok.insert(rr.path.bytes.clone(), true)
-                        collected.push(rr.duplicate())
+                        collected.push(move rr)
                     }
                 } else if rr.status == .BudgetExceeded {
                     fail zdb_core.query.executor.QueryError.QueryTooExpensive
                 } else {
-                    next_missing.push(rr.path.clone())
+                    next_missing.push(move rr.path)
                 }
             }
             missing_paths = move next_missing
             ti = ti + 1u64
         }
     }
-    for mp in missing_paths.view_of() {
+    for mp in move missing_paths {
         if !(seen_ok.get_view_str(mp.bytes) is .Some(_)) {
             collected.push(zdb_core.query.ref_resolver.RefResult {
-                path: mp.clone(),
+                path: move mp,
                 status: .NotFound,
                 record: .None,
             })
@@ -500,40 +503,82 @@ pub fn ScatterGatherExecutor.execute_targets(
     budget: zdb_core.query.budgets.QueryBudget,
     mode: ExecutionMode,
 ) -> ScatterGatherOutcome needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    // Check the supplied fanout limit before narrowing any explicit scopes.
+    if targets.len <= budget.max_partitions.to_u64() && ast.collection_group is .Some(cg) &&
+        cg.scope_prefix is .Some(scope) {
+        let narrowed: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move narrowed)
+        for t in targets {
+            if t.collection_prefix is .Some(p) {
+                let prefix = instantiate_wildcard_collection_path(p, t.partition_id) ?? p.clone()
+                if !scope.has_prefix(prefix) && !prefix.has_prefix(scope) { continue }
+                let slice = t.share()
+                slice.collection_prefix = if prefix.has_prefix(scope) { .Some(move prefix) } else { .Some(scope.clone()) }
+                std.Vec.push_linear(mut narrowed, move slice)
+            } else {
+                std.Vec.push_linear(mut narrowed, t.share())
+            }
+        }
+        return execute_targets_impl(narrowed.view_of(), ast, auth, budget, mode, [])?
+    }
     execute_targets_impl(targets, ast, auth, budget, mode, [])?
+}
+
+priv struct CursorSet {
+    hashes: Vec<u64> = Vec.new(),
+    versions: Vec<(u64, u64)> = Vec.new(),
+    epoch: u64 = 0u64,
+    security: u64 = 0u64,
 }
 
 // Disjoint embedded stores can share a logical partition name. Split
 // routes can also share a storage key while using different groups. Bind
 // their cursor to the producing job without putting storage paths on the
 // wire. This is a query identity check, never an authorization decision.
-priv fn target_cursor_hashes(
+priv fn target_cursor_set(
     targets: [PartitionTarget],
     jobs: [(u64, zdb_core.model.path.Path)],
     group_ids: [str],
     ast: zdb_core.codec.wire_payloads.QueryAst,
     query_hash: u64,
-) -> Vec<u64> fails { zdb_core.query.executor.QueryError } {
-    if jobs.len < 2u64 { return Vec.new() }
-    let repeated = false
+) -> CursorSet fails { zdb_core.query.executor.QueryError } {
+    if jobs.len < 2u64 && group_ids.len == 0u64 && targets[0].collection_prefix is .None {
+        return CursorSet {}
+    }
     let partitions: Map<str, bool> = Map.new()
     for i in 0u64..jobs.len {
         let pid = targets[i].partition_id
         if partitions.get_view_str(pid) is .Some(_) {
-            repeated = true
             let dir = targets[i].engine.lsm.storage_dir()
             for j in 0u64..i {
                 if targets[j].partition_id != pid || targets[j].engine.lsm.storage_dir() != dir { continue }
                 let a = jobs[i].1
                 let b = jobs[j].1
-                if ast.collection_group is .Some(_) || a.eql(b) ||
-                    (!ast.shallow && (a.has_prefix(b) || b.has_prefix(a))) {
+                if a.eql(b) || ((ast.collection_group is .Some(_) || !ast.shallow) &&
+                    (a.has_prefix(b) || b.has_prefix(a))) {
                     fail zdb_core.query.executor.QueryError.InvalidQueryAst
                 }
             }
         } else { partitions.insert(pid.clone(), true) }
     }
-    if !repeated && group_ids.len == 0u64 { return Vec.new() }
+    if ast.aggregate is .Some(_) || ast.count_only { return CursorSet {} }
+    // Calls that enumerate a single engine's collection-group partitions
+    // share the direct executor's cursor. The engine resolves the owner
+    // from the record path, including on a switch of execution mode.
+    if ast.collection_group is .Some(_) && group_ids.len == 0u64 && partitions.len() == jobs.len {
+        let dir = targets[0].engine.lsm.storage_dir()
+        let epoch = targets[0].engine.database_epoch()
+        let security = targets[0].engine.current_security_version()
+        let direct = for t in targets {
+            if t.collection_prefix is .Some(_) || t.engine.lsm.storage_dir() != dir ||
+                t.engine.database_epoch() != epoch || t.engine.current_security_version() != security {
+                break false
+            }
+        } else { true }
+        if direct { return CursorSet { epoch, security } }
+    }
+    let order: Vec<u64> = Vec.with_capacity(jobs.len)
+    let versions: Vec<(u64, u64)> = Vec.with_capacity(jobs.len)
     let hashes: Vec<u64> = Vec.with_capacity(jobs.len)
     let distinct: Map<u64, bool> = Map.new()
     for i in 0u64..jobs.len {
@@ -546,11 +591,41 @@ priv fn target_cursor_hashes(
         if distinct.get_view(tag) is .Some(_) { fail zdb_core.query.executor.QueryError.InvalidQueryAst }
         distinct.insert(tag, true)
         hashes.push(tag)
+        versions.push((targets[i].engine.database_epoch(), targets[i].engine.current_security_version()))
+        order.push(i)
     }
-    if ast.page_cursor is .Some(pc) && distinct.get_view(pc.query_hash) is .None {
-        fail zdb_core.query.executor.QueryError.CursorQueryMismatch
+    // Stable across fanout and worker order. Keep the ordinary scalar
+    // version when all replicas agree, including single-target cursors.
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        if hashes[a] < hashes[b] { .Less } else if hashes[a] > hashes[b] { .Greater } else { .Equal }
     }
-    hashes
+    let roster = query_hash
+    let epochs = 0u64
+    let securities = 0u64
+    let same_epoch = true
+    let same_security = true
+    for i in order.view_of() {
+        roster = zdb_core.model.path.fnv1a64("${roster}/${hashes[i]}")
+        epochs = zdb_core.model.path.fnv1a64("${epochs}/${hashes[i]}/${versions[i].0}")
+        securities = zdb_core.model.path.fnv1a64("${securities}/${hashes[i]}/${versions[i].1}")
+        if versions[i].0 != versions[0].0 { same_epoch = false }
+        if versions[i].1 != versions[0].1 { same_security = false }
+    }
+    let epoch = if same_epoch { versions[0].0 } else { epochs }
+    let security = if same_security { versions[0].1 } else { securities }
+    let found = false
+    for i in 0u64..jobs.len {
+        // XOR with a common value preserves the distinct owner tags.
+        hashes[i] = hashes[i] ^ roster
+        if hashes[i] == 0u64 { fail zdb_core.query.executor.QueryError.InvalidQueryAst }
+        if ast.page_cursor is .Some(pc) && pc.query_hash == hashes[i] { found = true }
+    }
+    if ast.page_cursor is .Some(pc) {
+        if !found { fail zdb_core.query.executor.QueryError.CursorQueryMismatch }
+        if pc.database_epoch != epoch { fail zdb_core.query.executor.QueryError.StaleCursorEpoch }
+        if pc.security_version != security { fail zdb_core.query.executor.QueryError.StaleCursorSecurity }
+    }
+    CursorSet { hashes: move hashes, versions: move versions, epoch: epoch, security: security }
 }
 
 priv fn execute_targets_impl(
@@ -583,6 +658,7 @@ priv fn execute_targets_impl(
     }
 
     if targets.len() == 0u64 {
+        if ast.page_cursor is .Some(_) { fail zdb_core.query.executor.QueryError.CursorQueryMismatch }
         let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
             .Some(spec) => {
                 let em = try {
@@ -609,36 +685,7 @@ priv fn execute_targets_impl(
         .None => budget.max_results,
     }
 
-    // CollectionGroup RLS global feasibility check before scanning any partition
-    if ast.collection_group is .Some(cg) {
-        if auth is .Some(ctx) {
-            let feasible = targets[0].engine.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx)
-            if !feasible {
-                let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
-                    .Some(spec) => {
-                        let em = try {
-                            zdb_core.query.aggregate.build_empty_aggregate_result(spec)?
-                        } catch {
-                            e => fail zdb_core.query.executor.QueryError.AggregateFailed(e)
-                        }
-                        .Some(move em)
-                    }
-                    .None => .None,
-                }
-                return ScatterGatherOutcome.Ok(ScatterGatherResult {
-                    explain: ScatterExplainReport {
-                        kind: .ShortCircuitDenied,
-                        partitions_targeted: targets.len().to_u32(),
-                        explain_only: budget.explain_only,
-                        database_epoch: targets[0].engine.database_epoch(),
-                    },
-                    aggregate: move agg_res,
-                })
-            }
-        }
-    }
-
-    // Expand target jobs: 1 job per PartitionTarget (keeping collection_group intact so planner/executor use CG indexes!)
+    // Each engine plans the effective scope against its own policy.
     let jobs: Vec<(u64, zdb_core.model.path.Path)> = Vec.with_capacity(targets.len())
     let ti: u64 = 0u64
     while ti < targets.len() {
@@ -662,7 +709,8 @@ priv fn execute_targets_impl(
         ti = ti + 1u64
     }
 
-    let target_hashes = target_cursor_hashes(targets, jobs.view_of(), group_ids, ast, orig_qhash)?
+    let cursors = target_cursor_set(targets, jobs.view_of(), group_ids, ast, orig_qhash)?
+    let target_hashes = cursors.hashes.view_of()
     let validated_hash = if target_hashes.len() > 0u64 && ast.page_cursor is .Some(pc) { pc.query_hash } else { orig_qhash }
 
     // 1. Aggregate Scatter-Gather Path (partial group merging)
@@ -683,16 +731,16 @@ priv fn execute_targets_impl(
         let total_agg_count: u64 = 0u64
         let any_fallback = false
         let part_revs: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new()
-        let first_kind = zdb_core.query.explain.PlanKind.PrimaryScan
-        let has_first = false
+        let first_kind = zdb_core.query.explain.PlanKind.ShortCircuitDenied
+        let scanned = 0u32
 
         for job in jobs.view_of() {
             let t_idx = job.0
-            let concrete_ast = clone_query_ast_for_collection(ast, job.1, false)
+            let concrete_ast = clone_query_ast_for_collection(ast, job.1)
             let po = build_concrete_plan_for_target(
                 targets[t_idx].engine,
                 targets[t_idx].partition_id,
-                concrete_ast,
+                move concrete_ast,
                 auth,
                 budget,
                 orig_qhash,
@@ -702,10 +750,7 @@ priv fn execute_targets_impl(
                 .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
                 .Ok(p) => p,
             }
-            if !has_first {
-                first_kind = plan.kind
-                has_first = true
-            }
+            if first_kind == .ShortCircuitDenied { first_kind = plan.kind }
             let pres = try {
                 zdb_core.query.executor.Executor.execute_plan_aggregate_partials(
                     targets[t_idx].engine,
@@ -721,6 +766,7 @@ priv fn execute_targets_impl(
                 }),
                 other => fail other,
             }
+            scanned = scanned + pres.explain.partitions_scanned
             try { remaining.consume(pres.explain)? }
                 catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
             total_rec_scan = total_rec_scan + pres.explain.records_scanned
@@ -760,9 +806,9 @@ priv fn execute_targets_impl(
             count: total_agg_count,
             sync_cursor: move sc_copy,
             explain: ScatterExplainReport {
-                kind: if is_cg { .CollectionGroupScan } else { first_kind },
+                kind: if is_cg && first_kind != .ShortCircuitDenied { .CollectionGroupScan } else { first_kind },
                 partitions_targeted: targets.len().to_u32(),
-                partitions_scanned: jobs.len().to_u32(),
+                partitions_scanned: scanned,
                 records_scanned: total_rec_scan,
                 index_entries_scanned: total_idx_scan,
                 bytes_scanned: total_bytes_scan,
@@ -780,7 +826,20 @@ priv fn execute_targets_impl(
         })
     }
 
-    // 2. Non-Aggregate Scatter-Gather Path
+    let use_hybrid = ast.hybrid is .Some(_)
+    let use_vec = !use_hybrid && ast.vector is .Some(_)
+    let use_ft = !use_hybrid && !use_vec && ast.fulltext is .Some(_) && ast.order_by.len() == 0u64
+    let use_geo_near = !use_hybrid && !use_vec && !use_ft && match ast.geo {
+        .Some(g) => g.kind == .Near && ast.order_by.len() == 0u64,
+        .None => false,
+    }
+
+    // Match the executor's output shape. An absent score or distance
+    // column stays absent for every page, including authenticated hybrid.
+    let emit_ft = if use_hybrid { auth is .None && !budget.strict_rls_bm25_idf }
+        else { ast.fulltext_score && ast.fulltext is .Some(_) }
+    let emit_vec = use_vec || (ast.hybrid is .Some(h) && !h.bm25_only)
+    let emit_geo = ast.geo is .Some(g) && g.kind == .Near
     let seen_paths: Map<str, bool> = Map.new()
     let all_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
     let run_ends: Vec<u64> = Vec.new()
@@ -800,8 +859,8 @@ priv fn execute_targets_impl(
     let total_skips = 0u64
     let total_duplicates = 0u64
     let any_fallback = false
-    let first_kind = zdb_core.query.explain.PlanKind.PrimaryScan
-    let has_first = false
+    let first_kind = zdb_core.query.explain.PlanKind.ShortCircuitDenied
+    let scanned = 0u32
     let part_revs: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new()
     let all_suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new()
 
@@ -830,9 +889,15 @@ priv fn execute_targets_impl(
             let plans: Vec<(u64, zdb_core.query.planner.PhysicalPlan)> = Vec.with_capacity(width)
             for i in j_idx..(j_idx + width) {
                 let t_idx = jobs[i].0
-                let concrete_ast = clone_query_ast_for_collection(ast, jobs[i].1, false)
+                let concrete_ast = clone_query_ast_for_collection(ast, jobs[i].1)
+                if cursors.versions.len() > 0u64 && ast.page_cursor is .Some(pc) {
+                    let local = pc.clone()
+                    local.database_epoch = cursors.versions[i].0
+                    local.security_version = cursors.versions[i].1
+                    concrete_ast.page_cursor = .Some(move local)
+                }
                 let po = build_concrete_plan_for_target(
-                    targets[t_idx].engine, targets[t_idx].partition_id, concrete_ast, auth,
+                    targets[t_idx].engine, targets[t_idx].partition_id, move concrete_ast, auth,
                     budget, validated_hash, strip_on_shard,
                 )?
                 match move po {
@@ -886,11 +951,9 @@ priv fn execute_targets_impl(
         }
         let (t_idx, kind, qres) = pending.pop() catch { _ => fail zdb_core.query.executor.QueryError.CorruptData }
         j_idx = j_idx + 1u64
-        if !has_first {
-            first_kind = kind
-            has_first = true
-        }
+        if first_kind == .ShortCircuitDenied { first_kind = kind }
 
+        scanned = scanned + qres.explain.partitions_scanned
         try { remaining.consume(qres.explain)? }
             catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
         total_rec_scan = total_rec_scan + qres.explain.records_scanned
@@ -926,11 +989,18 @@ priv fn execute_targets_impl(
                 count: qres.count,
                 has_more: qres.has_more,
                 sync_cursor: move sc_copy,
-                page_cursor: move qres.page_cursor,
+                page_cursor: match move qres.page_cursor {
+                    .Some(pc) => {
+                        let next = move pc
+                        if target_hashes.len() > 0u64 { next.query_hash = target_hashes[0] }
+                        .Some(move next)
+                    },
+                    .None => .None,
+                },
                 explain: ScatterExplainReport {
-                    kind: if is_cg { .CollectionGroupScan } else { qres.explain.kind },
+                    kind: if is_cg && kind != .ShortCircuitDenied { .CollectionGroupScan } else { kind },
                     partitions_targeted: targets.len().to_u32(),
-                    partitions_scanned: if budget.explain_only { 0u32 } else { 1u32 },
+                    partitions_scanned: scanned,
                     records_scanned: total_rec_scan,
                     index_entries_scanned: total_idx_scan,
                     bytes_scanned: total_bytes_scan,
@@ -958,17 +1028,25 @@ priv fn execute_targets_impl(
             if !(seen_paths.get_view_str(rec.path.bytes) is .Some(_)) {
                 seen_paths.insert(rec.path.bytes.clone(), true)
                 all_recs.push(move rec)
-                let ft_s = if ri < qres.fulltext_scores.len() {
-                    qres.fulltext_scores[ri]
-                } else if ri < qres.sort_fulltext_scores.len() {
-                    qres.sort_fulltext_scores[ri]
-                } else {
-                    0.0
+                if emit_ft {
+                    if ri >= qres.fulltext_scores.len() { fail zdb_core.query.executor.QueryError.CorruptData }
+                    all_ft_scores.push(qres.fulltext_scores[ri])
+                } else if use_ft {
+                    if ri >= qres.sort_fulltext_scores.len() { fail zdb_core.query.executor.QueryError.CorruptData }
+                    all_ft_scores.push(qres.sort_fulltext_scores[ri])
                 }
-                all_ft_scores.push(ft_s)
-                all_geo_dists.push(if ri < qres.geo_distances_f64.len() { qres.geo_distances_f64[ri] } else { 0.0 })
-                all_vec_dists.push(if ri < qres.vector_distances.len() { qres.vector_distances[ri] } else { 0.0f32 })
-                all_hyb_scores.push(if ri < qres.hybrid_scores.len() { qres.hybrid_scores[ri] } else { 0.0 })
+                if emit_geo {
+                    if ri >= qres.geo_distances_f64.len() { fail zdb_core.query.executor.QueryError.CorruptData }
+                    all_geo_dists.push(qres.geo_distances_f64[ri])
+                }
+                if emit_vec {
+                    if ri >= qres.vector_distances.len() { fail zdb_core.query.executor.QueryError.CorruptData }
+                    all_vec_dists.push(qres.vector_distances[ri])
+                }
+                if use_hybrid {
+                    if ri >= qres.hybrid_scores.len() { fail zdb_core.query.executor.QueryError.CorruptData }
+                    all_hyb_scores.push(qres.hybrid_scores[ri])
+                }
             }
             ri = ri + 1u64
         }
@@ -982,9 +1060,9 @@ priv fn execute_targets_impl(
             count: total_count,
             sync_cursor: move sc_copy,
             explain: ScatterExplainReport {
-                kind: if is_cg { .CollectionGroupScan } else { first_kind },
+                kind: if is_cg && first_kind != .ShortCircuitDenied { .CollectionGroupScan } else { first_kind },
                 partitions_targeted: targets.len().to_u32(),
-                partitions_scanned: jobs.len().to_u32(),
+                partitions_scanned: scanned,
                 records_scanned: total_rec_scan,
                 index_entries_scanned: total_idx_scan,
                 bytes_scanned: total_bytes_scan,
@@ -999,14 +1077,6 @@ priv fn execute_targets_impl(
                 partition_revisions: move part_revs,
             },
         })
-    }
-
-    let use_hybrid = ast.hybrid is .Some(_)
-    let use_vec = !use_hybrid && ast.vector is .Some(_)
-    let use_ft = !use_hybrid && !use_vec && ast.fulltext is .Some(_) && ast.order_by.len() == 0u64
-    let use_geo_near = !use_hybrid && !use_vec && !use_ft && match ast.geo {
-        .Some(g) => g.kind == .Near && ast.order_by.len() == 0u64,
-        .None => false,
     }
 
     let ord = zdb_core.query.executor.merge_runs(run_ends.view_of(), eff_lim.to_u64() + 1u64) { cur, prev =>
@@ -1028,10 +1098,6 @@ priv fn execute_targets_impl(
     let has_more = ord.len() > eff_lim_u64 || any_shard_has_more
     let take = std.num.min(ord.len(), eff_lim_u64)
 
-    let is_geo_near = match ast.geo {
-        .Some(g) => g.kind == .Near,
-        .None => false,
-    }
     let page_recs = zdb_core.query.executor.take_records_by_order(move all_recs, ord.view_of(), 0u64, take)
     let page_ft: Vec<f64> = Vec.new()
     let page_geo: Vec<f64> = Vec.new()
@@ -1041,10 +1107,10 @@ priv fn execute_targets_impl(
     let ti2: u64 = 0u64
     while ti2 < take {
         let idx = ord[ti2]
-        if ast.fulltext_score { page_ft.push(all_ft_scores[idx]) }
+        if emit_ft { page_ft.push(all_ft_scores[idx]) }
         if use_ft { last_ft_score_val = all_ft_scores[idx] }
-        if is_geo_near { page_geo.push(all_geo_dists[idx]) }
-        if use_vec || use_hybrid { page_vec.push(all_vec_dists[idx]) }
+        if emit_geo { page_geo.push(all_geo_dists[idx]) }
+        if emit_vec { page_vec.push(all_vec_dists[idx]) }
         if use_hybrid { page_hyb.push(all_hyb_scores[idx]) }
         ti2 = ti2 + 1u64
     }
@@ -1064,9 +1130,9 @@ priv fn execute_targets_impl(
         }
         let source = zdb_core.query.executor.run_for_row(run_ends.view_of(), ord[take - 1u64])?
         .Some(zdb_core.codec.wire_codec.PageCursor {
-            database_epoch: targets[0].engine.database_epoch(),
+            database_epoch: cursors.epoch,
             query_hash: if target_hashes.len() > 0u64 { target_hashes[source] } else { orig_qhash },
-            security_version: targets[0].engine.current_security_version(),
+            security_version: cursors.security,
             snapshot_revision: part_revs[source].revision,
             last_sort_tuple: move tuple,
             last_path: last.path.clone(),
@@ -1115,9 +1181,9 @@ priv fn execute_targets_impl(
         sync_cursor: move sc_copy,
         page_cursor: move pc_out,
         explain: ScatterExplainReport {
-            kind: if is_cg { .CollectionGroupScan } else { first_kind },
+            kind: if is_cg && first_kind != .ShortCircuitDenied { .CollectionGroupScan } else { first_kind },
             partitions_targeted: targets.len().to_u32(),
-            partitions_scanned: jobs.len().to_u32(),
+            partitions_scanned: scanned,
             records_scanned: total_rec_scan,
             index_entries_scanned: total_idx_scan,
             bytes_scanned: total_bytes_scan,
@@ -1262,14 +1328,19 @@ test "scatter_gather_multi_partition_merge_sort_and_pagination" {
         let lsm_b = zdb_core.storage.lsm.LsmEngine.open("sg_b", zdb_core.storage.lsm.LsmConfig {})?
         defer lsm_b.close()
 
+        let _ = lsm_a.bump_database_epoch()?
         let b_a = zdb_core.model.path.BoundaryRegistry.init_auto()
         let b_b = zdb_core.model.path.BoundaryRegistry.init_auto()
         let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
         let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(7u64)
+        defer tracker.close()
+        let track_a: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
         let pe_a = zdb_core.partition.partition_engine.PartitionEngine.new(
             lsm_a, move b_a, zdb_core.model.schema.SchemaRegistry.new(),
-            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, track_a, zdb_core.model.record.RecordConfig {},
         )
+        match move track_a { .Some(t) => t.close(), .None => {} }
         defer pe_a.close()
         let pe_b = zdb_core.partition.partition_engine.PartitionEngine.new(
             lsm_b, move b_b, zdb_core.model.schema.SchemaRegistry.new(),
@@ -1343,10 +1414,21 @@ test "scatter_gather_multi_partition_merge_sort_and_pagination" {
         let follow = ScatterGatherExecutor.execute_targets(targets.view_of(), ast, .None, budget, .Parallel)?
         let .Ok(page) = move follow else { assert false; return }
         assert page.records.len() == 1u64 && page.records[0].payload.get_field("rank") == .Int64(30)
+        let reversed: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move reversed)
+        std.Vec.push_linear(mut reversed, targets[1].share())
+        std.Vec.push_linear(mut reversed, targets[0].share())
+        let reordered = ScatterGatherExecutor.execute_targets(reversed.view_of(), ast, .None, budget, .Sequential)?
+        let .Ok(same) = move reordered else { assert false; return }
+        assert same.records.len() == 1u64 && same.records[0].payload.get_field("rank") == .Int64(30)
         let owner = zdb_core.storage.wal.WriteBatch.new()
         zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut owner, "orgs", 10u64)
         let _ = pe_b.lsm.apply_write_batch(owner, true)?
         assert (try { ScatterGatherExecutor.execute_targets(targets.view_of(), ast, .None, budget, .Sequential)? }) is .Err(.CursorExpired)
+        let _ = tracker.bump()
+        assert (try { ScatterGatherExecutor.execute_targets(targets.view_of(), ast, .None, budget, .Sequential)? }) is .Err(.StaleCursorSecurity)
+        let _ = pe_a.lsm.bump_database_epoch()?
+        assert (try { ScatterGatherExecutor.execute_targets(reversed.view_of(), ast, .None, budget, .Parallel)? }) is .Err(.StaleCursorEpoch)
         ast.limit = .Some(1u32)
         ast.order_by[0].direction = .Desc
         assert (try { ScatterGatherExecutor.execute_targets(targets.view_of(), ast, .None, budget, .Parallel)? }) is .Err(.CursorQueryMismatch)
@@ -1435,6 +1517,84 @@ test "scatter_gather_collection_group_across_partitions" {
         assert res.records.len() == 2u64
         assert res.records[0].path.bytes == "/orgs/beta/tasks/t2"
         assert res.records[1].path.bytes == "/orgs/acme/tasks/t1"
+        let budget = zdb_core.query.budgets.QueryBudget { max_partitions: 4u32, allow_fallback_scan: true }
+        let auth: Option<zdb_core.security.jwt.AuthContext> = .Some(zdb_core.security.jwt.AuthContext {
+            uid: "member", authenticated: true, security_version: 1u64, claims: .Object(Vec.new()),
+        })
+        pe_b.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$org/tasks/$task"#, can_list: .Some("true"),
+        })?
+        let reversed: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move reversed)
+        std.Vec.push_linear(mut reversed, targets[1].share())
+        std.Vec.push_linear(mut reversed, targets[0].share())
+        for order in 0u64..2u64 {
+            let ts = if order == 0u64 { targets.view_of() } else { reversed.view_of() }
+            let mode = if order == 0u64 { ExecutionMode.Parallel } else { ExecutionMode.Sequential }
+            let ast = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.root(),
+                collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "tasks" }),
+            }
+            let page = ScatterGatherExecutor.execute_targets(ts, ast, auth, budget, mode)?
+            let .Ok(rows) = move page else { assert false; return }
+            assert rows.records.len() == 1u64 && rows.records[0].path.bytes == "/orgs/beta/tasks/t2"
+            assert rows.explain.partitions_scanned == 1u32
+            assert rows.explain.kind == .CollectionGroupScan
+            ast.count_only = true
+            let count = ScatterGatherExecutor.execute_targets(ts, ast, auth, budget, mode)?
+            let .Ok(c) = move count else { assert false; return }
+            assert c.count == 1u64 && c.explain.partitions_scanned == 1u32
+            ast.count_only = false
+            ast.aggregate = .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                aggs: [zdb_core.codec.wire_payloads.AggExpr { alias: "count", op: .Count }].to_vec(),
+            })
+            let aggregate = ScatterGatherExecutor.execute_targets(ts, ast, auth, budget, mode)?
+            let .Ok(a) = move aggregate else { assert false; return }
+            let .Some(data) = move a.aggregate else { assert false; return }
+            assert data.groups[0].agg_values[0] == .Int64(1) && a.explain.partitions_scanned == 1u32
+        }
+
+        // Explicit slices on one physical store must be disjoint and
+        // must intersect the user-supplied scope on segment boundaries.
+        let slices: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move slices)
+        for prefix in ["/orgs/bet", "/orgs/beta"] {
+            let path = zdb_core.model.path.Path.parse(prefix)?
+            let t = targets[1].share()
+            t.collection_prefix = .Some(move path)
+            std.Vec.push_linear(mut slices, move t)
+        }
+        ast_cg.order_by = Vec.new()
+        ast_cg.count_only = true
+        let joined = ScatterGatherExecutor.execute_targets(slices.view_of(), ast_cg, auth, budget, .Parallel)?
+        let .Ok(all) = move joined else { assert false; return }
+        assert all.count == 1u64
+        for path in ["/orgs/bet", "/orgs/gamma", "/orgs/beta", "/orgs"] {
+            ast_cg.collection_group = .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
+                collection_id: "tasks", scope_prefix: .Some(zdb_core.model.path.Path.parse(path)?),
+            })
+            let scoped = ScatterGatherExecutor.execute_targets(slices.view_of(), ast_cg, auth, budget, .Parallel)?
+            let .Ok(one) = move scoped else { assert false; return }
+            assert one.count == (if path == "/orgs/beta" || path == "/orgs" { 1u64 } else { 0u64 })
+        }
+        std.Vec.push_linear(mut slices, targets[1].share())
+        assert (try { ScatterGatherExecutor.execute_targets(slices.view_of(), ast_cg, auth, budget, .Sequential)? }) is .Err(.InvalidQueryAst)
+        ast_cg.count_only = false
+        let pc = zdb_core.codec.wire_codec.PageCursor {
+            database_epoch: pe_a.database_epoch(), security_version: pe_a.current_security_version(),
+            query_hash: zdb_core.query.ast.query_hash(ast_cg), snapshot_revision: 0u64,
+            last_sort_tuple: Vec.new(), last_path: zdb_core.model.path.Path.parse("/orgs/acme/tasks/t1")?,
+        }
+        ast_cg.page_cursor = .Some(pc.clone())
+        let empty = zdb_core.query.executor.Executor.execute(pe_a, ast_cg, auth, budget)?
+        let .Ok(denied) = move empty else { assert false; return }
+        assert denied.explain.kind == .ShortCircuitDenied && denied.explain.snapshot_revision == 0u64
+        pc.last_sort_tuple.push(.Int64(7))
+        ast_cg.page_cursor = .Some(pc.clone())
+        assert (try { zdb_core.query.executor.Executor.execute(pe_a, ast_cg, auth, budget)? }) is .Err(.InvalidQueryAst)
+        pc.security_version = pc.security_version + 1u64
+        ast_cg.page_cursor = .Some(move pc)
+        assert (try { zdb_core.query.executor.Executor.execute(pe_a, ast_cg, auth, budget)? }) is .Err(.StaleCursorSecurity)
     }
 }
 
@@ -1881,6 +2041,24 @@ test "scatter_gather_retarget_wildcard_parallel_and_cross_shard_ref_budget" {
                     assert next.last_sort_tuple[0] == .Float64(prev)
                 } else { assert ranked.page_cursor is .None }
                 q.page_cursor = move ranked.page_cursor
+            }
+
+            q.hybrid = .Some(zdb_core.codec.wire_payloads.HybridRrfSpec {
+                bm25_only: true, vector_weight: 0.0f32,
+            })
+            for strict in [false, true] {
+                let result = ScatterGatherExecutor.execute_targets(
+                    targets.view_of(), q, user,
+                    zdb_core.query.budgets.QueryBudget {
+                        max_partitions: 2u32, allow_fallback_scan: true, strict_rls_bm25_idf: strict,
+                    },
+                    .Parallel,
+                )?
+                let .Ok(ranked) = move result else { assert false; return }
+                assert ranked.records.len() == 1u64 && ranked.hybrid_scores.len() == 1u64
+                assert ranked.vector_distances.len() == 0u64
+                if strict || user is .Some(_) { assert ranked.fulltext_scores.len() == 0u64 }
+                else { assert ranked.fulltext_scores.len() == 1u64 && ranked.fulltext_scores[0] > 0.0 }
             }
         }
     }
