@@ -1,22 +1,22 @@
-# ZDB Production HTTPS / WSS Reverse Proxy Example (Caddy v2)
+# Hemefox Production HTTPS / WSS Reverse Proxy Example (Caddy v2)
 #
-# Terminates automatic Let's Encrypt TLS for `zdb.example.com` and proxies to a
-# local ZDB instance listening on `127.0.0.1:7654` (default single-node address).
+# Terminates automatic Let's Encrypt TLS for `hemefox.example.com` and proxies to a
+# local Hemefox instance listening on `127.0.0.1:7654` (default single-node address).
 #
 # IMPORTANT PRODUCTION REMINDERS:
-#   1. Run `zdb-server` WITHOUT `--dev` / `--allow-anonymous-dev` and configure
-#      JWT/OIDC verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`,
-#      `ZDB_JWT_ISSUER`, and `ZDB_JWT_AUDIENCE`).
+#   1. Run `hemefox` WITHOUT `--dev` / `--allow-anonymous-dev` and configure
+#      JWT/OIDC verification (`HEMEFOX_JWKS_URL` or `HEMEFOX_JWT_HS256_SECRET`,
+#      `HEMEFOX_JWT_ISSUER`, and `HEMEFOX_JWT_AUDIENCE`).
 #   2. `/metrics` is blocked externally below (`403 Forbidden`) as network-layer
-#      defense-in-depth. Both Core/single-node (when `ZDB_METRICS_REQUIRE_AUTH=true`)
+#      defense-in-depth. Both Core/single-node (when `HEMEFOX_METRICS_REQUIRE_AUTH=true`)
 #      and Gateway (whenever a JWT verifier is configured) also enforce
 #      monitoring (`role: "metrics"`) or admin JWT authentication on `/metrics`.
 #      Scrape `http://127.0.0.1:7654/metrics` directly from a local or
 #      private-network Prometheus agent.
-#   3. Replace `zdb.example.com` with your real domain before running:
+#   3. Replace `hemefox.example.com` with your real domain before running:
 #        caddy run --config /etc/caddy/Caddyfile
 
-zdb.example.com {
+hemefox.example.com {
 	# Baseline security headers for HTTPS responses
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -60,7 +60,7 @@ zdb.example.com {
 		}
 	}
 
-	# Embedded ZDB Studio UI, static assets (required for strict `script-src 'self'` CSP),
+	# Embedded Hemefox Studio UI, static assets (required for strict `script-src 'self'` CSP),
 	# and admin API endpoints (which require an admin bearer JWT).
 	# Optional: restrict `/studio` and `/admin/*` to VPN/office IPs or add Caddy
 	# `basic_auth` in internet-facing deployments.

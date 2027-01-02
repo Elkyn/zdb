@@ -1,4 +1,4 @@
-# ZDB Local Containerized Topologies (Local verification, zero cloud provisioning)
+# Hemefox Local Containerized Topologies (Local verification, zero cloud provisioning)
 #
 # Default profile (Core + Stateless Gateway + Local S3/GCS Archive Emulator):
 #   docker compose -f deploy/docker-compose.yml up --build
@@ -38,22 +38,22 @@ services:
       dockerfile: deploy/Dockerfile.core
     environment:
       PORT: "8080"
-      ZDB_MODE: core
-      ZDB_NODE_ID: "core-1"
-      ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
-      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
-      ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
-      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
-      ZDB_GC_INTERVAL_SEC: "60"
-      ZDB_GC_RETENTION_SEC: "86400"
-      ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
-      ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
-      ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
-      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
+      HEMEFOX_MODE: core
+      HEMEFOX_NODE_ID: "core-1"
+      HEMEFOX_DATA_DIR: /var/lib/zdb
+      HEMEFOX_CORE_RPC_ADDR: 0.0.0.0:9090
+      HEMEFOX_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      HEMEFOX_ARCHIVE_BUCKET: zdb-backups
+      HEMEFOX_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
+      HEMEFOX_GC_INTERVAL_SEC: "60"
+      HEMEFOX_GC_RETENTION_SEC: "86400"
+      HEMEFOX_LOG_FORMAT: json
+      HEMEFOX_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
+      HEMEFOX_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
+      HEMEFOX_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8081:8080"
     volumes:
@@ -76,18 +76,18 @@ services:
       dockerfile: deploy/Dockerfile.gateway
     environment:
       PORT: "8080"
-      ZDB_MODE: gateway
-      ZDB_NODE_ID: "gw-1"
-      ZDB_CORE_ENDPOINTS: zdb-core:9090
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
-      ZDB_LOG_FORMAT: json
-      ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
-      ZDB_WS_MAX_PENDING_BYTES: "1048576"
-      ZDB_WS_MAX_SUBS_PER_CONN: "256"
-      ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
-      ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
+      HEMEFOX_MODE: gateway
+      HEMEFOX_NODE_ID: "gw-1"
+      HEMEFOX_CORE_ENDPOINTS: zdb-core:9090
+      HEMEFOX_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      HEMEFOX_LOG_FORMAT: json
+      HEMEFOX_WS_IDLE_TIMEOUT_SEC: "3600"
+      HEMEFOX_WS_MAX_PENDING_BYTES: "1048576"
+      HEMEFOX_WS_MAX_SUBS_PER_CONN: "256"
+      HEMEFOX_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
+      HEMEFOX_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
       # Split Gateway/Core uses asymmetric ZDB_JWKS_URL (RS256/ES256/EdDSA); Gateway refuses symmetric ZDB_JWT_HS256_SECRET by default so a compromised Gateway cannot forge Core admin JWTs. Use --profile single-node for local HS256 dev.
-      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
+      HEMEFOX_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
@@ -109,19 +109,19 @@ services:
       dockerfile: deploy/Dockerfile.core
     environment:
       PORT: "8080"
-      ZDB_MODE: single-node
-      ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
-      ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
-      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
-      ZDB_GC_INTERVAL_SEC: "60"
-      ZDB_GC_RETENTION_SEC: "86400"
-      ZDB_LOG_FORMAT: json
-      ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
-      ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
-      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
+      HEMEFOX_MODE: single-node
+      HEMEFOX_DATA_DIR: /var/lib/zdb
+      HEMEFOX_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      HEMEFOX_ARCHIVE_BUCKET: zdb-backups
+      HEMEFOX_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
+      HEMEFOX_GC_INTERVAL_SEC: "60"
+      HEMEFOX_GC_RETENTION_SEC: "86400"
+      HEMEFOX_LOG_FORMAT: json
+      HEMEFOX_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
+      HEMEFOX_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
+      HEMEFOX_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8082:8080"
     volumes:
@@ -145,26 +145,26 @@ services:
       dockerfile: deploy/Dockerfile.core
     environment:
       PORT: "8080"
-      ZDB_MODE: core
-      ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
-      ZDB_RAFT_ADDR: 0.0.0.0:9100
-      ZDB_RAFT_ENABLED: "true"
-      ZDB_NODE_ID: "1"
-      ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
-      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
-      ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
-      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
-      ZDB_GC_INTERVAL_SEC: "60"
-      ZDB_GC_RETENTION_SEC: "86400"
-      ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
-      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
-      ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
-      ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
-      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
+      HEMEFOX_MODE: core
+      HEMEFOX_DATA_DIR: /var/lib/zdb
+      HEMEFOX_CORE_RPC_ADDR: 0.0.0.0:9090
+      HEMEFOX_RAFT_ADDR: 0.0.0.0:9100
+      HEMEFOX_RAFT_ENABLED: "true"
+      HEMEFOX_NODE_ID: "1"
+      HEMEFOX_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
+      HEMEFOX_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      HEMEFOX_ARCHIVE_BUCKET: zdb-backups
+      HEMEFOX_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
+      HEMEFOX_GC_INTERVAL_SEC: "60"
+      HEMEFOX_GC_RETENTION_SEC: "86400"
+      HEMEFOX_LOG_FORMAT: json
+      HEMEFOX_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      HEMEFOX_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
+      HEMEFOX_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
+      HEMEFOX_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:18081:8080"
     volumes:
@@ -188,26 +188,26 @@ services:
       dockerfile: deploy/Dockerfile.core
     environment:
       PORT: "8080"
-      ZDB_MODE: core
-      ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
-      ZDB_RAFT_ADDR: 0.0.0.0:9100
-      ZDB_RAFT_ENABLED: "true"
-      ZDB_NODE_ID: "2"
-      ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
-      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
-      ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
-      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
-      ZDB_GC_INTERVAL_SEC: "60"
-      ZDB_GC_RETENTION_SEC: "86400"
-      ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
-      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
-      ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
-      ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
-      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
+      HEMEFOX_MODE: core
+      HEMEFOX_DATA_DIR: /var/lib/zdb
+      HEMEFOX_CORE_RPC_ADDR: 0.0.0.0:9090
+      HEMEFOX_RAFT_ADDR: 0.0.0.0:9100
+      HEMEFOX_RAFT_ENABLED: "true"
+      HEMEFOX_NODE_ID: "2"
+      HEMEFOX_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
+      HEMEFOX_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      HEMEFOX_ARCHIVE_BUCKET: zdb-backups
+      HEMEFOX_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
+      HEMEFOX_GC_INTERVAL_SEC: "60"
+      HEMEFOX_GC_RETENTION_SEC: "86400"
+      HEMEFOX_LOG_FORMAT: json
+      HEMEFOX_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      HEMEFOX_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
+      HEMEFOX_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
+      HEMEFOX_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:18082:8080"
     volumes:
@@ -231,26 +231,26 @@ services:
       dockerfile: deploy/Dockerfile.core
     environment:
       PORT: "8080"
-      ZDB_MODE: core
-      ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
-      ZDB_RAFT_ADDR: 0.0.0.0:9100
-      ZDB_RAFT_ENABLED: "true"
-      ZDB_NODE_ID: "3"
-      ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
-      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
-      ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
-      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
-      ZDB_GC_INTERVAL_SEC: "60"
-      ZDB_GC_RETENTION_SEC: "86400"
-      ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
-      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
-      ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
-      ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
-      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
+      HEMEFOX_MODE: core
+      HEMEFOX_DATA_DIR: /var/lib/zdb
+      HEMEFOX_CORE_RPC_ADDR: 0.0.0.0:9090
+      HEMEFOX_RAFT_ADDR: 0.0.0.0:9100
+      HEMEFOX_RAFT_ENABLED: "true"
+      HEMEFOX_NODE_ID: "3"
+      HEMEFOX_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
+      HEMEFOX_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      HEMEFOX_ARCHIVE_BUCKET: zdb-backups
+      HEMEFOX_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
+      HEMEFOX_GC_INTERVAL_SEC: "60"
+      HEMEFOX_GC_RETENTION_SEC: "86400"
+      HEMEFOX_LOG_FORMAT: json
+      HEMEFOX_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      HEMEFOX_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
+      HEMEFOX_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
+      HEMEFOX_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
+      HEMEFOX_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:18083:8080"
     volumes:
@@ -274,19 +274,19 @@ services:
       dockerfile: deploy/Dockerfile.gateway
     environment:
       PORT: "8080"
-      ZDB_MODE: gateway
-      ZDB_NODE_ID: "gw-raft-1"
-      ZDB_CORE_ENDPOINTS: zdb-core-1:9090,zdb-core-2:9090,zdb-core-3:9090
+      HEMEFOX_MODE: gateway
+      HEMEFOX_NODE_ID: "gw-raft-1"
+      HEMEFOX_CORE_ENDPOINTS: zdb-core-1:9090,zdb-core-2:9090,zdb-core-3:9090
       # Gateway ONLY receives ZDB_GATEWAY_SECRET (never ZDB_RAFT_SECRET) and is isolated from zdb-raft-net
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
-      ZDB_LOG_FORMAT: json
-      ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
-      ZDB_WS_MAX_PENDING_BYTES: "1048576"
-      ZDB_WS_MAX_SUBS_PER_CONN: "256"
-      ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
-      ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
+      HEMEFOX_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      HEMEFOX_LOG_FORMAT: json
+      HEMEFOX_WS_IDLE_TIMEOUT_SEC: "3600"
+      HEMEFOX_WS_MAX_PENDING_BYTES: "1048576"
+      HEMEFOX_WS_MAX_SUBS_PER_CONN: "256"
+      HEMEFOX_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
+      HEMEFOX_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
       # Split Gateway/Core uses asymmetric ZDB_JWKS_URL (RS256/ES256/EdDSA); Gateway refuses symmetric ZDB_JWT_HS256_SECRET by default so a compromised Gateway cannot forge Core admin JWTs. Use --profile single-node for local HS256 dev.
-      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
+      HEMEFOX_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8088:8080"
     depends_on:

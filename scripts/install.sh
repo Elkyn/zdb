@@ -1,26 +1,26 @@
 #!/bin/sh
-# ZDB one-line installer (POSIX sh)
+# Hemefox release installer (POSIX sh)
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Elkyn/zdb/main/scripts/install.sh | sh
+#   sh scripts/install.sh   # requires a published Hemefox release
 #
 # Environment variables:
-#   ZDB_REPO         GitHub repository slug (default: Elkyn/zdb)
-#   ZDB_VERSION      Release version tag (e.g. v0.1.0) or "latest" (default: latest)
-#   ZDB_INSTALL_DIR  Destination directory for zdb-server (default: $HOME/.local/bin)
+#   HEMEFOX_REPO         GitHub repository slug (default: Elkyn/zdb)
+#   HEMEFOX_VERSION      Release version tag (e.g. v0.1.0) or "latest" (default: latest)
+#   HEMEFOX_INSTALL_DIR  Destination directory for hemefox (default: $HOME/.local/bin)
 
 set -eu
 
-ZDB_REPO="${ZDB_REPO:-Elkyn/zdb}"
-ZDB_VERSION="${ZDB_VERSION:-latest}"
-ZDB_INSTALL_DIR="${ZDB_INSTALL_DIR:-${HOME}/.local/bin}"
+HEMEFOX_REPO="${HEMEFOX_REPO:-${ZDB_REPO:-Elkyn/zdb}}"
+HEMEFOX_VERSION="${HEMEFOX_VERSION:-${ZDB_VERSION:-latest}}"
+HEMEFOX_INSTALL_DIR="${HEMEFOX_INSTALL_DIR:-${ZDB_INSTALL_DIR:-${HOME}/.local/bin}}"
 
 log() {
-    printf '[zdb-install] %s\n' "$*"
+    printf '[hemefox-install] %s\n' "$*"
 }
 
 fail() {
-    printf '[zdb-install] ERROR: %s\n' "$*" >&2
+    printf '[hemefox-install] ERROR: %s\n' "$*" >&2
     exit 1
 }
 
@@ -58,14 +58,13 @@ detect_target() {
     case "$os" in
         Linux)
             case "$arch" in
-                x86_64|amd64) printf 'x86_64-linux-musl' ;;
-                aarch64|arm64) printf 'aarch64-linux-musl' ;;
+                x86_64|amd64) printf 'x86_64-linux-gnu' ;;
+                aarch64|arm64) printf 'aarch64-linux-gnu' ;;
                 *) fail "Unsupported Linux architecture: ${arch}" ;;
             esac
             ;;
         Darwin)
             case "$arch" in
-                x86_64|amd64) printf 'x86_64-macos' ;;
                 arm64|aarch64) printf 'aarch64-macos' ;;
                 *) fail "Unsupported macOS architecture: ${arch}" ;;
             esac
@@ -80,22 +79,22 @@ main() {
     need_cmd tar || fail "tar is required to extract release archives."
 
     target="$(detect_target)"
-    asset="zdb-server-${target}.tar.gz"
+    asset="hemefox-${target}.tar.gz"
 
-    if [ "$ZDB_VERSION" = "latest" ]; then
-        base_url="https://github.com/${ZDB_REPO}/releases/latest/download"
+    if [ "$HEMEFOX_VERSION" = "latest" ]; then
+        base_url="https://github.com/${HEMEFOX_REPO}/releases/latest/download"
     else
-        case "$ZDB_VERSION" in
-            v*) tag="$ZDB_VERSION" ;;
-            *) tag="v${ZDB_VERSION}" ;;
+        case "$HEMEFOX_VERSION" in
+            v*) tag="$HEMEFOX_VERSION" ;;
+            *) tag="v${HEMEFOX_VERSION}" ;;
         esac
-        base_url="https://github.com/${ZDB_REPO}/releases/download/${tag}"
+        base_url="https://github.com/${HEMEFOX_REPO}/releases/download/${tag}"
     fi
 
     tarball_url="${base_url}/${asset}"
     checksums_url="${base_url}/SHA256SUMS.txt"
 
-    tmp_dir="$(mktemp -d 2>/dev/null || mktemp -d -t zdb-install)"
+    tmp_dir="$(mktemp -d 2>/dev/null || mktemp -d -t hemefox-install)"
     trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
     log "Detected target: ${target}"
@@ -117,27 +116,29 @@ main() {
     mkdir -p "${tmp_dir}/extract"
     tar -xzf "${tmp_dir}/${asset}" -C "${tmp_dir}/extract"
 
-    bin_src="${tmp_dir}/extract/zdb-server"
-    [ -f "$bin_src" ] || fail "Archive ${asset} did not contain zdb-server binary"
+    bin_src="${tmp_dir}/extract/hemefox"
+    [ -f "$bin_src" ] || fail "Archive ${asset} did not contain hemefox binary"
 
-    mkdir -p "$ZDB_INSTALL_DIR"
-    tmp_dest="${ZDB_INSTALL_DIR}/.zdb-server.tmp.$$"
+    "$bin_src" --verify-crc || fail "This Hemefox build cannot run on this host."
+
+    mkdir -p "$HEMEFOX_INSTALL_DIR"
+    tmp_dest="${HEMEFOX_INSTALL_DIR}/.hemefox.tmp.$$"
     cp "$bin_src" "$tmp_dest"
     chmod 0755 "$tmp_dest"
-    mv "$tmp_dest" "${ZDB_INSTALL_DIR}/zdb-server"
+    mv "$tmp_dest" "${HEMEFOX_INSTALL_DIR}/hemefox"
 
-    log "Installed zdb-server to ${ZDB_INSTALL_DIR}/zdb-server"
+    log "Installed hemefox to ${HEMEFOX_INSTALL_DIR}/hemefox"
 
     case ":${PATH}:" in
-        *":${ZDB_INSTALL_DIR}:"*)
+        *":${HEMEFOX_INSTALL_DIR}:"*)
             ;;
         *)
-            log "Add ${ZDB_INSTALL_DIR} to your PATH:"
-            printf '  export PATH="%s:$PATH"\n' "$ZDB_INSTALL_DIR"
+            log "Add ${HEMEFOX_INSTALL_DIR} to your PATH:"
+            printf '  export PATH="%s:$PATH"\n' "$HEMEFOX_INSTALL_DIR"
             ;;
     esac
 
-    log "Quickstart: zdb-server --dev"
+    log "Quickstart: hemefox --dev"
 }
 
 main "$@"

@@ -1,4 +1,4 @@
-ZDB Core ({{ .Chart.AppVersion }}) has been deployed to namespace "{{ .Release.Namespace }}".
+Hemefox Core ({{ .Chart.AppVersion }}) has been deployed to namespace "{{ .Release.Namespace }}".
 
 1. Cluster Services:
    - Core RPC (for zdb-gateway): {{ include "zdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.ports.coreRpc }}
@@ -13,7 +13,7 @@ ZDB Core ({{ .Chart.AppVersion }}) has been deployed to namespace "{{ .Release.N
 3. Security & Backup Reminders:
    - Ensure Secret "{{ .Values.secrets.existingSecret }}" exists with >=32-byte keys "{{ .Values.secrets.gatewaySecretKey }}" and "{{ .Values.secrets.raftSecretKey }}".
 {{- if .Values.metrics.requireAuth }}
-   - /metrics authentication is ENABLED (ZDB_METRICS_REQUIRE_AUTH=true); configure Prometheus with an admin/monitoring bearer token.
+   - /metrics authentication is ENABLED (HEMEFOX_METRICS_REQUIRE_AUTH=true); configure Prometheus with an admin/monitoring bearer token.
 {{- end }}
 {{- if not .Values.config.archiveEndpoint }}
    - WARNING: config.archiveEndpoint is empty. Scheduled backups stay inside the pod PVC ({{ .Values.config.dataDir }}), sharing the same failure domain as primary data. Set config.archiveEndpoint for off-cluster disaster recovery.

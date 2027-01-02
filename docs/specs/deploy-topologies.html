@@ -156,6 +156,8 @@ build/bin/hemefox --mode=core --node-id=1 --raft-enabled \
 
 <p>A gateway restart disconnects its clients. Clients must authenticate again and follow the <a href="realtime.html#subscribe-and-resume">subscription recovery procedure</a>. Use a rolling restart and leave enough connection capacity for reconnects on the remaining gateways.</p>
 
+<p>For a Kubernetes deployment, the <a href="https://github.com/Elkyn/zdb/blob/blood-port/deploy/helm/zdb/README.md" target="_blank" rel="noopener">Helm guide</a> covers the three-core StatefulSet, private services and secret references. Set the image to a build you have made available to your cluster.</p>
+
 <h3 id="rotate-internal-secrets">Rotate internal secrets</h3>
 
 <p>The gateway and Raft key files have corresponding <code>--gateway-secret-prev-file</code> and <code>--raft-secret-prev-file</code> options. During a rotation the receiver can accept either key. The sender uses its primary key.</p>

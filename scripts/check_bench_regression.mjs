@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * ZDB Performance Qualification & Regression Gate
+ * Hemefox performance Qualification & Regression Gate
  *
- * Parses structured JSON outputs from the embedded 12-workload benchmark suite and the
- * live-server E2E benchmark suite (accepting either raw `zdb-bench --json` output with
+ * Parses structured JSON outputs from the embedded 18-workload benchmark suite and the
+ * live-server E2E benchmark suite (accepting either raw `hemefox-bench --json` output with
  * `=== [E2E ]JSON SUMMARY ===` markers or pure extracted JSON files), validates every
  * metric against `bench/baselines.json`, prints a Markdown PASS/FAIL qualification table,
  * and exits with code 1 on any threshold breach or missing required measurement.
@@ -150,7 +150,7 @@ function main() {
     checks.push({ suite, label, actualStr, thresholdStr, passed, note });
   }
 
-  // 1. Validate Embedded 12-Workload Suite
+  // 1. Validate Embedded 18-workload Suite
   if (args.embedded) {
     const emb = loadBenchJson(args.embedded, "=== JSON SUMMARY ===", "=== END JSON SUMMARY ===");
     const isSmoke = args.smoke || emb.mode === "smoke";

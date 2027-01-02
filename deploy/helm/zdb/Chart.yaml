@@ -1,17 +1,18 @@
 apiVersion: v2
 name: zdb
-description: Starter Helm chart for ZDB Core StatefulSet (MVCC LSM + Raft/Multi-Raft database engine in Zig)
+description: Hemefox database cores with Raft replication and persistent volumes
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
 keywords:
-  - zdb
+  - hemefox
   - database
-  - zig
+  - blood
   - raft
   - multi-raft
   - realtime
   - local-first
-home: https://github.com/Elkyn/zdb
+home: https://github.com/Elkyn/zdb/tree/blood-port
+icon: https://raw.githubusercontent.com/Elkyn/zdb/blood-port/docs/assets/hemefox.png
 sources:
   - https://github.com/Elkyn/zdb

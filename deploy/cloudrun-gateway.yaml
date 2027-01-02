@@ -1,4 +1,4 @@
-# ZDB Stateless Gateway Knative / Cloud Run Service Manifest
+# Hemefox Stateless Gateway Knative / Cloud Run Service Manifest
 # Declarative reference manifest for Knative / Cloud Run deployment.
 apiVersion: serving.knative.dev/v1
 kind: Service
@@ -11,7 +11,7 @@ metadata:
     cloud.googleapis.com/location: europe-west1
   annotations:
     run.googleapis.com/ingress: all
-    run.googleapis.com/description: "ZDB stateless HTTP/WebSocket edge gateway"
+    run.googleapis.com/description: "Hemefox stateless HTTP/WebSocket edge gateway"
 spec:
   template:
     metadata:
@@ -23,7 +23,7 @@ spec:
         #   run.googleapis.com/vpc-access-connector: projects/<PROJECT>/locations/<REGION>/connectors/<CONNECTOR>
         # Note: Cloud Run cannot resolve Kubernetes `.svc.cluster.local` DNS by default;
         # configure Cloud DNS private forwarding / GKE private DNS peering OR point
-        # `ZDB_CORE_ENDPOINTS` at internal VPC DNS / Internal Load Balancer addresses.
+        # `HEMEFOX_CORE_ENDPOINTS` at internal VPC DNS / Internal Load Balancer addresses.
         run.googleapis.com/network-interfaces: '[{"network":"default","subnetwork":"default"}]'
         run.googleapis.com/vpc-access-egress: private-ranges-only
         autoscaling.knative.dev/minScale: "1"
@@ -35,43 +35,43 @@ spec:
       containerConcurrency: 1000
       containers:
         - name: zdb-gateway
-          image: ghcr.io/elkyn/zdb-gateway:0.1.0
+          image: ghcr.io/elkyn/hemefox-gateway:0.1.0
           ports:
             - name: http1
               containerPort: 8080
           env:
-            - name: ZDB_MODE
+            - name: HEMEFOX_MODE
               value: gateway
             # Internal Core RPC endpoints reachable over Direct VPC Egress / VPC Access Connector
             # (must match Core's `--core-rpc-listen` port and resolve via private VPC DNS or Cloud DNS peering).
             # Replace `.svc.cluster.local` with private VPC DNS records (e.g. `core-0.zdb.internal:9090,...`)
             # if Kubernetes cluster DNS is not forwarded into the Cloud Run VPC.
-            - name: ZDB_CORE_ENDPOINTS
+            - name: HEMEFOX_CORE_ENDPOINTS
               value: "zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9090,zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9090,zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9090"
-            # Role-separated >=32-byte Gateway<->Core AEAD secret (never ZDB_RAFT_SECRET)
-            - name: ZDB_GATEWAY_SECRET
+            # Role-separated >=32-byte Gateway<->Core AEAD secret (never HEMEFOX_RAFT_SECRET)
+            - name: HEMEFOX_GATEWAY_SECRET
               valueFrom:
                 secretKeyRef:
                   name: zdb-gateway-secret
                   key: gateway-secret
-            - name: ZDB_JWT_ISSUER
+            - name: HEMEFOX_JWT_ISSUER
               value: "https://auth.example.com/"
-            - name: ZDB_JWT_AUDIENCE
+            - name: HEMEFOX_JWT_AUDIENCE
               value: "zdb-api"
-            # HTTPS OIDC JWKS with 5-min TTL cache & rate-limited unknown-kid refresh (server/jwks_fetcher.zig)
-            - name: ZDB_JWKS_URL
+            # HTTPS OIDC JWKS with 5-min TTL cache & rate-limited unknown-kid refresh
+            - name: HEMEFOX_JWKS_URL
               value: "https://auth.example.com/.well-known/jwks.json"
-            - name: ZDB_LOG_FORMAT
+            - name: HEMEFOX_LOG_FORMAT
               value: "json"
-            - name: ZDB_METRICS_REQUIRE_AUTH
+            - name: HEMEFOX_METRICS_REQUIRE_AUTH
               value: "true"
-            - name: ZDB_WS_IDLE_TIMEOUT_SEC
+            - name: HEMEFOX_WS_IDLE_TIMEOUT_SEC
               value: "3600"
-            - name: ZDB_WS_MAX_PENDING_BYTES
+            - name: HEMEFOX_WS_MAX_PENDING_BYTES
               value: "1048576"
-            - name: ZDB_WS_MAX_SUBS_PER_CONN
+            - name: HEMEFOX_WS_MAX_SUBS_PER_CONN
               value: "256"
-          # Built-in health/readiness/metrics routes (/healthz, /readyz, /metrics) are served directly by zdb-server.
+          # Built-in health/readiness/metrics routes (/healthz, /readyz, /metrics) are served directly by hemefox.
           startupProbe:
             httpGet:
               path: /healthz

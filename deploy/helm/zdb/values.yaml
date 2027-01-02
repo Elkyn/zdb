@@ -1,10 +1,10 @@
-# Default values for ZDB Core StatefulSet (3-Node Raft HA).
+# Default values for Hemefox Core StatefulSet (3-Node Raft HA).
 # Mirrors deploy/k8s-core-statefulset.yaml.
 
 replicaCount: 3
 
 image:
-  repository: ghcr.io/elkyn/zdb-core
+  repository: ghcr.io/elkyn/hemefox-core
   tag: "0.1.0"
   pullPolicy: IfNotPresent
 
@@ -88,7 +88,7 @@ archive:
 # `existingSecret` (NEW in Phase 1 while primary=OLD, then OLD in Phase 2 once
 # primary=NEW; e.g., `gateway-secret-prev` / `raft-secret-prev`) and set
 # `gatewaySecretPrevKey` / `raftSecretPrevKey` to those Secret key names so pods
-# inject `ZDB_GATEWAY_SECRET_PREV` / `ZDB_RAFT_SECRET_PREV` (with `optional: true`).
+# inject `HEMEFOX_GATEWAY_SECRET_PREV` / `HEMEFOX_RAFT_SECRET_PREV` (with `optional: true`).
 # Reset both `*PrevKey` values back to `""` in Phase 4 once rotation completes.
 secrets:
   existingSecret: zdb-cluster-secret
@@ -99,7 +99,7 @@ secrets:
   jwtHs256SecretKey: jwt-hs256-secret
   # Optional Secret keys for external S3/R2/MinIO/GCS archive credentials & HMAC signing.
   # Leave empty ("") when not used; set to the key name inside `existingSecret` to inject
-  # the corresponding `ZDB_ARCHIVE_*` environment variable via `secretKeyRef`.
+  # the corresponding `HEMEFOX_ARCHIVE_*` environment variable via `secretKeyRef`.
   archiveAccessKeyIdKey: ""
   archiveSecretAccessKeyKey: ""
   archiveSessionTokenKey: ""

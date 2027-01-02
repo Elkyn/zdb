@@ -11,13 +11,13 @@ on:
           - standard
           - extended
           - quick
-      release_optimize:
-        description: "Zig optimization mode for zdb-bench and zdb-server"
+      cpu:
+        description: "Blood CPU selection"
         type: choice
-        default: "ReleaseFast"
+        default: native
         options:
-          - ReleaseFast
-          - ReleaseSafe
+          - native
+          - generic
   schedule:
     # Weekly reproducible qualification run every Monday at 04:00 UTC
     - cron: "0 4 * * 1"
@@ -36,24 +36,21 @@ jobs:
     timeout-minutes: 30
     env:
       BENCH_PROFILE: ${{ inputs.profile || 'standard' }}
-      RELEASE_OPTIMIZE: ${{ inputs.release_optimize || 'ReleaseFast' }}
+      BLOOD_CPU: ${{ inputs.cpu || 'native' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          version: "0.17.1"
-          use-cache: true
+          node-version: "24"
+      - name: Install pinned Blood compiler
+        run: scripts/setup_blood.sh "$RUNNER_TEMP"
 
       - name: Build benchmark and server binaries
-        run: |
-          zig build bench-build -Doptimize="${RELEASE_OPTIMIZE}"
-          zig build server -Doptimize="${RELEASE_OPTIMIZE}"
-          ls -lh ./zig-out/bin/zdb-bench ./zig-out/bin/zdb-server
+        run: scripts/build.sh tools
 
-      - name: Run 12-workload embedded suite, live-server E2E suite, and qualification gate
+      - name: Run 18-workload embedded suite, live-server E2E suite, and qualification gate
         run: |
           set -euo pipefail
 
@@ -68,14 +65,14 @@ jobs:
 
           {
             echo "================================================================================"
-            echo "ZDB Reproducible Performance Qualification Report"
+            echo "Hemefox Reproducible Performance Qualification Report"
             echo "================================================================================"
             echo "Date (UTC):      $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
             echo "Git SHA:         ${GITHUB_SHA:-local}"
             echo "Git Ref:         ${GITHUB_REF_NAME:-local}"
             echo "Profile:         ${BENCH_PROFILE}"
-            echo "Optimize:        ${RELEASE_OPTIMIZE}"
-            echo "Zig Version:     $(zig version)"
+            echo "Build CPU:       ${BLOOD_CPU}"
+            echo "Blood version:     $(blood --version)"
             echo "Kernel:          $(uname -srmo)"
             echo "CPU:             $(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}') ($(nproc) vCPU)"
             echo "Memory:          $(free -h | awk '/^Mem:/{print $2}')"
@@ -85,15 +82,15 @@ jobs:
 
           if [ "${BENCH_PROFILE}" = "quick" ]; then
             EMBED_ARGS=(--smoke --json)
-            E2E_ARGS=(--e2e --smoke --server-bin=./zig-out/bin/zdb-server --json)
+            E2E_ARGS=(--e2e --smoke --server-bin=./build/bin/hemefox --json)
             GATE_EXTRA_ARGS=(--smoke)
           elif [ "${BENCH_PROFILE}" = "extended" ]; then
             EMBED_ARGS=(--duration=30s --connections=100000 --records=2000 --json)
-            E2E_ARGS=(--e2e --server-bin=./zig-out/bin/zdb-server --json)
+            E2E_ARGS=(--e2e --server-bin=./build/bin/hemefox --json)
             GATE_EXTRA_ARGS=(--require-rss)
           else
             EMBED_ARGS=(--duration=5s --connections=100000 --records=2000 --json)
-            E2E_ARGS=(--e2e --server-bin=./zig-out/bin/zdb-server --json)
+            E2E_ARGS=(--e2e --server-bin=./build/bin/hemefox --json)
             GATE_EXTRA_ARGS=(--require-rss)
           fi
 
@@ -109,11 +106,14 @@ jobs:
             fi
           }
 
-          echo "Running embedded 12-workload benchmark suite: ./zig-out/bin/zdb-bench ${EMBED_ARGS[*]}"
-          run_with_rss "${EMBED_TIME}" "${EMBED_OUT}" ./zig-out/bin/zdb-bench "${EMBED_ARGS[@]}"
+          echo "Running embedded 18-workload benchmark suite: ./build/bin/hemefox-bench ${EMBED_ARGS[*]}"
+          run_with_rss "${EMBED_TIME}" "${EMBED_OUT}" ./build/bin/hemefox-bench "${EMBED_ARGS[@]}"
 
-          echo "Running live-server E2E benchmark suite (bench/e2e_server_bench.zig): ./zig-out/bin/zdb-bench ${E2E_ARGS[*]}"
-          run_with_rss "${E2E_TIME}" "${E2E_OUT}" ./zig-out/bin/zdb-bench "${E2E_ARGS[@]}"
+          echo "Running live-server E2E benchmark suite (E1-E8): ./build/bin/hemefox-bench ${E2E_ARGS[*]}"
+          run_with_rss "${E2E_TIME}" "${E2E_OUT}" ./build/bin/hemefox-bench "${E2E_ARGS[@]}"
+
+          cat "$EMBED_OUT" "$E2E_OUT" > workloads.log
+          node bench/compare/check_workloads.mjs --all workloads.log
 
           # Extract clean standalone JSON artifacts
           sed -n '/^=== JSON SUMMARY ===$/,/^=== END JSON SUMMARY ===$/p' "${EMBED_OUT}" | sed '1d;$d' > "${EMBED_JSON}"
@@ -135,18 +135,18 @@ jobs:
             "${GATE_EXTRA_ARGS[@]}" || GATE_EXIT=$?
 
           {
-            echo "## 1. Embedded 12-Workload Suite (zdb-bench ${EMBED_ARGS[*]})"
+            echo "## 1. Embedded 18-workload Suite (hemefox-bench ${EMBED_ARGS[*]})"
             echo "Resource Usage: $(cat "${EMBED_TIME}")"
             echo ""
             cat "${EMBED_OUT}"
             echo ""
-            echo "## 2. Live-Server E2E Suite (bench/e2e_server_bench.zig: zdb-bench ${E2E_ARGS[*]})"
+            echo "## 2. Live-Server E2E Suite (E1-E8: hemefox-bench ${E2E_ARGS[*]})"
             echo "Resource Usage: $(cat "${E2E_TIME}")"
             echo ""
             cat "${E2E_OUT}"
             echo ""
             echo "## 3. Memory / Peak RSS Summary"
-            echo "- Embedded 12-workload suite: $(cat "${EMBED_TIME}")"
+            echo "- Embedded 18-workload suite: $(cat "${EMBED_TIME}")"
             echo "- Live-server E2E suite:      $(cat "${E2E_TIME}")"
             echo ""
             echo "## 4. Qualification Gate Summary"
@@ -155,15 +155,15 @@ jobs:
 
           # Publish concise Markdown summary + pass/fail qualification table to GitHub Actions Step Summary
           {
-            echo "## ZDB Performance Qualification (\`${BENCH_PROFILE}\` / \`${RELEASE_OPTIMIZE}\`)"
+            echo "## Hemefox Performance Qualification (\`${BENCH_PROFILE}\` / \`${BLOOD_CPU}\`)"
             echo ""
-            echo "- **Zig**: \`$(zig version)\` | **Commit**: \`${GITHUB_SHA:-local}\` | **Host**: \`$(nproc) vCPU\`"
-            echo "- **Embedded 12-Workload Resource Usage**: \`$(cat "${EMBED_TIME}")\`"
+            echo "- **Blood**: \`$(blood --version)\` | **Commit**: \`${GITHUB_SHA:-local}\` | **Host**: \`$(nproc) vCPU\`"
+            echo "- **Embedded 18-workload Resource Usage**: \`$(cat "${EMBED_TIME}")\`"
             echo "- **Live-Server E2E Resource Usage**: \`$(cat "${E2E_TIME}")\`"
             echo ""
             cat "${GATE_MD}"
             echo ""
-            echo "### Embedded 12-Workload Table"
+            echo "### Embedded 18-workload Table"
             echo '```text'
             sed '/^=== JSON SUMMARY ===$/,$d' "${EMBED_OUT}"
             echo '```'
@@ -181,7 +181,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: zdb-benchmark-report-${{ inputs.profile || 'standard' }}-${{ inputs.release_optimize || 'ReleaseFast' }}
+          name: hemefox-benchmark-report-${{ inputs.profile || 'standard' }}-${{ inputs.cpu || 'native' }}
           path: |
             benchmark-report.txt
             embedded.json

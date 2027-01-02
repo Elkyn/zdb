@@ -70,6 +70,8 @@ build/bin/hemefox --mode=gateway --node-id=gateway-1 \
 
 A gateway restart disconnects its clients. Clients must authenticate again and follow the [subscription recovery procedure](REALTIME.md#subscribe-and-resume). Use a rolling restart and leave enough connection capacity for reconnects on the remaining gateways.
 
+For a Kubernetes deployment, the [Helm guide](../deploy/helm/zdb/README.md) covers the three-core StatefulSet, private services and secret references. Set the image to a build you have made available to your cluster.
+
 ### Rotate internal secrets
 
 The gateway and Raft key files have corresponding `--gateway-secret-prev-file` and `--raft-secret-prev-file` options. During a rotation the receiver can accept either key. The sender uses its primary key.

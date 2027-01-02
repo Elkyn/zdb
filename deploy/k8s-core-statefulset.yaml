@@ -1,4 +1,4 @@
-# ZDB Core Kubernetes StatefulSet & Services (3-Node Raft HA)
+# Hemefox Core Kubernetes StatefulSet & Services (3-Node Raft HA)
 # Declarative reference manifest for Kubernetes StatefulSet deployment.
 apiVersion: v1
 kind: Service
@@ -94,7 +94,7 @@ spec:
                 topologyKey: topology.kubernetes.io/zone
       containers:
         - name: zdb-core
-          image: ghcr.io/elkyn/zdb-core:0.1.0
+          image: ghcr.io/elkyn/hemefox-core:0.1.0
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -125,62 +125,62 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
             # Distinct per-pod identity via Downward API (`zdb-core-0` -> peer 1, `zdb-core-1` -> peer 2, `zdb-core-2` -> peer 3)
-            - name: ZDB_NODE_ID
+            - name: HEMEFOX_NODE_ID
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: ZDB_MODE
+            - name: HEMEFOX_MODE
               value: core
-            - name: ZDB_DATA_DIR
+            - name: HEMEFOX_DATA_DIR
               value: /var/lib/zdb
-            - name: ZDB_HTTP_ADDR
+            - name: HEMEFOX_HTTP_ADDR
               value: "0.0.0.0:8080"
-            - name: ZDB_CORE_RPC_ADDR
+            - name: HEMEFOX_CORE_RPC_ADDR
               value: "0.0.0.0:9090"
-            - name: ZDB_RAFT_ADDR
+            - name: HEMEFOX_RAFT_ADDR
               value: "0.0.0.0:9100"
-            - name: ZDB_BLOCK_CACHE_MB
+            - name: HEMEFOX_BLOCK_CACHE_MB
               value: "256"
-            - name: ZDB_METRICS_REQUIRE_AUTH
+            - name: HEMEFOX_METRICS_REQUIRE_AUTH
               value: "true"
-            - name: ZDB_RAFT_ENABLED
+            - name: HEMEFOX_RAFT_ENABLED
               value: "true"
-            - name: ZDB_RAFT_PEERS
+            - name: HEMEFOX_RAFT_PEERS
               value: "1=zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9100,2=zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9100,3=zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9100"
             # Scheduled full backups and MVCC/tombstone garbage collection
-            - name: ZDB_ARCHIVE_ENDPOINT
+            - name: HEMEFOX_ARCHIVE_ENDPOINT
               value: http://archive-emulator.zdb.svc.cluster.local:9000
-            - name: ZDB_ARCHIVE_BUCKET
+            - name: HEMEFOX_ARCHIVE_BUCKET
               value: zdb-backups
-            - name: ZDB_BACKUP_INTERVAL_SEC
+            - name: HEMEFOX_BACKUP_INTERVAL_SEC
               value: "3600"
-            - name: ZDB_GC_INTERVAL_SEC
+            - name: HEMEFOX_GC_INTERVAL_SEC
               value: "60"
-            - name: ZDB_GC_RETENTION_SEC
+            - name: HEMEFOX_GC_RETENTION_SEC
               value: "86400"
-            - name: ZDB_LOG_FORMAT
+            - name: HEMEFOX_LOG_FORMAT
               value: "json"
             # Core binds non-loopback interfaces and independently verifies forwarded JWTs (defense-in-depth)
-            - name: ZDB_JWT_ISSUER
+            - name: HEMEFOX_JWT_ISSUER
               value: "https://auth.example.com/"
-            - name: ZDB_JWT_AUDIENCE
+            - name: HEMEFOX_JWT_AUDIENCE
               value: "zdb-api"
-            - name: ZDB_JWKS_URL
+            - name: HEMEFOX_JWKS_URL
               value: "https://auth.example.com/.well-known/jwks.json"
             # Optional static HS256 secret (omit key in Secret when using asymmetric OIDC JWKS only)
-            - name: ZDB_JWT_HS256_SECRET
+            - name: HEMEFOX_JWT_HS256_SECRET
               valueFrom:
                 secretKeyRef:
                   name: zdb-cluster-secret
                   key: jwt-hs256-secret
                   optional: true
             # Role-separated >=32-byte AEAD secrets (Gateway<->Core vs Core<->Core Raft)
-            - name: ZDB_GATEWAY_SECRET
+            - name: HEMEFOX_GATEWAY_SECRET
               valueFrom:
                 secretKeyRef:
                   name: zdb-cluster-secret
                   key: gateway-secret
-            - name: ZDB_RAFT_SECRET
+            - name: HEMEFOX_RAFT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: zdb-cluster-secret

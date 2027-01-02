@@ -11,3 +11,12 @@ bench/
 *.log
 *.tgz
 .env*
+
+.work
+.blood
+.hemefox-bench
+build
+hemefox_data
+**/node_modules
+**/*.log
+**/.env*
