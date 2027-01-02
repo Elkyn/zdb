@@ -75,23 +75,23 @@ The [48 checkpoint captures and 336 archive polls](../bench/results/storage-main
 
 | L0 files at start | Capture median (ms) | Slowest capture (ms) |
 | ---: | ---: | ---: |
-| 0 | 15.915 | 16.877 |
-| 1 | 15.993 | 19.614 |
-| 2 | 16.311 | 17.302 |
-| 3 | 18.080 | 18.863 |
-| 4 | 19.521 | 22.509 |
-| 5 | 19.231 | 19.710 |
-| 6 | 18.582 | 20.244 |
-| 7 | 19.519 | 20.261 |
+| 0 | 14.538 | 23.510 |
+| 1 | 14.629 | 20.333 |
+| 2 | 15.116 | 21.942 |
+| 3 | 16.420 | 23.444 |
+| 4 | 17.557 | 18.729 |
+| 5 | 17.428 | 21.534 |
+| 6 | 17.559 | 24.672 |
+| 7 | 17.586 | 21.669 |
 
 Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. Elapsed times show the minimum, median and maximum of the four trial totals for time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.
 
 | Value | Upload threshold | Uploads | New bytes | Segment bytes sent | Max lag (writes) | Min / median / max (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 400.879 |
-| 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 87.728 |
-| 64 KiB | Every change | 21 | 1,377,028 | 15,147,468 | 0 | 440.215 |
-| 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 134.971 |
+| 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 352.060 / 364.807 / 375.673 |
+| 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 65.065 / 67.199 / 71.998 |
+| 64 KiB | Every change | 21 | 1,377,028 | 15,147,468 | 0 | 395.446 / 404.102 / 417.951 |
+| 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 118.386 / 125.893 / 127.481 |
 
 ### Continuous archiving
 
@@ -244,14 +244,14 @@ The [range measurements](../bench/results/range-coverage.json) time one in-memor
 
 | Ranges | Shape | Engine ns | Direct scan ns |
 | ---: | --- | ---: | ---: |
-| 8 | Disjoint | 26.4 | 24.5 |
-| 8 | Overlapping | 26.6 | 24.6 |
-| 128 | Disjoint | 55.2 | 328.2 |
-| 128 | Overlapping | 155.9 | 365.2 |
-| 2,048 | Disjoint | 115.8 | 5572.2 |
-| 2,048 | Overlapping | 1060.7 | 6632.2 |
-| 8,192 | Disjoint | 161.6 | 21517.0 |
-| 8,192 | Overlapping | 2485.3 | 25245.8 |
+| 8 | Disjoint | 26.1 | 24.2 |
+| 8 | Overlapping | 27.0 | 24.7 |
+| 128 | Disjoint | 53.6 | 328.1 |
+| 128 | Overlapping | 153.9 | 365.3 |
+| 2,048 | Disjoint | 116.8 | 5580.5 |
+| 2,048 | Overlapping | 1065.1 | 6664.4 |
+| 8,192 | Disjoint | 174.7 | 21537.1 |
+| 8,192 | Overlapping | 2520.7 | 25289.1 |
 
 Each range has a different start key and sequence. Disjoint ranges cover every other key. Overlapping ranges each cover half the key space. One third of probes use an earlier snapshot. The timed loop includes generating the key, selecting the snapshot and accumulating a checksum. Insertion, disk I/O and document lookup are excluded. The report records one construction time per fixture. The checker recomputes the sums independently.
 
@@ -315,10 +315,10 @@ The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 / max (ms) | Rotating p50 / p95 / p99 / max (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.89 / 4.21 / 4.30 | 19.88 / 21.13 / 25.98 |
-| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.02 / 8.06 / 10.99 | 24.01 / 25.99 / 29.17 |
-| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.83 / 4.69 / 5.37 | 27.92 / 33.85 / 35.31 |
-| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 6.99 / 8.01 / 8.10 | 31.82 / 33.22 / 34.00 |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.18 / 4.11 / 4.19 / 4.58 | 19.03 / 20.21 / 20.81 / 22.84 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 6.97 / 8.03 / 8.15 / 9.06 | 22.97 / 24.08 / 27.05 / 28.18 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.88 / 4.20 / 4.77 / 10.17 | 27.99 / 30.04 / 33.97 / 34.00 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.03 / 8.07 / 8.93 / 14.20 | 31.90 / 34.14 / 35.24 / 39.05 |
 
 Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
 
