@@ -193,7 +193,10 @@ pub fn WsConnHandle.send_ws_frame_direct(
         let replacement: Vec<u8> = Vec.new()
         if opcode == 2u8 {
             let hdr = try { zdb_core.codec.wire_codec.FrameHeader.decode(payload)? } catch { _ => return false }
-            let expired = c.is_auth_expired(zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64)
+            let expired = match c.get_exp_sec() {
+                .Some(exp) => zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64 >= exp,
+                .None => false,
+            }
             if hdr.msg_type == .AuthResp {
                 let installed = permit ?? { return false }
                 let request = installed.request ?? { return false }
@@ -2655,6 +2658,9 @@ priv fn run_ws_session(
             std.tasks.Task.join_ok(move writer_task)
         }
 
+        let dispatch_conn: Option<WsConnHandle> = .Some(conn.share())
+        defer { if move dispatch_conn is .Some(handle) { handle.close() } }
+
         // Read loop for incoming WS frames (RPC replies written directly under write_mu).
         // Reuse a single persistent Poll fd across all frames on this connection (zero per-frame kqueue/epoll syscalls).
         let read_poller_opt: Option<std.sys.Poller> = try {
@@ -2689,8 +2695,9 @@ priv fn run_ws_session(
             let stopped = std.sync.Shared.with(rt.stop_flag) { a => a.load(.Acquire) }
             if stopped { break }
 
-            let cur_auth_check = conn.get_auth()
-            let pre_auth = !rt.config.allow_anonymous_dev && cur_auth_check.auth is .None
+            // Incomplete frames need the input cap, not a copy of the claims.
+            let pre_auth = !rt.config.allow_anonymous_dev &&
+                std.sync.Shared.with_mutex(conn.auth_state) { st => st.auth is .None }
             if pre_auth && rt.config.ws_auth_deadline_ms > 0u64 && std.sys.Clock.now() >= auth_deadline_ns {
                 let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
                 break
@@ -2805,25 +2812,22 @@ priv fn run_ws_session(
                     let sl = buf.slice_mut(start, start + wf.payload_len)
                     zdb_server.http_codec.unmask_ws_payload_in_place(mut sl, wf.mask_key)
 
-                    // Fast path for single-frame binary/text RPCs (opcode 1 or 2, fin, not fragmented):
-                    // borrow payload slice directly from `buf` without allocating a `Vec<u8>`.
+                    // Dispatch complete binary RPCs directly from the receive buffer.
                     if wf.opcode == 2u8 && wf.fin && !frag_active {
-                        let frame_auth = cur_auth_check
-                        if frame_auth.auth is .Some(_) {
-                            if conn.get_exp_sec() is .Some(exp_s) {
-                                let p_now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
-                                if exp_s <= 0i64 || p_now_sec >= exp_s {
-                                    revoke_ws_conn_subscriptions_session(rt, conn)
-                                    frame_auth = conn.get_auth()
-                                }
+                        let frame_auth = conn.get_auth()
+                        if frame_auth.auth is .Some(auth) && auth.effective_exp_sec() is .Some(exp_s) {
+                            let p_now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
+                            if exp_s <= 0i64 || p_now_sec >= exp_s {
+                                revoke_ws_conn_subscriptions_session(rt, conn)
+                                frame_auth = conn.get_auth()
                             }
                         }
                         let permit = conn.reply_permit(buf.view_range(start, start + wf.payload_len))
                         let activating = conn.begin_reply(buf.view_range(start, start + wf.payload_len))
-                        let disp = zdb_server.wire_handlers.handle_wire_frame(
+                        let disp = zdb_server.wire_handlers.dispatch_wire_frame(
                             rt,
                             .Some(conn_id),
-                            .Some(conn.share()),
+                            dispatch_conn,
                             frame_auth.auth,
                             frame_auth.is_admin,
                             buf.view_range(start, start + wf.payload_len),
@@ -2881,10 +2885,10 @@ priv fn run_ws_session(
                             let cur_auth = conn.get_auth()
                             let permit = conn.reply_permit(frag_buf.view_of())
                             let activating = conn.begin_reply(frag_buf.view_of())
-                            let disp = zdb_server.wire_handlers.handle_wire_frame(
+                            let disp = zdb_server.wire_handlers.dispatch_wire_frame(
                                 rt,
                                 .Some(conn_id),
-                                .Some(conn.share()),
+                                dispatch_conn,
                                 cur_auth.auth,
                                 cur_auth.is_admin,
                                 frag_buf.view_of(),

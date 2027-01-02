@@ -509,7 +509,16 @@ priv fn evaluate_borrowed(
     new_record: zdb_core.model.value.Value,
     membership: Option<MembershipLookup>,
 ) -> bool {
-    let idx_opt = if op == .List {
+    // An exact match against the only policy cannot be superseded by a
+    // more specific rule. Collect its variable spans during matching.
+    // Prefix lists and competing policies keep the full precedence walk.
+    let spans: [PathVarSpan; 8] = [PathVarSpan {}; 8]
+    let captured = 0u64
+    let exact = engine.policies.len() == 1u64 &&
+        match_pattern_with_spans(engine.policies[0u64].pattern, path, mut spans, mut captured)
+    let idx_opt = if exact {
+        Option<u64>.Some(0u64)
+    } else if op == .List {
         find_policy_index_for_list(engine, path)
     } else {
         find_policy_index_for_path(engine, path)
@@ -547,8 +556,12 @@ priv fn evaluate_borrowed(
             membership,
         )
     }
-    let spans: [PathVarSpan; 8] = [PathVarSpan {}; 8]
-    if extract_path_var_spans(pol.pattern, path, mut spans) is .Some(n_spans) {
+    let count = if exact {
+        if captured <= 8u64 { Option<u64>.Some(captured) } else { Option<u64>.None }
+    } else {
+        extract_path_var_spans(pol.pattern, path, mut spans)
+    }
+    if count is .Some(n_spans) {
         return eval_bool_fast(
             rule.parsed.nodes.view_of(),
             rule.parsed.root,
@@ -1708,6 +1721,15 @@ pub fn extract_path_vars(pattern: str, path: zdb_core.model.path.Path) -> Vec<Pa
 }
 
 priv fn match_pattern_exact_fast(pattern: str, path: zdb_core.model.path.Path) -> bool {
+    let none: [PathVarSpan; 0] = []
+    let count = 0u64
+    match_pattern_with_spans(pattern, path, mut none, mut count)
+}
+
+@inline(always)
+priv fn match_pattern_with_spans(
+    pattern: str, path: zdb_core.model.path.Path, mut spans: [PathVarSpan], mut count: u64,
+) -> bool {
     let pat: [u8] = pattern
     let plen = pat.len
     if plen == 0 || pat[0] != '/' {
@@ -1747,6 +1769,15 @@ priv fn match_pattern_exact_fast(pattern: str, path: zdb_core.model.path.Path) -
 
         let p_len = p_end - p_start
         if p_len > 0 && pat[p_start] == '$' {
+            if p_len > 1u64 && spans.len > 0u64 {
+                if count < spans.len {
+                    spans[count] = PathVarSpan {
+                        name_start: p_start + 1u64, name_end: p_end,
+                        val_start: v_start, val_end: v_end,
+                    }
+                }
+                count = count + 1u64
+            }
             continue
         }
         if p_len == 1 && pat[p_start] == '*' {

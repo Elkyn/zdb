@@ -1883,6 +1883,32 @@ pub fn handle_wire_frame(
     defer {
         if move ws_conn_opt is .Some(c) { c.close() }
     }
+    dispatch_wire_frame(rt, conn_id_opt, ws_conn_opt, auth_opt, has_valid_admin_token, raw_frame)
+}
+
+// A live socket retains its handle across requests. HTTP and one-shot
+// callers transfer ownership to handle_wire_frame above.
+pub fn dispatch_wire_frame(
+    rt: zdb_server.http_ws.ServerRuntime,
+    conn_id_opt: Option<u64>,
+    ws_conn_opt: Option<zdb_server.http_ws.WsConnHandle>,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    has_valid_admin_token: bool,
+    raw_frame: [u8],
+) -> WireDispatchResult
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+        zdb_core.io.storage_io.StorageIo,
+        zdb_core.io.clock.Clock,
+    }
+{
     let hdr = try {
         zdb_core.codec.wire_codec.FrameHeader.decode(raw_frame)?
     } catch {
