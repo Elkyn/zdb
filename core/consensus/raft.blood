@@ -3784,9 +3784,10 @@ priv fn RaftNode.apply_committed_loop(
     let start = rn.applied_index
     while rn.applied_index < rn.commit_index {
         // apply_committed syncs even a partial prefix before it can be polled.
-        if group.grouped && rn.applied_index > std.num.max(start, group.synced_index) &&
-           (group.full() || rn.pe.lsm.foreground_rotation_pending()) {
-            try { rn.pe.lsm.sync_wal(rn.applied_index - std.num.max(start, group.synced_index))? }
+        let pending = rn.applied_index - std.num.max(start, group.synced_index)
+        if group.grouped && pending != 0u64 &&
+           (group.full(pending) || rn.pe.lsm.foreground_rotation_pending()) {
+            try { rn.pe.lsm.sync_wal(pending)? }
                 catch { _ => fail RaftError.StorageFailure }
             group.synced_index = rn.applied_index
             group.publish(rn.pe)
@@ -3857,8 +3858,11 @@ priv fn RaftNode.apply_committed(
         try { rn.pe.lsm.sync_wal(rn.applied_index - std.num.max(start, group.synced_index))? } catch {
             _ => {
                 rn.applied_results.clear()
-                rn.applied_index = start
-                rn.log.hard_state.raft_applied_index = start
+                // Prior barriers may already have published a durable
+                // prefix. Only the suffix since the last one is uncertain.
+                let confirmed = std.num.max(start, group.synced_index)
+                rn.applied_index = confirmed
+                rn.log.hard_state.raft_applied_index = confirmed
                 rn.pe.lsm.set_poisoned()
                 rn.apply_fault = .Some(.StorageFailure)
                 rn.step_down()
@@ -6741,8 +6745,8 @@ test "Raft applies an admin barrier before publication, reuses it for the prefix
 }
 
 test "Raft group barriers bound publication and keep listener order across dependent records" {
-    for mode in 0u64..5u64 {
-        let count = [1u64, 8u64, 64u64, 257u64, 257u64][mode]
+    for mode in 0u64..6u64 {
+        let count = [1u64, 8u64, 64u64, 257u64, 257u64, 24u64][mode]
         let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
         defer clk.close()
         let sim = zdb_core.io.sim_io.SimStorageIo.new(8944u64 + mode, zdb_core.io.sim_io.StorageFaultConfig {})
@@ -6759,59 +6763,79 @@ test "Raft group barriers bound publication and keep listener order across depen
             let sync_meta = mode != 2u64
             let storage = zdb_core.storage.lsm.LsmConfig {
                 wal_sync_durable_meta_per_commit: sync_meta,
+                max_memtable_bytes: 64u64 * 1024u64 * 1024u64,
             }
             let dir = "raft-apply-width"
             let path = zdb_core.model.path.Path.parse("/items/one")?
+            let visible = count
+            {
+                let db = zdb_core.storage.lsm.LsmEngine.open(dir, storage)?
+                defer db.close()
+                let pe = make_apply_test_engine(db)
+                defer pe.close()
+                let events = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(300u64)
+                defer std.sync.Channel.close_drain(move events) { move _ => {} }
+                pe.add_listener(events.sink())
+                let node = RaftNode.init(1u32, single, cfg.duplicate(), 9020u64, pe, .None, .None, .None)?
+                defer node.close()
+                node.log.set_hard_state(1u64, .Some(1u32))?
+                for i in 0u64..count {
+                    let value: zdb_core.model.value.Value = if mode == 5u64 {
+                        .Bytes(Vec.filled(192u64 * 1024u64, i.to_u8()))
+                    } else { .Int64(i.to_i64()) }
+                    let put = encode_command(.Mutate(MutateCmd {
+                        env: zdb_core.model.mutation.MutationEnvelope {
+                            client_id: "client", mutation_id: "change${i}", op: .Set,
+                            path: path.clone(), payload: zdb_core.model.value.build_canonical_object([
+                                zdb_core.model.value.Field { key: "n", value: move value },
+                            ])?,
+                        },
+                    }))
+                    let _ = node.log.append_entry(1u64, .Command, put.view_of())?
+                }
+                let base = db.latest_durable_seq()
+                let before = db.wal_sync_counts()
+                node.commit_index = count
+                if mode == 4u64 {
+                    // First group syncs its segment and watermark. Failure
+                    // of the remaining segment must discard the last event.
+                    sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(2u64) })
+                    assert (try { node.apply_committed()? }) is .Err(.StorageFailure)
+                    sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+                    assert db.is_poisoned() && node.poll_proposal(count, 1u64) is .OutcomeUnknown
+                    visible = 256u64
+                    assert node.applied_index == visible && node.log.applied_index() == visible
+                } else {
+                    node.apply_committed()?
+                    let after = db.wal_sync_counts()
+                    let batches = after.segments - before.segments
+                    if mode == 5u64 {
+                        // Below the count cap and the rotation threshold.
+                        // Only the retained bytes can split this group.
+                        assert batches > 1u64 && batches < count
+                    } else { assert batches == (if count > 256u64 { 2u64 } else { 1u64 }) }
+                    assert after.watermarks == before.watermarks + (if sync_meta { batches } else { 0u64 })
+                    assert node.applied_index == count && node.log.applied_index() == count
+                    assert pe.current_revision("items", .None)? == count
+                    let last = node.poll_proposal(count, 1u64)
+                    assert last is .Committed(r) && r.status == .Ok && r.revision == count
+                }
+                assert db.latest_durable_seq() == base + visible
+                for i in 0u64..visible {
+                    let rec = events.try_recv()
+                    assert rec is .Ok(ev) && ev.revision == i + 1u64 && ev.mutation_id == "change${i}"
+                }
+                assert events.try_recv() is .Err(_)
+                sim.crash()
+            }
             let db = zdb_core.storage.lsm.LsmEngine.open(dir, storage)?
             defer db.close()
+            let log = zdb_core.consensus.raft_log.RaftLog.open(db, cfg.group_id, true)?
+            defer log.close()
+            assert log.applied_index() == visible && log.last_index() == count
             let pe = make_apply_test_engine(db)
             defer pe.close()
-            let events = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(300u64)
-            defer std.sync.Channel.close_drain(move events) { move _ => {} }
-            pe.add_listener(events.sink())
-            let node = RaftNode.init(1u32, single, cfg.duplicate(), 9020u64, pe, .None, .None, .None)?
-            defer node.close()
-            node.log.set_hard_state(1u64, .Some(1u32))?
-            for i in 0u64..count {
-                let put = encode_command(.Mutate(MutateCmd {
-                    env: zdb_core.model.mutation.MutationEnvelope {
-                        client_id: "client", mutation_id: "change${i}", op: .Set,
-                        path: path.clone(), payload: zdb_core.model.value.build_canonical_object([
-                            zdb_core.model.value.Field { key: "n", value: .Int64(i.to_i64()) },
-                        ])?,
-                    },
-                }))
-                let _ = node.log.append_entry(1u64, .Command, put.view_of())?
-            }
-            let base = db.latest_durable_seq()
-            let before = db.wal_sync_counts()
-            node.commit_index = count
-            let visible = count
-            if mode == 4u64 {
-                // First group syncs its segment and watermark. Failure
-                // of the remaining segment must discard the last event.
-                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(2u64) })
-                assert (try { node.apply_committed()? }) is .Err(.StorageFailure)
-                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
-                assert db.is_poisoned() && node.poll_proposal(count, 1u64) is .OutcomeUnknown
-                visible = 256u64
-            } else {
-                node.apply_committed()?
-                let batches = if count > 256u64 { 2u64 } else { 1u64 }
-                let after = db.wal_sync_counts()
-                assert after.segments == before.segments + batches
-                assert after.watermarks == before.watermarks + (if sync_meta { batches } else { 0u64 })
-                assert node.applied_index == count && node.log.applied_index() == count
-                assert pe.current_revision("items", .None)? == count
-                let last = node.poll_proposal(count, 1u64)
-                assert last is .Committed(r) && r.status == .Ok && r.revision == count
-            }
-            assert db.latest_durable_seq() == base + visible
-            for i in 0u64..visible {
-                let rec = events.try_recv()
-                assert rec is .Ok(ev) && ev.revision == i + 1u64 && ev.mutation_id == "change${i}"
-            }
-            assert events.try_recv() is .Err(_)
+            assert pe.current_revision("items", .None)? == visible
         }
     }
 }
@@ -6892,6 +6916,124 @@ test "Raft record barriers cover the exact applied position across replay, subtr
             let tomb = db.get(key.view_of(), .None)?.get()?
             assert zdb_core.codec.storage_codec.decode_record_value_trusted("orders", path, tomb.view_of())?.deleted
         }
+    }
+}
+
+test "Raft pauses for background flush capacity, publishes durable groups and resumes in order" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(9610u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let single: [u32; 1] = [1u32]
+    provide {
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let cfg = RaftConfig { auto_compact_threshold: 0u64 }
+        let dir = "raft-imm"
+        let path = zdb_core.model.path.Path.parse("/orders/a")?
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {})?
+            defer db.close()
+            let log = zdb_core.consensus.raft_log.RaftLog.open(db, cfg.group_id, true)?
+            defer log.close()
+            log.set_hard_state(1u64, .Some(1u32))?
+            for i in 1u64..6u64 {
+                let put = encode_command(.Mutate(MutateCmd {
+                    env: zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "client", mutation_id: "update${i}", op: .Set,
+                        path: path.clone(), payload: zdb_core.model.value.build_canonical_object([
+                            zdb_core.model.value.Field { key: "n", value: .Int64(i.to_i64()) },
+                        ])?,
+                    },
+                }))
+                let _ = log.append_entry(1u64, .Command, put.view_of())?
+            }
+            db.flush()?
+        }
+        {
+            // Without a worker, one immutable and one full active table
+            // force a pause. Drain explicitly to resume deterministically.
+            let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {
+                background_compaction: true, max_memtable_bytes: 1u64, max_immutable_memtables: 1u64,
+            })?
+            defer db.close()
+            let pe = make_apply_test_engine(db)
+            defer pe.close()
+            let events = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(8u64)
+            defer std.sync.Channel.close_drain(move events) { move _ => {} }
+            pe.add_listener(events.sink())
+            let node = RaftNode.init(1u32, single, cfg.duplicate(), 9611u64, pe, .None, .None, .None)?
+            defer node.close()
+            let base = db.latest_durable_seq()
+            node.commit_index = 5u64
+            let prev = 0u64
+            for target in [2u64, 4u64, 5u64] {
+                node.retry_storage = false
+                node.apply_committed()?
+                assert node.apply_fault is .None && node.retry_storage == (target < 5u64)
+                assert node.applied_index == target && node.log.applied_index() == target
+                assert db.latest_applied_seq() == base + target && db.latest_durable_seq() == base + target
+                assert pe.current_revision("orders", .None)? == target
+                for i in prev..target {
+                    assert events.try_recv() is .Ok(ev) && ev.revision == i + 1u64
+                }
+                assert events.try_recv() is .Err(_)
+                if target < 5u64 {
+                    assert db.write_capacity_blocked()
+                    db.flush()?
+                    assert !db.write_capacity_blocked()
+                }
+                prev = target
+            }
+            sim.crash()
+        }
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {})?
+        defer db.close()
+        let log = zdb_core.consensus.raft_log.RaftLog.open(db, cfg.group_id, true)?
+        defer log.close()
+        assert log.applied_index() == 5u64 && log.last_index() == 5u64
+        let pe = make_apply_test_engine(db)
+        defer pe.close()
+        assert pe.current_revision("orders", .None)? == 5u64
+        let key = zdb_core.codec.storage_codec.encode_record_key("orders", path)
+        let raw = db.get(key.view_of(), .None)?.get()?
+        let env = zdb_core.codec.storage_codec.decode_record_value_trusted("orders", path, raw.view_of())?
+        assert env.payload is .Object(fields) && fields[0].value == .Int64(5i64)
+    }
+}
+
+test "Raft cuts a metadata-only group at 256 positions" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(9620u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let single: [u32; 1] = [1u32]
+    provide {
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let cfg = RaftConfig { auto_compact_threshold: 0u64 }
+        let dir = "raft-meta"
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {})?
+        defer db.close()
+        let pe = make_apply_test_engine(db)
+        defer pe.close()
+        let node = RaftNode.init(1u32, single, cfg.duplicate(), 9621u64, pe, .None, .None, .None)?
+        defer node.close()
+        node.log.set_hard_state(1u64, .Some(1u32))?
+        for _ in 0u64..257u64 { let _ = node.log.append_entry(1u64, .Noop, [])? }
+        let before = db.wal_sync_counts().segments
+        node.commit_index = 257u64
+        node.apply_committed()?
+        assert node.applied_index == 257u64 && node.log.applied_index() == 257u64
+        assert db.wal_sync_counts().segments == before + 2u64
     }
 }
 

@@ -1504,6 +1504,10 @@ priv fn step_group_inner(
     g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> bool needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo, RaftEngineLockHost } {
     let prev_applied = st.raft.applied_index
+    // The group mutex serializes proposals and transport. A proposal can
+    // append and sync the log or advance commit_index, but cannot apply
+    // commands. LSM admission gates the append independently. Only the
+    // step below takes the engine write gate to publish applied changes.
     if st.pending_batch.len() > 0u64 && !st.raft.pause_for_storage() && !st.raft.has_deferred_input() {
         let batch_items = std.mem.take(mut st.pending_batch)
         let cmds: Vec<zdb_core.consensus.raft.RaftCommand> = Vec.with_capacity(batch_items.len())

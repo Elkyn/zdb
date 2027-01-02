@@ -684,6 +684,7 @@ priv fn apply_batch_for_engine(
 }
 
 priv struct RecordPublication {
+    start_ns: i64,
     partition_id: str,
     revision: u64,
     updates: Vec<(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)>,
@@ -705,20 +706,22 @@ pub fn ApplyGroup.begin(sync_writes: bool, count: u64) -> ApplyGroup {
     ApplyGroup { sync_writes, grouped: sync_writes && count > 1u64 }
 }
 
-pub fn ApplyGroup.full(group: ApplyGroup) -> bool {
+pub fn ApplyGroup.full(group: ApplyGroup, unsynced_entries: u64) -> bool {
     // Finish the current command, including its entire subtree, before
-    // cutting a batch. Cap the number of retained small commands too.
-    group.pending.len() >= 256u64 || group.retained >= 4u64 * 1024u64 * 1024u64
+    // cutting a batch. Count all positions, including no-ops, replays
+    // and errors which retain no publications.
+    unsynced_entries >= 256u64 || group.retained >= 4u64 * 1024u64 * 1024u64
 }
 
 priv fn ApplyGroup.finish_record(
-    mut group: ApplyGroup, pe: PartitionEngine, pid: str, revision: u64,
+    mut group: ApplyGroup, pe: PartitionEngine, pid: str, revision: u64, start_ns: i64,
     move updates: Vec<(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)>,
     move events: Vec<zdb_core.model.mutation.ChangeEvent>,
-) needs { zdb_core.io.storage_io.StorageIo } {
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     if !group.sync_writes {
         if updates.len() > 0u64 { on_post_commit_built_in_indexes(pe, pid, revision, updates) }
         notify_listeners(pe, events.view_of())
+        record_commit_metrics(pe, start_ns)
         return
     }
     if group.grouped {
@@ -737,12 +740,12 @@ priv fn ApplyGroup.finish_record(
         }
     }
     group.pending.push(RecordPublication {
-        partition_id: pid.clone(), revision, updates: move updates, events: move events,
+        partition_id: pid.clone(), revision, start_ns, updates: move updates, events: move events,
     })
 }
 
 pub fn ApplyGroup.publish(mut group: ApplyGroup, pe: PartitionEngine)
-    needs { zdb_core.io.storage_io.StorageIo }
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
 {
     if group.pending.len() == 0u64 { return }
     let ready = std.mem.replace(mut group.pending, Vec.new())
@@ -752,6 +755,7 @@ pub fn ApplyGroup.publish(mut group: ApplyGroup, pe: PartitionEngine)
             on_post_commit_built_in_indexes(pe, item.partition_id, item.revision, item.updates)
         }
         notify_listeners(pe, item.events.view_of())
+        record_commit_metrics(pe, item.start_ns)
     }
 }
 
@@ -3984,8 +3988,7 @@ pub fn PartitionEngine.apply_mutation(
     }
 
     // Update Fulltext and Vector in-memory indexes only when active & not deferred
-    record_commit_metrics(pe, start_ns)
-    group.finish_record(pe, target_pid, rev, move live_updates, move events)
+    group.finish_record(pe, target_pid, rev, start_ns, move live_updates, move events)
 
     MutateOutcome {
         partition_id: target_pid,
@@ -4301,8 +4304,7 @@ pub fn PartitionEngine.apply_subtree_delete(
         rt.stats.deletes_total = rt.stats.deletes_total + deleted_count
     }
 
-    record_commit_metrics(pe, start_ns)
-    group.finish_record(pe, pid, rev, move deleted_paths, move events)
+    group.finish_record(pe, pid, rev, start_ns, move deleted_paths, move events)
 
     MutateOutcome {
         partition_id: pid,
