@@ -125,8 +125,39 @@ pub fn BloomFilter.add_v2_hash(mut bf: BloomFilter, pair: (u32, u32)) {
     }
 }
 
-@overflow(wrap)
+/// Keeps a borrowed key and its digest together across all candidate files.
+pub struct Probe {
+    priv key: [u8],
+    priv pair: (u32, u32),
+}
+
+pub fn Probe.new(key: [u8]) -> Probe from { key } {
+    Probe { key, pair: hash_pair_v2(key) }
+}
+
+pub fn Probe.bytes(p: Probe) -> [u8] from { p } { p.key }
+
+pub fn Probe.hash(p: Probe) -> u32 {
+    let (h, _) = p.pair
+    h
+}
+
 pub fn BloomFilter.may_contain(bf: BloomFilter, key: [u8]) -> bool {
+    bf.may_contain_probe(Probe.new(key))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn probe_bit(bits: [u64], bound: u32, hash: u32) -> u64 {
+    let pos = fast_range32(hash, bound)
+    bits[pos >> 6u64] >> (pos & 63u64)
+}
+
+// A point read computes the V2 hash pair once for the whole version
+// chain. The query key remains necessary for old V1 files.
+@overflow(wrap)
+pub fn BloomFilter.may_contain_probe(bf: BloomFilter, probe: Probe) -> bool {
+    let key = probe.key
     if bf.bit_count == 0u32 || bf.num_hashes == 0u8 {
         return false
     }
@@ -146,8 +177,23 @@ pub fn BloomFilter.may_contain(bf: BloomFilter, key: [u8]) -> bool {
             true
         }
         .V2SplitWyhashFastrange => {
-            let (h1, h2) = hash_pair_v2(key)
+            let (h1, h2) = probe.pair
             let m = bf.bit_count
+            // The default 14 bits per key uses nine hashes. Short-circuit
+            // obvious misses, then let the remaining independent loads overlap.
+            if bf.num_hashes == 9u8 {
+                let bits = bf.bits.view_of()
+                let first = probe_bit(bits, m, h1) & probe_bit(bits, m, h1 + h2)
+                if (first & 1u64) == 0u64 { return false }
+                let rest = probe_bit(bits, m, h1 + 2u32 * h2) &
+                    probe_bit(bits, m, h1 + 3u32 * h2) &
+                    probe_bit(bits, m, h1 + 4u32 * h2) &
+                    probe_bit(bits, m, h1 + 5u32 * h2) &
+                    probe_bit(bits, m, h1 + 6u32 * h2) &
+                    probe_bit(bits, m, h1 + 7u32 * h2) &
+                    probe_bit(bits, m, h1 + 8u32 * h2)
+                return (rest & 1u64) != 0u64
+            }
             let acc = h1
             let i: u8 = 0u8
             while i < bf.num_hashes {
@@ -493,4 +539,29 @@ test "Bloom staged 64-bit hash pairs match direct insertion and preserve every k
     }
     assert direct == staged
     for i in 0..1024u64 { assert staged.may_contain("org/$i/books") }
+}
+
+@overflow(wrap)
+priv fn reference_v2_lookup(bf: BloomFilter, key: [u8]) -> bool {
+    let (acc, delta) = hash_pair_v2(key)
+    for _ in 0u64..bf.num_hashes.to_u64() {
+        let pos = fast_range32(acc, bf.bit_count)
+        if (bf.bits[pos >> 6u64] & (1u64 << (pos & 63u64))) == 0u64 { return false }
+        acc = acc + delta
+    }
+    true
+}
+
+test "BloomFilter borrowed probes match scalar checks for every V2 hash count" {
+    for n in 1u64..31u64 {
+        let bf = BloomFilter.init(257u64, 14u8)
+        bf.num_hashes = n.to_u8()
+        for j in 0u64..257u64 { bf.add("item-$j") }
+        for j in 0u64..1500u64 {
+            let key = "item-$j"
+            let probe = Probe.new(key)
+            assert bf.may_contain_probe(probe) == reference_v2_lookup(bf, key)
+            if j < 257u64 { assert bf.may_contain_probe(probe) }
+        }
+    }
 }

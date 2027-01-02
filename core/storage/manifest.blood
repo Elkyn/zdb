@@ -39,12 +39,12 @@ pub fn SstableMeta.overlaps_range(
         return false
     }
     if !unbounded_end {
-        if std.bytes.cmp(m.min_key.view_of(), end_key) == .Greater {
+        if zdb_core.storage.key_order.compare(m.min_key.view_of(), end_key) == .Greater {
             return false
         }
     }
     if !m.has_unbounded_range_del && start_key.len() > 0 {
-        if std.bytes.cmp(m.max_key.view_of(), start_key) == .Less {
+        if zdb_core.storage.key_order.compare(m.max_key.view_of(), start_key) == .Less {
             return false
         }
     }
@@ -259,9 +259,9 @@ pub fn Manifest.decode_bytes(mut m: Manifest, buf: [u8]) fails { ManifestError }
         let n = m.levels[level.to_u64()].len()
         if level > 0u8 && n > 0u64 {
             let prev = m.levels[level.to_u64()][n - 1u64]
-            if std.bytes.cmp(prev.min_key.view_of(), mk.view_of()) == .Greater ||
+            if zdb_core.storage.key_order.compare(prev.min_key.view_of(), mk.view_of()) == .Greater ||
                (!unbounded && (prev.has_unbounded_range_del ||
-                std.bytes.cmp(prev.max_key.view_of(), xk.view_of()) == .Greater)) {
+                zdb_core.storage.key_order.compare(prev.max_key.view_of(), xk.view_of()) == .Greater)) {
                 fail ManifestError.CorruptManifest
             }
         }

@@ -246,11 +246,11 @@ pub fn SstableBuilder.close(move b: SstableBuilder) needs { zdb_core.io.storage_
 }
 
 priv fn update_bounds(mut b: SstableBuilder, key: [u8]) {
-    if !b.has_bounds || std.bytes.cmp(key, b.min_key.view_of()) == .Less {
+    if !b.has_bounds || zdb_core.storage.key_order.compare(key, b.min_key.view_of()) == .Less {
         b.min_key.clear()
         b.min_key.push_bytes(key)
     }
-    if !b.has_bounds || std.bytes.cmp(key, b.max_key.view_of()) == .Greater {
+    if !b.has_bounds || zdb_core.storage.key_order.compare(key, b.max_key.view_of()) == .Greater {
         b.max_key.clear()
         b.max_key.push_bytes(key)
     }
@@ -714,7 +714,7 @@ pub fn find_restart_offset(
             fail SstableError.CorruptSstable
         }
         let mid_key = peek_entry_key(block_bytes[0..data_end], entry_off)?
-        if std.bytes.cmp(mid_key, target_key) == .Less {
+        if zdb_core.storage.key_order.compare(mid_key, target_key) == .Less {
             lo = mid + 1
         } else {
             hi = mid
@@ -952,7 +952,7 @@ priv fn read_range_tombstones(
         if sk_len + ek_len > r.remaining() || seq < min_seq || seq > max_seq { fail SstableError.CorruptSstable }
         let sk = r.key(sk_len)?
         let ek = r.key(ek_len)?
-        if ek.len() != 0u64 && std.bytes.cmp(sk.view_of(), ek.view_of()) != .Less { fail SstableError.CorruptSstable }
+        if ek.len() != 0u64 && zdb_core.storage.key_order.compare(sk.view_of(), ek.view_of()) != .Less { fail SstableError.CorruptSstable }
         out.push(zdb_core.storage.memtable.RangeTombstone { start_key: move sk, end_key: move ek, seq })
     }
     if r.remaining() != 0u64 { fail SstableError.CorruptSstable }
@@ -1049,7 +1049,7 @@ pub fn SstableReader.open_with_cache(
         for i in 0..blocks.len() {
             let blk = blocks[i]
             if blk.offset != end || blk.size < 9u32 || blk.size.to_u64() > idx_off - end ||
-               (i > 0u64 && std.bytes.cmp(blocks[i - 1u64].last_key.view_of(), blk.last_key.view_of()) == .Greater) {
+               (i > 0u64 && zdb_core.storage.key_order.compare(blocks[i - 1u64].last_key.view_of(), blk.last_key.view_of()) == .Greater) {
                 fail SstableError.CorruptSstable
             }
             end = end + blk.size.to_u64()
@@ -1206,7 +1206,7 @@ pub fn SstableReader.compare_last_block_key(r: SstableReader, target_key: [u8]) 
         if s.blocks.len() == 0 {
             return .Less
         }
-        std.bytes.cmp(s.blocks[s.blocks.len() - 1].last_key.view_of(), target_key)
+        zdb_core.storage.key_order.compare(s.blocks[s.blocks.len() - 1].last_key.view_of(), target_key)
     }
 }
 
@@ -1237,7 +1237,7 @@ priv fn check_table_bounds(
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
     let lower = m.min_key.view_of()
     let upper = m.max_key.view_of()
-    if std.bytes.cmp(lower, upper) == .Greater { return false }
+    if zdb_core.storage.key_order.compare(lower, upper) == .Greater { return false }
     let seen_min = false
     let seen_max = false
     let unbounded = false
@@ -1257,8 +1257,8 @@ priv fn check_table_bounds(
             let stop = data_block_payload_end(final_data, s.has_restarts)?
             if !terminal_key_matches(final_data[0..stop], max_key)? { return false }
         }
-        if std.bytes.cmp(min_key, head.last_key.view_of()) == .Greater ||
-           std.bytes.cmp(min_key, lower) == .Less || std.bytes.cmp(max_key, upper) == .Greater { return false }
+        if zdb_core.storage.key_order.compare(min_key, head.last_key.view_of()) == .Greater ||
+           zdb_core.storage.key_order.compare(min_key, lower) == .Less || zdb_core.storage.key_order.compare(max_key, upper) == .Greater { return false }
         seen_min = std.bytes.eq(min_key, lower)
         seen_max = std.bytes.eq(max_key, upper)
     }
@@ -1266,7 +1266,7 @@ priv fn check_table_bounds(
         let lo = rt.start_key.view_of()
         let hi = if rt.end_key.len() == 0u64 { rt.start_key.view_of() } else { rt.end_key.view_of() }
         if rt.end_key.len() == 0u64 { unbounded = true }
-        if std.bytes.cmp(lo, lower) == .Less || std.bytes.cmp(hi, upper) == .Greater { return false }
+        if zdb_core.storage.key_order.compare(lo, lower) == .Less || zdb_core.storage.key_order.compare(hi, upper) == .Greater { return false }
         if std.bytes.eq(lo, lower) { seen_min = true }
         if std.bytes.eq(hi, upper) { seen_max = true }
     }
@@ -1326,7 +1326,7 @@ priv fn find_block_index_inner(s: SstableReaderInner, target_key: [u8]) -> u64 {
     let hi: u64 = s.blocks.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if std.bytes.cmp(s.blocks[mid].last_key.view_of(), target_key) == .Less {
+        if zdb_core.storage.key_order.compare(s.blocks[mid].last_key.view_of(), target_key) == .Less {
             lo = mid + 1
         } else {
             hi = mid
@@ -1449,6 +1449,65 @@ priv fn BlockSlice.with_bytes<R: ?Discard>(
     }
 }
 
+priv fn BlockSlice.with_point_bytes<R: ?Discard>(
+    bs: BlockSlice, f: ([u8], [u16]) -> R from { f },
+) -> R {
+    match bs {
+        .Pinned(p) => p.with_point_bytes(f),
+        .Owned(buf, start, end) => f(buf.view_of()[start..end], []),
+    }
+}
+
+// A first-hit directory inside a verified block, bounded to one u16 per
+// 32 data bytes. A hash collision keeps the earlier offset, including the
+// newest version when a key repeats. Only an exact key can use a hint.
+pub fn build_point_offsets(block: [u8]) -> Vec<u16> {
+    if block.len < 512u64 || block.len > 65535u64 {
+        return Vec.new()
+    }
+    let end = data_block_payload_end(block, true) catch { _ => return Vec.new() }
+    let data = block[0..end]
+    let count = end >> 5u64
+    if count < 8u64 { return Vec.new() }
+    let offsets = Vec.filled(count, std.u16.MAX)
+    let pos = 0u64
+    let restart = 0u64
+    let entries = 0u64
+    let restarts = (block.len - end - 4u64) >> 2u64
+    while pos < end {
+        if entries % restart_interval == 0u64 {
+            if restart >= restarts || std.bytes.load_u32_le(block, end + restart * 4u64).to_u64() != pos {
+                return Vec.new()
+            }
+            restart = restart + 1u64
+        }
+        let dec = decode_entry_slice(data, pos) catch { _ => return Vec.new() }
+        let (hash, _) = zdb_core.storage.bloom.hash_pair_v2(data[dec.key_start..dec.key_end])
+        let index = (hash.to_u64() * count) >> 32u64
+        if offsets[index] == std.u16.MAX { offsets[index] = pos.to_u16() }
+        pos = dec.next_pos
+        entries = entries + 1u64
+    }
+    if restart != restarts { return Vec.new() }
+    offsets
+}
+
+priv fn point_search_bounds(
+    block: [u8], offsets: [u16], has_restarts: bool, probe: zdb_core.storage.bloom.Probe,
+) -> RestartSearchBounds fails { SstableError } {
+    if offsets.len != 0u64 && has_restarts {
+        let pos = offsets[(probe.hash().to_u64() * offsets.len) >> 32u64].to_u64()
+        if pos < block.len {
+            let end = data_block_payload_end(block, true)?
+            let key = peek_entry_key(block[0..end], pos)?
+            if std.bytes.eq(key, probe.bytes()) {
+                return RestartSearchBounds { start_pos: pos, data_end: end }
+            }
+        }
+    }
+    find_restart_offset(block, has_restarts, probe.bytes())?
+}
+
 priv fn get_data_block_slice_ext(
     r: SstableReader,
     bidx: u64,
@@ -1468,12 +1527,8 @@ priv fn get_data_block_slice_ext(
         if !fill_cache {
             return BlockSlice.Owned(move decoded.buf, decoded.slice_start, decoded.slice_end)
         }
-        let pinned = cache.put_owned_slice_and_pin(
-            file_id,
-            blk_offset,
-            move decoded.buf,
-            decoded.slice_start,
-            decoded.slice_end,
+        let pinned = cache.put_data_block_and_pin(
+            file_id, blk_offset, move decoded.buf, decoded.slice_start, decoded.slice_end, has_restarts,
         )
         return BlockSlice.Pinned(move pinned)
     }
@@ -1486,12 +1541,8 @@ priv fn get_data_block_slice_ext(
         if !fill_cache {
             return BlockSlice.Owned(move decoded.buf, decoded.slice_start, decoded.slice_end)
         }
-        let pinned = cache.put_owned_slice_and_pin(
-            file_id,
-            blk_offset,
-            move decoded.buf,
-            decoded.slice_start,
-            decoded.slice_end,
+        let pinned = cache.put_data_block_and_pin(
+            file_id, blk_offset, move decoded.buf, decoded.slice_start, decoded.slice_end, has_restarts,
         )
         return BlockSlice.Pinned(move pinned)
     }
@@ -1585,7 +1636,7 @@ priv fn get_inner_ext(
                     let dec = decode_entry_slice(data, pos)?
                     pos = dec.next_pos
                     let ekey = data[dec.key_start..dec.key_end]
-                    let ord = std.bytes.cmp(ekey, user_key)
+                    let ord = zdb_core.storage.key_order.compare(ekey, user_key)
                     if ord == .Less {
                         continue
                     }
@@ -1638,7 +1689,7 @@ pub fn SstableReader.get_with_callback(
     snap_seq: u64,
     on_found: ([u8]) -> () from { on_found },
 ) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
-    get_with_callback_ext(r, user_key, snap_seq, .None, on_found)?
+    get_with_callback_ext(r, zdb_core.storage.bloom.Probe.new(user_key), snap_seq, .None, on_found)?
 }
 
 pub fn SstableReader.get_with_callback_and_cache(
@@ -1648,26 +1699,37 @@ pub fn SstableReader.get_with_callback_and_cache(
     cache: zdb_core.storage.block_cache.BlockCache,
     on_found: ([u8]) -> () from { on_found },
 ) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
-    get_with_callback_ext(r, user_key, snap_seq, .Some(cache), on_found)?
+    get_with_callback_ext(r, zdb_core.storage.bloom.Probe.new(user_key), snap_seq, .Some(cache), on_found)?
+}
+
+pub fn SstableReader.get_with_probe(
+    r: SstableReader,
+    probe: zdb_core.storage.bloom.Probe,
+    snap_seq: u64,
+    cache: zdb_core.storage.block_cache.BlockCache,
+    on_found: ([u8]) -> () from { on_found },
+) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    get_with_callback_ext(r, probe, snap_seq, .Some(cache), on_found)?
 }
 
 priv fn get_with_callback_ext(
     r: SstableReader,
-    user_key: [u8],
+    probe: zdb_core.storage.bloom.Probe,
     snap_seq: u64,
     ext_cache: Option<view zdb_core.storage.block_cache.BlockCache>,
     on_found: ([u8]) -> () from { on_found },
 ) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
-    let rt_seq = r.max_covering_range_tombstone(user_key, snap_seq)
-    let (should_skip, start_blk, num_blocks, has_restarts): (bool, u64, u64, bool) =
+    let user_key = probe.bytes()
+    let (rt_seq, start_blk, num_blocks, has_restarts): (Option<u64>, u64, u64, bool) =
         std.sync.Shared.with(r.inner) { s =>
-            if !s.bloom.may_contain(user_key) || s.blocks.len() == 0 {
-                (true, 0u64, s.blocks.len(), s.has_restarts)
-            } else {
-                (false, find_block_index_inner(s, user_key), s.blocks.len(), s.has_restarts)
-            }
+            let rt = s.range_tombstones.covering(user_key, snap_seq)
+            let n = s.blocks.len()
+            let first = if n > 0u64 && s.bloom.may_contain_probe(probe) {
+                find_block_index_inner(s, user_key)
+            } else { n }
+            (rt, first, n, s.has_restarts)
         }
-    if should_skip {
+    if start_blk >= num_blocks {
         if rt_seq is .Some(_) {
             return .Tombstone
         }
@@ -1677,16 +1739,16 @@ priv fn get_with_callback_ext(
     let bidx = start_blk
     while bidx < num_blocks {
         let bs = get_data_block_slice_ext(r, bidx, true, ext_cache)?
-        let block_out: Result<Option<SstGetCallbackOutcome>, SstableError> = BlockSlice.with_bytes(bs) { decomp =>
+        let block_out: Result<Option<SstGetCallbackOutcome>, SstableError> = BlockSlice.with_point_bytes(bs) { decomp, offsets =>
             try {
-                let bounds = find_restart_offset(decomp, has_restarts, user_key)?
+                let bounds = point_search_bounds(decomp, offsets, has_restarts, probe)?
                 let data = decomp[0..bounds.data_end]
                 let pos = bounds.start_pos
                 while pos < data.len() {
                     let dec = decode_entry_slice(data, pos)?
                     pos = dec.next_pos
                     let ekey = data[dec.key_start..dec.key_end]
-                    let ord = std.bytes.cmp(ekey, user_key)
+                    let ord = zdb_core.storage.key_order.compare(ekey, user_key)
                     if ord == .Less {
                         continue
                     }
@@ -1853,7 +1915,7 @@ pub fn SstableIterator.seek(
                 let saved = p
                 let dec = decode_entry_slice(data, p)?
                 p = dec.next_pos
-                if std.bytes.cmp(data[dec.key_start..dec.key_end], target_key) != .Less {
+                if zdb_core.storage.key_order.compare(data[dec.key_start..dec.key_end], target_key) != .Less {
                     return Result.Ok(RestartSearchBounds {
                         start_pos: saved,
                         data_end: bounds.data_end,
@@ -2299,5 +2361,84 @@ test "SstableBuilder removes the unpublished table after a directory barrier fai
             assert !b.finished
         }
         assert zdb_core.io.storage_io.StorageIo.list_dir("sst")?.len() == 0u64
+    }
+}
+
+test "SstableReader cached offsets match ordered reads for collisions, old snapshots, range deletes and evictions" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(279u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+        {
+            let b = SstableBuilder.init("sst/versions.sst", SstableConfig { block_bytes: 4096 })?
+            defer b.close()
+            for i in 0u64..180u64 {
+                let k = "key-${1000u64 + i}"
+                if i % 5u64 == 0u64 {
+                    b.add_entry_slices(k, 90u64, .Tombstone, [])?
+                } else {
+                    b.add_entry_slices(k, 90u64, .Put, "new-$i")?
+                }
+                b.add_entry_slices(k, 15u64, .Put, "old-$i")?
+            }
+            b.add_range_tombstone_slices("key-1070", "key-1099", 70u64)
+            let _ = b.finish()?
+        }
+        let cache = zdb_core.storage.block_cache.BlockCache.with_shards(8192u64, 1u64)
+        defer cache.close()
+        let plain = SstableReader.open("sst/versions.sst")?
+        defer plain.close()
+        let r = SstableReader.open_with_cache("sst/versions.sst", 102u64, .Some(cache.share()))?
+        defer r.close()
+        for snap in [0u64, 14u64, 15u64, 69u64, 70u64, 89u64, 90u64, std.u64.MAX] {
+            for j in 0u64..187u64 {
+                let i = (j * 71u64) % 187u64
+                let key = "key-${1000u64 + i}"
+                let expected = plain.get(key, snap)?
+                let got: Vec<u8> = Vec.new()
+                let actual = r.get_with_callback(key, snap) { bytes => got.push_bytes(bytes) }?
+                match expected {
+                    .NotFound => assert actual == .NotFound && got.is_empty(),
+                    .Deleted(_) => assert actual == .Tombstone && got.is_empty(),
+                    .Found { value, seq: _ } => {
+                        assert actual == .Found
+                        assert std.bytes.eq(got.view_of(), value.view_of())
+                    }
+                }
+                assert cache.stats().current_bytes <= 8192u64
+            }
+        }
+        assert cache.stats().evictions > 0u64
+        let h = match r.find_block_handle_for_key("key-1000") {
+            .Some(hit) => move hit,
+            .None => { assert false; return },
+        }
+        // A hot protected entry can evict a newly admitted probationary
+        // block. Start from an empty shard for the pin lifetime assertions.
+        cache.invalidate_file(r.cache_file_id())
+        let _ = r.get("key-1000", 90u64)?
+        let hit = cache.get_pinned(r.cache_file_id(), h.offset)
+        if move hit is .Some(pin) {
+            defer pin.release()
+            let (len, count) = pin.with_point_bytes { bytes, offsets => (bytes.len, offsets.len) }
+            assert count > 0u64 && count <= len / 32u64
+            assert cache.stats().current_bytes >= len + count * 2u64
+            cache.invalidate_file(102u64)
+            assert cache.stats().current_bytes == 0u64
+            assert pin.with_point_bytes { bytes, offsets => bytes.len == len && offsets.len == count }
+        } else { assert false }
+    }
+}
+
+test "SstableReader malformed block directory inputs never produce an offset" {
+    for n in [0u64, 511u64, 512u64, 4096u64, 65535u64, 65536u64] {
+        let v = Vec.filled(n, 0u8)
+        assert build_point_offsets(v.view_of()).is_empty()
+        if n >= 512u64 {
+            v[n - 4u64] = 1u8
+            v[0u64] = 255u8
+            v[1u64] = 255u8
+            assert build_point_offsets(v.view_of()).is_empty()
+        }
     }
 }

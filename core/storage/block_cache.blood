@@ -28,6 +28,9 @@ priv enum Segment {
 
 priv struct CachedBuffer {
     data: Vec<u8>,
+    // Optional offsets into this same verified block. They share its pin,
+    // eviction lifetime and shard budget, and never contain keys or values.
+    point_offsets: Vec<u16>,
     slice_start: u64,
     slice_end: u64,
 }
@@ -42,6 +45,7 @@ pub fn PinnedBlock.from_owned(move data: Vec<u8>, slice_start: u64, slice_end: u
     PinnedBlock {
         buf: std.sync.Shared.new(CachedBuffer {
             data: move data,
+            point_offsets: Vec.new(),
             slice_start: slice_start,
             slice_end: slice_end,
         }),
@@ -68,6 +72,14 @@ pub fn PinnedBlock.len(p: PinnedBlock) -> u64 {
 pub fn PinnedBlock.with_bytes<R: ?Discard>(p: PinnedBlock, f: ([u8]) -> R from { f }) -> R {
     std.sync.Shared.with(p.buf) { cb =>
         f(cb.data.view_of()[cb.slice_start..cb.slice_end])
+    }
+}
+
+pub fn PinnedBlock.with_point_bytes<R: ?Discard>(
+    p: PinnedBlock, f: ([u8], [u16]) -> R from { f },
+) -> R {
+    std.sync.Shared.with(p.buf) { cb =>
+        f(cb.data.view_of()[cb.slice_start..cb.slice_end], cb.point_offsets.view_of())
     }
 }
 
@@ -479,6 +491,20 @@ pub fn BlockCache.put_owned_slice_and_pin(
     slice_start: u64,
     slice_end: u64,
 ) -> PinnedBlock {
+    bc.put_data_block_and_pin(file_id, block_offset, move owned_buf, slice_start, slice_end, false)
+}
+
+/// Compute offsets here, after the cacheability check. No caller can
+/// supply an offset for a different block or a later version of a key.
+pub fn BlockCache.put_data_block_and_pin(
+    bc: BlockCache,
+    file_id: u64,
+    block_offset: u64,
+    move owned_buf: Vec<u8>,
+    slice_start: u64,
+    slice_end: u64,
+    has_restarts: bool,
+) -> PinnedBlock {
     assert slice_start <= slice_end && slice_end <= owned_buf.len()
     let key = BlockKey { file_id: file_id, block_offset: block_offset }
     let buf_len = owned_buf.len()
@@ -491,8 +517,18 @@ pub fn BlockCache.put_owned_slice_and_pin(
         return PinnedBlock.from_owned(move owned_buf, slice_start, slice_end)
     }
 
+    let offsets: Vec<u16> = if has_restarts && ((slice_end - slice_start) >> 4u64) <= budget - buf_len {
+        zdb_core.storage.sstable.build_point_offsets(owned_buf.view_of()[slice_start..slice_end])
+    } else { Vec.new() }
+    let index_bytes = offsets.cap() * 2u64
+    if index_bytes > budget - buf_len {
+        offsets = Vec.new()
+    } else {
+        buf_len = buf_len + index_bytes
+    }
     let candidate = std.sync.Shared.new(CachedBuffer {
         data: move owned_buf,
+        point_offsets: move offsets,
         slice_start: slice_start,
         slice_end: slice_end,
     })
@@ -575,6 +611,7 @@ pub fn BlockCache.put(bc: BlockCache, file_id: u64, block_offset: u64, data: [u8
     dup.push_bytes(data)
     let new_shared = std.sync.Shared.new(CachedBuffer {
         data: move dup,
+        point_offsets: Vec.new(),
         slice_start: 0,
         slice_end: len,
     })

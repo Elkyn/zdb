@@ -281,6 +281,8 @@ A manifest change publishes a new `SstView` under the engine state lock. The vie
 
 The block cache stores verified table blocks. Each shard owns its byte allowance and two recency lists. A first access admits a block to the probationary list. A hit promotes it when the protected list can hold it. A pinned block survives eviction until the consumer releases it. The byte limit applies to cache residency. It does not bound bytes still pinned by concurrent readers.
 
+Point reads compute a Bloom probe once per key and reuse it across candidate files. A cached block with restart points can carry a small directory of two-byte offsets. The directory shares the block’s eviction and pin lifetime, and its allocation counts against the shard limit. A lookup checks the complete key before taking an offset. A collision falls back to the ordered restart search. Both paths evaluate the snapshot sequence and covering range deletions.
+
 Secondary scans can pin the primary sources for their partition once per scan. A `PointReadView` retains at most 256 files and 1 MiB of key bounds, including the requested range. If the view would exceed that limit, the executor performs individual LSM lookups at the same snapshot. Both paths check point and range tombstones. Neither stores document results for future queries.
 
 An embedded `get_pinned_with_callback` callback can hold both the engine state lock and a MemTable lock. Consume the borrowed bytes promptly. Do not block or reenter the engine from that callback.

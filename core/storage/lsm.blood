@@ -2927,7 +2927,7 @@ priv fn meta_max_less_than(meta: zdb_core.storage.manifest.SstableMeta, key: [u8
     if meta.has_unbounded_range_del {
         return false
     }
-    std.bytes.cmp(meta.max_key.view_of(), key) == .Less
+    zdb_core.storage.key_order.compare(meta.max_key.view_of(), key) == .Less
 }
 
 priv fn lower_bound_level(items: [zdb_core.storage.manifest.SstableMeta], target_key: [u8]) -> u64 {
@@ -3012,7 +3012,7 @@ pub fn LsmEngine.pin_points(
                 let idx = if li == 0u64 { level.len - 1u64 - cursor } else { cursor }
                 cursor = cursor + 1u64
                 let meta = level[idx]
-                if li != 0u64 && high.len > 0u64 && std.bytes.cmp(meta.min_key.view_of(), high) != .Less { break }
+                if li != 0u64 && high.len > 0u64 && zdb_core.storage.key_order.compare(meta.min_key.view_of(), high) != .Less { break }
                 if meta.min_seq > at || !overlaps_scan(meta, low, high) { continue }
                 bytes = bytes.saturating_add(meta.min_key.len()).saturating_add(meta.max_key.len())
                 if files.len() >= 256u64 || bytes > 1048576u64 {
@@ -3052,8 +3052,8 @@ pub fn PointReadView.get_pinned_with_callback(
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
     if atomic_load_bool(v.poisoned) { fail LsmError.EnginePoisoned }
     if v.read_scope is .Some(permit) && !permit.permitted() { fail LsmError.Sstable(.VisibilityExpired) }
-    if std.bytes.cmp(key, v.low.view_of()) == .Less ||
-        (v.high.len() > 0u64 && std.bytes.cmp(key, v.high.view_of()) != .Less) {
+    if zdb_core.storage.key_order.compare(key, v.low.view_of()) == .Less ||
+        (v.high.len() > 0u64 && zdb_core.storage.key_order.compare(key, v.high.view_of()) != .Less) {
         fail LsmError.OutsideSnapshot
     }
     for m in std.Vec.view_linear(v.mems) {
@@ -3067,6 +3067,8 @@ pub fn PointReadView.get_pinned_with_callback(
         }
     }
     let files = std.Vec.view_linear(v.files)
+    if files.len() == 0u64 { return false }
+    let probe = zdb_core.storage.bloom.Probe.new(key)
     let bounds = v.bounds.view_of()
     let start: u64 = 0
     for li in 0u64..v.level_ends.len() {
@@ -3076,9 +3078,12 @@ pub fn PointReadView.get_pinned_with_callback(
         if li > 0u64 && end - start > 1u64 { i = i + lower_bound_level(bounds[start..end], key) }
         while i < end {
             let meta = bounds[i]
-            if li > 0u64 && std.bytes.cmp(meta.min_key.view_of(), key) == .Greater { break }
-            if meta.overlaps_range(key, key, false) {
-                let out = files[i].get_with_callback_and_cache(key, v.seq, v.cache, on_found) catch {
+            // pin_points already removed empty and out-of-snapshot tables.
+            // Level zero can overlap. The higher levels are in key order.
+            if zdb_core.storage.key_order.compare(meta.min_key.view_of(), key) == .Greater {
+                if li > 0u64 { break }
+            } else if !meta_max_less_than(meta, key) {
+                let out = files[i].get_with_probe(probe, v.seq, v.cache, on_found) catch {
                     e => fail wrap_sst(e) }
                 match out {
                     .Found => return true,
@@ -3223,7 +3228,7 @@ pub fn LsmEngine.get_pinned_with_callback(
                                     let idx = lower_bound_level(st.manifest.levels[li].view_of(), key)
                                     while idx < st.manifest.levels[li].len() {
                                         let meta = st.manifest.levels[li][idx]
-                                        if meta.min_key.len() > 0 && std.bytes.cmp(meta.min_key.view_of(), key) == .Greater {
+                                        if meta.min_key.len() > 0 && zdb_core.storage.key_order.compare(meta.min_key.view_of(), key) == .Greater {
                                             break
                                         }
                                         if meta.overlaps_range(key, key, false) {
@@ -3273,13 +3278,14 @@ pub fn LsmEngine.get_pinned_with_callback(
             out is .Found
         },
         .SearchSsts(snap, candidates) => {
+            let probe = zdb_core.storage.bloom.Probe.new(key)
             let hit = false
             let decided = false
             let search_err: Option<LsmError> = .None
             std.Vec.drain_with(move candidates) { move r =>
                 if !decided && search_err is .None {
                     let g_res: Result<zdb_core.storage.sstable.SstGetCallbackOutcome, zdb_core.storage.sstable.SstableError> = try {
-                        Result.Ok(r.get_with_callback_and_cache(key, snap, eng.block_cache, on_found)?)
+                        Result.Ok(r.get_with_probe(probe, snap, eng.block_cache, on_found)?)
                     } catch {
                         se => Result.Err(se)
                     }
@@ -3390,7 +3396,7 @@ pub fn LsmEngine.prefetch_keys(
                         let level_hit = false
                         while idx < st.manifest.levels[li].len() && out.len() < max_reqs {
                             let meta = st.manifest.levels[li][idx]
-                            if meta.min_key.len() > 0 && std.bytes.cmp(meta.min_key.view_of(), k) == .Greater {
+                            if meta.min_key.len() > 0 && zdb_core.storage.key_order.compare(meta.min_key.view_of(), k) == .Greater {
                                 break
                             }
                             if !meta.overlaps_range(k, k, false) {
@@ -3507,9 +3513,9 @@ pub fn LsmEngine.iterator(
                         while rti < rv.len() {
                             if rv[rti].seq <= s {
                                 let ok_start = rv[rti].end_key.len() == 0 || start_key.len() == 0 ||
-                                    std.bytes.cmp(start_key, rv[rti].end_key.view_of()) == .Less
+                                    zdb_core.storage.key_order.compare(start_key, rv[rti].end_key.view_of()) == .Less
                                 let ok_end = end_key.len() == 0 ||
-                                    std.bytes.cmp(rv[rti].start_key.view_of(), end_key) == .Less
+                                    zdb_core.storage.key_order.compare(rv[rti].start_key.view_of(), end_key) == .Less
                                 if ok_start && ok_end {
                                     rts.push(clone_rt(rv[rti]))
                                 }
@@ -3557,7 +3563,7 @@ pub fn LsmEngine.iterator(
                     while idx < st.manifest.levels[li].len() {
                         let meta = st.manifest.levels[li][idx]
                         if end_key.len() > 0 && meta.min_key.len() > 0 &&
-                            std.bytes.cmp(meta.min_key.view_of(), end_key) == .Greater
+                            zdb_core.storage.key_order.compare(meta.min_key.view_of(), end_key) == .Greater
                         {
                             break
                         }

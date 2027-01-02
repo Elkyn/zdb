@@ -42,13 +42,13 @@ pub struct RangeTombstone {
 }
 
 pub fn RangeTombstone.covers(rt: RangeTombstone, user_key: [u8]) -> bool {
-    if std.bytes.cmp(user_key, rt.start_key.view_of()) == .Less {
+    if zdb_core.storage.key_order.compare(user_key, rt.start_key.view_of()) == .Less {
         return false
     }
     if rt.end_key.len() == 0 {
         return true
     }
-    std.bytes.cmp(user_key, rt.end_key.view_of()) == .Less
+    zdb_core.storage.key_order.compare(user_key, rt.end_key.view_of()) == .Less
 }
 
 pub fn compare_internal_keys(
@@ -59,7 +59,7 @@ pub fn compare_internal_keys(
     b_seq: u64,
     b_kind: ValueKind,
 ) -> std.Ordering {
-    let k_ord = std.bytes.cmp(a_key, b_key)
+    let k_ord = zdb_core.storage.key_order.compare(a_key, b_key)
     if k_ord != .Equal {
         return k_ord
     }
@@ -198,7 +198,7 @@ priv fn node_value(m: MemTable, idx: u64) -> [u8] from { m } {
 
 @inline(always)
 priv fn before(m: MemTable, idx: u64, key: [u8], seq: u64) -> bool {
-    match std.bytes.cmp(node_key(m, idx), key) {
+    match zdb_core.storage.key_order.compare(node_key(m, idx), key) {
         .Less => true,
         .Greater => false,
         .Equal => std.bytes.load_u64_le(m.arena.view_of(), idx) > seq,
@@ -296,7 +296,7 @@ pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value
 
 pub fn MemTable.add_range_tombstone(mut m: MemTable, start_key: [u8], end_key: [u8], seq: u64) {
     assert !m.frozen
-    if end_key.len() > 0 && std.bytes.cmp(start_key, end_key) != .Less {
+    if end_key.len() > 0 && zdb_core.storage.key_order.compare(start_key, end_key) != .Less {
         return
     }
     let sk: Vec<u8> = Vec.with_capacity(start_key.len())
@@ -454,7 +454,7 @@ pub fn MemTableIterator.next_visible(
         remaining = remaining - 1u64
         let idx = it.current
         let key = node_key(m, idx)
-        if end_key.len > 0u64 && std.bytes.cmp(key, end_key) != .Less {
+        if end_key.len > 0u64 && zdb_core.storage.key_order.compare(key, end_key) != .Less {
             return it.next(m)
         }
         let n = read_node(m, idx)

@@ -1,0 +1,62 @@
+namespace zdb_core.storage.key_order
+
+// Big-endian unsigned comparison decides the order of the first differing
+// byte without finding its position. A partial final word overlaps an
+// already equal prefix. Every load stays inside both keys.
+@inline(always)
+pub fn compare(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min(a.len, b.len)
+    if n >= 8u64 {
+        let last = n - 8u64
+        let off = 0u64
+        while true {
+            let x = std.bytes.load_u64_be(a, off)
+            let y = std.bytes.load_u64_be(b, off)
+            if x != y { return if x < y { .Less } else { .Greater } }
+            if off == last { break }
+            off = std.num.min(last, off + 8u64)
+        }
+    } else if n >= 4u64 {
+        let x = std.bytes.load_u32_be(a, 0u64)
+        let y = std.bytes.load_u32_be(b, 0u64)
+        if x != y { return if x < y { .Less } else { .Greater } }
+        if n != 4u64 {
+            let tail_a = std.bytes.load_u32_be(a, n - 4u64)
+            let tail_b = std.bytes.load_u32_be(b, n - 4u64)
+            if tail_a != tail_b { return if tail_a < tail_b { .Less } else { .Greater } }
+        }
+    } else {
+        for off in 0u64..n {
+            if a[off] != b[off] { return if a[off] < b[off] { .Less } else { .Greater } }
+        }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+test "key order agrees with unsigned byte order at every word boundary and differing position" {
+    for bias in 0u64..8u64 {
+        let a = Vec.filled(144u64, 0u8)
+        let b = Vec.filled(144u64, 0u8)
+        for i in 0u64..132u64 {
+            let byte = ((i * 147u64 + bias * 41u64) % 256u64).to_u8()
+            a[bias + i] = byte
+            b[7u64 - bias + i] = byte
+        }
+        for n in 0u64..130u64 {
+            let start = 7u64 - bias
+            let left = a.view_of()[bias..bias + n]
+            assert compare(left, b.view_of()[start..start + n]) == .Equal
+            assert compare(left, b.view_of()[start..start + n + 1u64]) == .Less
+            for diff in 0u64..n {
+                let h = start + diff
+                b[h] = b[h] ^ 0x80u8
+                {
+                    let right = b.view_of()[start..start + n]
+                    assert compare(left, right) == std.bytes.cmp(left, right)
+                    assert compare(right, left) == std.bytes.cmp(right, left)
+                }
+                b[h] = b[h] ^ 0x80u8
+            }
+        }
+    }
+}

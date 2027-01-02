@@ -223,7 +223,7 @@ priv fn live_mem_refill(mut lm: LiveMemSource, initial_start_key: Option<[u8]>, 
             while out.len() < cap {
                 let .Some(entry) = it.next_visible(mem, snap_seq, end_key, mut remaining) else { break }
                 copied = copied + entry.key.len() + entry.value.len()
-                let past = end_key.len > 0u64 && std.bytes.cmp(entry.key.view_of(), end_key) != .Less
+                let past = end_key.len > 0u64 && zdb_core.storage.key_order.compare(entry.key.view_of(), end_key) != .Less
                 out.push(move entry)
                 if past || copied >= 131_072u64 { break }
             }
@@ -807,7 +807,7 @@ pub enum CursorRangeError {
 priv fn check_upper_bound(it: SnapshotIterator, end_key: [u8]) fails { CursorRangeError } {
     if it.read_scope is .Some(permit) && !permit.permitted() { fail CursorRangeError.VisibilityExpired }
     if it.upper_bound.len() != 0u64 && (end_key.len == 0u64 ||
-        std.bytes.cmp(end_key, it.upper_bound.view_of()) == .Greater) {
+        zdb_core.storage.key_order.compare(end_key, it.upper_bound.view_of()) == .Greater) {
         fail CursorRangeError.OutsideSnapshot
     }
 }
@@ -853,14 +853,14 @@ pub fn SnapshotIterator.reseek(
     end_key: [u8],
 ) needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError, CursorRangeError } {
     check_upper_bound(it, end_key)?
-    if std.bytes.cmp(start_key, it.lower_bound.view_of()) == .Less ||
-       (it.upper_bound.len() > 0u64 && std.bytes.cmp(start_key, it.upper_bound.view_of()) == .Greater) {
+    if zdb_core.storage.key_order.compare(start_key, it.lower_bound.view_of()) == .Less ||
+       (it.upper_bound.len() > 0u64 && zdb_core.storage.key_order.compare(start_key, it.upper_bound.view_of()) == .Greater) {
         fail CursorRangeError.OutsideSnapshot
     }
     let start = start_key.to_vec()
     let end = end_key.to_vec()
-    let forward = !it.failed && std.bytes.cmp(start_key, it.start_key.view_of()) != .Less &&
-        (!it.has_last_key || std.bytes.cmp(start_key, it.last_user_key.view_of()) == .Greater)
+    let forward = !it.failed && zdb_core.storage.key_order.compare(start_key, it.start_key.view_of()) != .Less &&
+        (!it.has_last_key || zdb_core.storage.key_order.compare(start_key, it.last_user_key.view_of()) == .Greater)
     it.failed = true
     let pending = it.pending
     it.pending = .None
@@ -871,7 +871,7 @@ pub fn SnapshotIterator.reseek(
     for idx in 0..it.sources.len() {
         if forward && pending != .Some(idx) {
             if it.sources[idx].current is .Some(cur) {
-                if std.bytes.cmp(cur.key.view_of(), start_key) != .Less { continue }
+                if zdb_core.storage.key_order.compare(cur.key.view_of(), start_key) != .Less { continue }
             } else { continue }
         }
         let slot = it.sources[idx].slot_idx
@@ -908,7 +908,7 @@ priv fn position_next(
         let .Some(entry) = it.sources[idx].current else {
             fail zdb_core.storage.sstable.SstableError.CorruptSstable
         }
-        if it.end_key.len() > 0u64 && std.bytes.cmp(entry.key.view_of(), it.end_key.view_of()) != .Less { return .None }
+        if it.end_key.len() > 0u64 && zdb_core.storage.key_order.compare(entry.key.view_of(), it.end_key.view_of()) != .Less { return .None }
         it.pending = .Some(idx)
         if entry.seq > it.snapshot_seq { continue }
         if it.has_last_key && std.bytes.eq(entry.key.view_of(), it.last_user_key.view_of()) { continue }

@@ -289,13 +289,13 @@ priv struct RangeBounds {
 }
 
 priv fn update_combined_range(m: zdb_core.storage.manifest.SstableMeta, mut r: RangeBounds) {
-    if !r.has_bounds || std.bytes.cmp(m.min_key.view_of(), r.min_k.view_of()) == .Less {
+    if !r.has_bounds || zdb_core.storage.key_order.compare(m.min_key.view_of(), r.min_k.view_of()) == .Less {
         r.min_k = clone_bytes(m.min_key.view_of())
     }
     r.has_bounds = true
     if m.has_unbounded_range_del {
         r.unbounded = true
-    } else if m.max_key.len() > 0 && (r.max_k.len() == 0 || std.bytes.cmp(m.max_key.view_of(), r.max_k.view_of()) == .Greater) {
+    } else if m.max_key.len() > 0 && (r.max_k.len() == 0 || zdb_core.storage.key_order.compare(m.max_key.view_of(), r.max_k.view_of()) == .Greater) {
         r.max_k = clone_bytes(m.max_key.view_of())
     }
 }
@@ -639,7 +639,7 @@ pub fn plan_compaction(
 priv fn sort_level_by_min_key(mut level: Vec<zdb_core.storage.manifest.SstableMeta>) {
     for i in 1..level.len() {
         let j = i
-        while j > 0u64 && std.bytes.cmp(level[j].min_key.view_of(), level[j - 1u64].min_key.view_of()) == .Less {
+        while j > 0u64 && zdb_core.storage.key_order.compare(level[j].min_key.view_of(), level[j - 1u64].min_key.view_of()) == .Less {
             std.Vec.swap(mut level, j, j - 1u64)
             j = j - 1u64
         }
@@ -665,17 +665,17 @@ priv fn finalize_stream_builder(
     while rti < surviving_rts.len() {
         let eff_start: [u8] = surviving_rts[rti].start_key.view_of()
         if !is_first_chunk && first_key.len() > 0 {
-            if std.bytes.cmp(eff_start, first_key) == .Less {
+            if zdb_core.storage.key_order.compare(eff_start, first_key) == .Less {
                 eff_start = first_key
             }
         }
         let eff_end: [u8] = surviving_rts[rti].end_key.view_of()
         if next_chunk_first_key is .Some(nk) {
-            if eff_end.len() == 0 || std.bytes.cmp(eff_end, nk) == .Greater {
+            if eff_end.len() == 0 || zdb_core.storage.key_order.compare(eff_end, nk) == .Greater {
                 eff_end = nk
             }
         }
-        if eff_end.len() > 0 && std.bytes.cmp(eff_start, eff_end) != .Less {
+        if eff_end.len() > 0 && zdb_core.storage.key_order.compare(eff_start, eff_end) != .Less {
             rti = rti + 1
             continue
         }
