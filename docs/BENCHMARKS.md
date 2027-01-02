@@ -170,6 +170,60 @@ node bench/compare/run_paired.mjs --verify-tables bench/results/paired.json --hi
 node bench/compare/run_delivery.mjs --verify-tables bench/results/delivery.json --historical
 ```
 
+## Local database comparisons
+
+One Node.js process tests one engine at a time. Each engine occupies each of six positions once. Adjacent Hemefox and Zig runs alternate order. Every run starts with a fresh database and uses 10,000 documents. Setup time is excluded. The driver checks the selected index, warms the connections with 200 point reads and 30 queries, then measures reads, queries and inserts. Each query returns the 20 highest scores for open documents in the requested score interval. The client checks all 20 documents and their order. It reads back every measured insert.
+
+Columns marked 1 and 16 give the number of active clients. Each waits for one reply before sending the next request. Both database servers use the same Hemefox TypeScript SDK over loopback WebSockets with anonymous development access. PostgreSQL and Redis use loopback TCP. SQLite runs one worker and connection per client. RocksDB runs asynchronous sessions inside the Node.js process. These are application rates. Transport costs and the work that each database does for a commit differ.
+
+Hemefox and Zig request `F_FULLFSYNC` with the WAL watermark in the batch. PostgreSQL runs with `fsync=on`, `synchronous_commit=on` and `wal_sync_method=fsync_writethrough`. Redis uses AOF with `appendfsync always` and indexes every status in a sorted set. SQLite uses WAL, `synchronous=FULL` and `fullfsync=ON`. RocksDB writes primary and secondary keys in one `WriteBatch` with `sync=true`. The driver records the requested sync settings. It cannot independently confirm the physical flush of every engine.
+
+Fan-out uses 100 sequential changes to one document with 16 subscribers. The timer starts before the write. The next write waits for its acknowledgment and one decoded copy at each subscriber. Hemefox and Zig deliver document deltas. PostgreSQL sends the updated document in a transactional notification. Redis publishes it in the transaction that updates the value and its index. Redis subscribers can receive the event before the writer sees its acknowledgment. Dashes indicate engines without a subscription adapter.
+
+For [installation and individual commands](../bench/compare/README.md), see the driver guide. Run the recorded schedule with the following commands.
+
+```sh
+node bench/compare/build_release.mjs
+node bench/compare/build_reference.mjs
+npm ci --ignore-scripts --prefix bench/compare
+node bench/compare/run_engine_set.mjs > build/engines.json
+node bench/compare/run_engine_set.mjs --verify build/engines.json
+node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json --historical
+```
+
+### Local results
+
+Hemefox `ccf3d3593dbe` and Zig `8d57d98` ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. [All samples](../bench/results/engines.json) include durations, counts, driver versions and sync settings.
+
+Median operations per second across six runs. Fan-out counts deliveries per second.
+
+| Engine | Get 1 | Get 16 | Top 20 1 | Top 20 16 | Insert 1 | Insert 16 | Fan-out |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hemefox | 19,784.1 | 133,880.6 | 16,720.7 | 47,058.1 | 278.3 | 3,256.4 | 3,988.2 |
+| Zig 8d57d98 | 20,119.6 | 133,294.9 | 14,248.1 | 45,185.9 | 288.4 | 2,063.6 | 3,982.7 |
+| PostgreSQL | 20,730.4 | 106,162.5 | 10,927.7 | 49,851.3 | 277 | 2,145.8 | 3,998 |
+| Redis | 26,221.9 | 152,966.3 | 13,627 | 41,348.7 | 274.2 | 2,114.5 | 4,003.7 |
+| SQLite | 67,386.4 | 193,936.8 | 28,521.5 | 93,514.4 | 243 | 234.8 | — |
+| RocksDB | 78,426.8 | 185,692.3 | 10,006.4 | 20,050.4 | 269.5 | 697.9 | — |
+
+Median of six per-run p99 latencies in milliseconds.
+
+| Engine | Get 1 | Get 16 | Top 20 1 | Top 20 16 | Insert 1 | Insert 16 | Fan-out |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hemefox | 0.114 | 0.281 | 0.084 | 1.041 | 4.259 | 7.72 | 4.419 |
+| Zig 8d57d98 | 0.112 | 0.281 | 0.093 | 0.933 | 4.171 | 8.522 | 4.592 |
+| PostgreSQL | 0.085 | 0.478 | 0.131 | 1.577 | 4.236 | 11.013 | 4.356 |
+| Redis | 0.074 | 0.201 | 0.091 | 1.326 | 4.225 | 9.578 | 4.398 |
+| SQLite | 0.04 | 0.156 | 0.057 | 0.301 | 5.976 | 1,542.488 | — |
+| RocksDB | 0.026 | 0.179 | 0.353 | 1.812 | 4.219 | 31.469 | — |
+
+Each of the two runs uses 100,000 documents, 16 clients and a 32 MiB block cache. Point reads and top-20 queries use separate server restarts. The OS page cache can stay warm. Disk usage includes WAL files, indexes and metadata. Each value is the mean of the two observations.
+
+| Engine | Disk MiB | Point reads/s | Point p99 ms | Top 20/s | Top 20 p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hemefox | 673.4 | 99,846.6 | 0.313 | 25,083.9 | 1.61 |
+| Zig 8d57d98 | 454.3 | 94,736.6 | 0.518 | 23,290.7 | 3.703 |
+
 ## Reproduce a recorded build
 
 From a clean checkout, run `node bench/compare/build_release.mjs`. It archives the current commit, builds both release executables in a fresh directory and puts them in `build/bin`. Keep `measured-build.json` beside them. Build output goes under `build/`, which Git ignores. Redirect new measurements there too.

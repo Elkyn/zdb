@@ -1,0 +1,5483 @@
+{
+  "source": {
+    "commit": "ccf3d3593dbe91c6645f70beadb547c0d76d4aa5",
+    "dirty": false,
+    "inputs_sha256": "828463fddf05d57f5b333543271f9ef6f661d0e934d804dbc658534df8a3989a"
+  },
+  "binary_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+  "build": {
+    "format": 2,
+    "source": {
+      "commit": "ccf3d3593dbe91c6645f70beadb547c0d76d4aa5",
+      "dirty": false,
+      "inputs_sha256": "828463fddf05d57f5b333543271f9ef6f661d0e934d804dbc658534df8a3989a"
+    },
+    "tree": "ed6b588288ba8f072a2022d0f65b215c612b95a3",
+    "archive_sha256": "f875151504cc6d8bd85dca4c3e126d39933fa96f732b56ec14fefa3b94219774",
+    "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
+    "platform": "darwin",
+    "arch": "arm64",
+    "command": "bash scripts/build.sh tools",
+    "blood_cpu": null,
+    "started": "2027-01-02T11:09:04.316Z",
+    "completed": "2027-01-02T11:09:10.705Z",
+    "log": [
+      "Building for Darwin arm64, CPU default, CRC provider arm_crc",
+      "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
+      "ok: built zdb_bench.arm_crc.main -> build/bin/hemefox-bench",
+      "hemefox --verify-crc",
+      "CRC-32C, WAL and SST format verification passed",
+      "hemefox-bench --verify-crc",
+      "CRC-32C, WAL and SST format verification passed"
+    ],
+    "binaries": {
+      "hemefox": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+      "hemefox-bench": "8ee2aa0a0eb9cdb64a122ac92a9f060f2d4ee6cb1f6c8608efb810201756ac7d"
+    },
+    "checks": {
+      "hemefox": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      },
+      "hemefox-bench": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "8ee2aa0a0eb9cdb64a122ac92a9f060f2d4ee6cb1f6c8608efb810201756ac7d",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      }
+    }
+  },
+  "reference": {
+    "commit": "8d57d98003d3258ef5b1e3b6be8667a2cbb7325b",
+    "tree": "63f65b1681c57c309f599158c1b2d77065138b10",
+    "compiler": "0.17.1",
+    "commands": [
+      [
+        "build",
+        "bench-build",
+        "server",
+        "-Doptimize=ReleaseFast"
+      ],
+      [
+        "build",
+        "bench-build",
+        "-Doptimize=ReleaseFast"
+      ]
+    ],
+    "original_sha256": "4032d1b2d1fb44b6684ca0bb000581ef901a51ee61013b4a7830548f6cc0bc78",
+    "delivery_sha256": "236f4ec6305039f35036e34c32879f31e0c9709ecb750c527c2b3925c1379642",
+    "patch_sha256": "5a598eaae5ea6f31867b67981c76f1a8c08ff781bc01d1624be0bd3b5f1ae96b",
+    "archive_sha256": "a017533e89c0c04d9d656f6608635423601deacb22d6200b090edf52b6257470",
+    "started": "2027-01-02T10:14:22.549Z",
+    "completed": "2027-01-02T10:16:43.626Z",
+    "os": "darwin",
+    "arch": "arm64",
+    "binaries": {
+      "zdb-server": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+      "zdb-bench": "6fc81c74da0790c23e3a46036076f1f561d23f2aa971ffe3212b924befad4862",
+      "zdb-delivery": "d24bc5970d59cff5090cc464a20691eba28d1c47904f330a54e1fa65ae7995f5"
+    }
+  },
+  "format": 1,
+  "started": "2027-01-02T11:09:10.868Z",
+  "completed": "2027-01-02T11:16:20.659Z",
+  "drivers": {
+    "ioredis": "6.2.0",
+    "pg": "8.23.1",
+    "rocksdb-native": "3.21.2"
+  },
+  "binaries": {
+    "hemefox": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+    "zig": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732"
+  },
+  "samples": [
+    {
+      "trial": 0,
+      "engine": "hemefox",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17370,
+          "total": 18120
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:11.973Z",
+        "completed": "2027-01-02T11:09:17.365Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:11.974Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 3.189762292,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 50735167,
+                "ops_per_sec": 19710.194311570907,
+                "p50_ms": 0.034208,
+                "p95_ms": 0.097666,
+                "p99_ms": 0.116834
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 61480542,
+                "ops_per_sec": 130122.47029312135,
+                "p50_ms": 0.096375,
+                "p95_ms": 0.213334,
+                "p99_ms": 0.295458
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 18546292,
+                "ops_per_sec": 16175.740142557876,
+                "p50_ms": 0.057125,
+                "p95_ms": 0.07175,
+                "p99_ms": 0.082084
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 51450667,
+                "ops_per_sec": 46646.62559185093,
+                "p50_ms": 0.272542,
+                "p95_ms": 0.576541,
+                "p99_ms": 1.21725
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 736726583,
+                "ops_per_sec": 271.4711327309334,
+                "p50_ms": 3.84925,
+                "p95_ms": 4.204292,
+                "p99_ms": 4.554583
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 483031625,
+                "ops_per_sec": 3312.412515433125,
+                "p50_ms": 4.830834,
+                "p95_ms": 5.288125,
+                "p99_ms": 7.851167
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 399868208,
+                "ops_per_sec": 4001.318354371398,
+                "p50_ms": 3.862291,
+                "p95_ms": 4.148917,
+                "p99_ms": 4.232417,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "engine": "zig",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17320,
+          "total": 18120
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:18.481Z",
+        "completed": "2027-01-02T11:09:25.615Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:18.482Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 4.674965375,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 50573209,
+                "ops_per_sec": 19773.315155856533,
+                "p50_ms": 0.034333,
+                "p95_ms": 0.096375,
+                "p99_ms": 0.117375
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 59176834,
+                "ops_per_sec": 135188.0365887773,
+                "p50_ms": 0.094292,
+                "p95_ms": 0.20175,
+                "p99_ms": 0.277291
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 20677750,
+                "ops_per_sec": 14508.348345443774,
+                "p50_ms": 0.066333,
+                "p95_ms": 0.079667,
+                "p99_ms": 0.094875
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 51228916,
+                "ops_per_sec": 46848.54155414883,
+                "p50_ms": 0.26025,
+                "p95_ms": 0.547,
+                "p99_ms": 0.917083
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 699907750,
+                "ops_per_sec": 285.7519437382998,
+                "p50_ms": 3.235666,
+                "p95_ms": 4.115958,
+                "p99_ms": 4.140417
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 790153042,
+                "ops_per_sec": 2024.9241791819868,
+                "p50_ms": 7.989917,
+                "p95_ms": 8.241792,
+                "p99_ms": 8.89625
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 400904250,
+                "ops_per_sec": 3990.977895594771,
+                "p50_ms": 3.846458,
+                "p95_ms": 4.138583,
+                "p99_ms": 4.372375,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "engine": "pg",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17470,
+          "total": 18090
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:26.732Z",
+        "completed": "2027-01-02T11:09:29.760Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:26.733Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "pg",
+              "label": "PostgreSQL",
+              "version": "16.16",
+              "driver": "pg",
+              "transport": "loopback TCP",
+              "durability": "fsync=on, synchronous_commit=on, wal_sync_method=fsync_writethrough",
+              "index": "B-tree (status, score DESC)"
+            },
+            "seed_s": 0.057738667,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 47854291,
+                "ops_per_sec": 20896.767648276305,
+                "p50_ms": 0.046041,
+                "p95_ms": 0.065583,
+                "p99_ms": 0.077916
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 77142459,
+                "ops_per_sec": 103704.23893280354,
+                "p50_ms": 0.119083,
+                "p95_ms": 0.255,
+                "p99_ms": 0.554875
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 26270125,
+                "ops_per_sec": 11419.816236123734,
+                "p50_ms": 0.084333,
+                "p95_ms": 0.101833,
+                "p99_ms": 0.113792
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 49980250,
+                "ops_per_sec": 48018.967492159405,
+                "p50_ms": 0.225083,
+                "p95_ms": 0.540083,
+                "p99_ms": 1.676917
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 714204709,
+                "ops_per_sec": 280.0317576735552,
+                "p50_ms": 3.825,
+                "p95_ms": 4.145459,
+                "p99_ms": 4.210417
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 726911292,
+                "ops_per_sec": 2201.093885332022,
+                "p50_ms": 7.021292,
+                "p95_ms": 8.3265,
+                "p99_ms": 10.726834
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 400956416,
+                "ops_per_sec": 3990.4586537405603,
+                "p50_ms": 3.904625,
+                "p95_ms": 4.176125,
+                "p99_ms": 4.427042,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "engine": "redis",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17510,
+          "total": 18130
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:30.866Z",
+        "completed": "2027-01-02T11:09:33.393Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:30.867Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "redis",
+              "label": "Redis",
+              "version": "8.6.10",
+              "driver": "ioredis",
+              "durability": "AOF, appendfsync always",
+              "index": "sorted set per status, ZREVRANGEBYSCORE + MGET",
+              "transport": "loopback TCP"
+            },
+            "seed_s": 0.137934375,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 37424375,
+                "ops_per_sec": 26720.55311544949,
+                "p50_ms": 0.025917,
+                "p95_ms": 0.066083,
+                "p99_ms": 0.074459
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 52787292,
+                "ops_per_sec": 151551.62723634316,
+                "p50_ms": 0.08825,
+                "p95_ms": 0.179708,
+                "p99_ms": 0.203208
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 22014458,
+                "ops_per_sec": 13627.40795162888,
+                "p50_ms": 0.069667,
+                "p95_ms": 0.082416,
+                "p99_ms": 0.090584
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 57367709,
+                "ops_per_sec": 41835.38164300757,
+                "p50_ms": 0.323375,
+                "p95_ms": 0.641292,
+                "p99_ms": 1.284917
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 731954000,
+                "ops_per_sec": 273.24121461184717,
+                "p50_ms": 3.870792,
+                "p95_ms": 4.165167,
+                "p99_ms": 4.190625
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 760255541,
+                "ops_per_sec": 2104.55552602148,
+                "p50_ms": 7.552084,
+                "p95_ms": 8.668208,
+                "p99_ms": 10.2455
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 396161458,
+                "ops_per_sec": 4038.7573492825745,
+                "p50_ms": 3.841083,
+                "p95_ms": 4.085625,
+                "p99_ms": 4.4955,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "engine": "sqlite",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17410,
+          "total": 18000
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:34.506Z",
+        "completed": "2027-01-02T11:09:42.607Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:34.507Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "sqlite",
+              "label": "SQLite",
+              "version": "3.54.0",
+              "driver": "node:sqlite",
+              "index": "SEARCH bench USING INDEX by_status_score (status=? AND score>? AND score<?)",
+              "durability": "WAL, synchronous=FULL, fullfsync=ON",
+              "transport": "worker per connection"
+            },
+            "seed_s": 0.018712958,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 14897667,
+                "ops_per_sec": 67124.60414103765,
+                "p50_ms": 0.013542,
+                "p95_ms": 0.020833,
+                "p99_ms": 0.039416
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 41312417,
+                "ops_per_sec": 193646.3799733625,
+                "p50_ms": 0.079,
+                "p95_ms": 0.103917,
+                "p99_ms": 0.157084
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 10663958,
+                "ops_per_sec": 28132.143806267803,
+                "p50_ms": 0.03225,
+                "p95_ms": 0.048542,
+                "p99_ms": 0.056667
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 25312791,
+                "ops_per_sec": 94813.72480814146,
+                "p50_ms": 0.143875,
+                "p95_ms": 0.23525,
+                "p99_ms": 0.299916
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 849878916,
+                "ops_per_sec": 235.32764048472995,
+                "p50_ms": 4.086125,
+                "p95_ms": 5.105792,
+                "p99_ms": 7.991667
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 6863883959,
+                "ops_per_sec": 233.1041738988117,
+                "p50_ms": 3.961166,
+                "p95_ms": 15.999583,
+                "p99_ms": 1758.144
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "engine": "rocksdb",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17360,
+          "total": 18020
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:43.720Z",
+        "completed": "2027-01-02T11:09:47.216Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:43.720Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "rocksdb",
+              "label": "RocksDB",
+              "version": "11.13.2",
+              "driver": "rocksdb-native",
+              "transport": "embedded, asynchronous sessions",
+              "durability": "WAL, WriteBatch sync=true",
+              "index": "secondary keys, reverse iterator + batch read"
+            },
+            "seed_s": 0.099960834,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 12861208,
+                "ops_per_sec": 77753.1939457009,
+                "p50_ms": 0.011958,
+                "p95_ms": 0.017292,
+                "p99_ms": 0.025625
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 43198791,
+                "ops_per_sec": 185190.36794339915,
+                "p50_ms": 0.083042,
+                "p95_ms": 0.105958,
+                "p99_ms": 0.1835
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 29661042,
+                "ops_per_sec": 10114.277172056194,
+                "p50_ms": 0.087834,
+                "p95_ms": 0.113958,
+                "p99_ms": 0.356917
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 121003250,
+                "ops_per_sec": 19834.178007615497,
+                "p50_ms": 0.683291,
+                "p95_ms": 1.395959,
+                "p99_ms": 2.002667
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 754840000,
+                "ops_per_sec": 264.95681203963755,
+                "p50_ms": 3.874667,
+                "p95_ms": 4.162417,
+                "p99_ms": 4.227875
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 2199974583,
+                "ops_per_sec": 727.2811296838514,
+                "p50_ms": 21.894875,
+                "p95_ms": 26.929083,
+                "p99_ms": 29.046167
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "rocksdb",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17180,
+          "total": 18110
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:48.327Z",
+        "completed": "2027-01-02T11:09:51.795Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:48.328Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "rocksdb",
+              "label": "RocksDB",
+              "version": "11.13.2",
+              "driver": "rocksdb-native",
+              "transport": "embedded, asynchronous sessions",
+              "durability": "WAL, WriteBatch sync=true",
+              "index": "secondary keys, reverse iterator + batch read"
+            },
+            "seed_s": 0.100954792,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 12659917,
+                "ops_per_sec": 78989.45940956801,
+                "p50_ms": 0.011792,
+                "p95_ms": 0.016542,
+                "p99_ms": 0.02325
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 42696041,
+                "ops_per_sec": 187371.00238403838,
+                "p50_ms": 0.081583,
+                "p95_ms": 0.107959,
+                "p99_ms": 0.164583
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 29653416,
+                "ops_per_sec": 10116.87827129259,
+                "p50_ms": 0.08825,
+                "p95_ms": 0.119542,
+                "p99_ms": 0.349667
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 119529458,
+                "ops_per_sec": 20078.732390805286,
+                "p50_ms": 0.689833,
+                "p95_ms": 1.437459,
+                "p99_ms": 1.709792
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 689659834,
+                "ops_per_sec": 289.99803981624945,
+                "p50_ms": 3.163458,
+                "p95_ms": 4.03825,
+                "p99_ms": 4.114625
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 2253777209,
+                "ops_per_sec": 709.9193272568052,
+                "p50_ms": 22.044333,
+                "p95_ms": 27.829791,
+                "p99_ms": 30.930625
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "sqlite",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17460,
+          "total": 18000
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:09:52.902Z",
+        "completed": "2027-01-02T11:10:00.900Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:09:52.902Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "sqlite",
+              "label": "SQLite",
+              "version": "3.54.0",
+              "driver": "node:sqlite",
+              "index": "SEARCH bench USING INDEX by_status_score (status=? AND score>? AND score<?)",
+              "durability": "WAL, synchronous=FULL, fullfsync=ON",
+              "transport": "worker per connection"
+            },
+            "seed_s": 0.017787792,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 14820042,
+                "ops_per_sec": 67476.19203778236,
+                "p50_ms": 0.01325,
+                "p95_ms": 0.021334,
+                "p99_ms": 0.038833
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 40850958,
+                "ops_per_sec": 195833.8406653768,
+                "p50_ms": 0.078625,
+                "p95_ms": 0.099333,
+                "p99_ms": 0.144917
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 10447541,
+                "ops_per_sec": 28714.890901122093,
+                "p50_ms": 0.031458,
+                "p95_ms": 0.046625,
+                "p99_ms": 0.050792
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 25952208,
+                "ops_per_sec": 92477.68051180847,
+                "p50_ms": 0.143542,
+                "p95_ms": 0.229084,
+                "p99_ms": 0.30225
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 841000542,
+                "ops_per_sec": 237.8119751556593,
+                "p50_ms": 4.0665,
+                "p95_ms": 5.126583,
+                "p99_ms": 5.889083
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 6766645625,
+                "ops_per_sec": 236.45393724900438,
+                "p50_ms": 3.938125,
+                "p95_ms": 17.922584,
+                "p99_ms": 1556.113042
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "redis",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17440,
+          "total": 18150
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:02.020Z",
+        "completed": "2027-01-02T11:10:04.641Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:02.021Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "redis",
+              "label": "Redis",
+              "version": "8.6.10",
+              "driver": "ioredis",
+              "durability": "AOF, appendfsync always",
+              "index": "sorted set per status, ZREVRANGEBYSCORE + MGET",
+              "transport": "loopback TCP"
+            },
+            "seed_s": 0.136038667,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 38156167,
+                "ops_per_sec": 26208.08321758315,
+                "p50_ms": 0.026917,
+                "p95_ms": 0.067083,
+                "p99_ms": 0.077917
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 52055750,
+                "ops_per_sec": 153681.38966396602,
+                "p50_ms": 0.087834,
+                "p95_ms": 0.178625,
+                "p99_ms": 0.19925
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 21886125,
+                "ops_per_sec": 13707.31456573514,
+                "p50_ms": 0.070041,
+                "p95_ms": 0.079625,
+                "p99_ms": 0.087167
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 59245584,
+                "ops_per_sec": 40509.34834231696,
+                "p50_ms": 0.329583,
+                "p95_ms": 0.652292,
+                "p99_ms": 1.453458
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 726932666,
+                "ops_per_sec": 275.12864582150996,
+                "p50_ms": 3.807084,
+                "p95_ms": 4.216625,
+                "p99_ms": 6.070958
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 785258458,
+                "ops_per_sec": 2037.5457070212162,
+                "p50_ms": 7.924459,
+                "p95_ms": 8.609417,
+                "p99_ms": 8.91125
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 398121625,
+                "ops_per_sec": 4018.872373486369,
+                "p50_ms": 3.829292,
+                "p95_ms": 4.145,
+                "p99_ms": 4.617708,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "pg",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17360,
+          "total": 18020
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:05.751Z",
+        "completed": "2027-01-02T11:10:08.807Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:05.751Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "pg",
+              "label": "PostgreSQL",
+              "version": "16.16",
+              "driver": "pg",
+              "transport": "loopback TCP",
+              "durability": "fsync=on, synchronous_commit=on, wal_sync_method=fsync_writethrough",
+              "index": "B-tree (status, score DESC)"
+            },
+            "seed_s": 0.057962625,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 49761042,
+                "ops_per_sec": 20096.042201045548,
+                "p50_ms": 0.04825,
+                "p95_ms": 0.069667,
+                "p99_ms": 0.085
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 75439959,
+                "ops_per_sec": 106044.59633918942,
+                "p50_ms": 0.117667,
+                "p95_ms": 0.247333,
+                "p99_ms": 0.4505
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 27718541,
+                "ops_per_sec": 10823.080478875132,
+                "p50_ms": 0.086917,
+                "p95_ms": 0.105209,
+                "p99_ms": 0.236125
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 47927917,
+                "ops_per_sec": 50075.19938744678,
+                "p50_ms": 0.222042,
+                "p95_ms": 0.475417,
+                "p99_ms": 1.605667
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 724264292,
+                "ops_per_sec": 276.1422897816975,
+                "p50_ms": 3.853959,
+                "p95_ms": 4.154,
+                "p99_ms": 4.198292
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 754629542,
+                "ops_per_sec": 2120.2456449816536,
+                "p50_ms": 7.123333,
+                "p95_ms": 8.383041,
+                "p99_ms": 11.6355
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 394578500,
+                "ops_per_sec": 4054.959912919736,
+                "p50_ms": 3.875125,
+                "p95_ms": 4.164666,
+                "p99_ms": 4.285083,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "zig",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17440,
+          "total": 18140
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:09.919Z",
+        "completed": "2027-01-02T11:10:17.119Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:09.920Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 4.784507042,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 49456042,
+                "ops_per_sec": 20219.976357994845,
+                "p50_ms": 0.034,
+                "p95_ms": 0.097083,
+                "p99_ms": 0.112333
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 60109625,
+                "ops_per_sec": 133090.1665082755,
+                "p50_ms": 0.095125,
+                "p95_ms": 0.205417,
+                "p99_ms": 0.2825
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 21123000,
+                "ops_per_sec": 14202.5280499929,
+                "p50_ms": 0.067875,
+                "p95_ms": 0.079209,
+                "p99_ms": 0.086458
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 53176209,
+                "ops_per_sec": 45132.96538307197,
+                "p50_ms": 0.254333,
+                "p95_ms": 0.541125,
+                "p99_ms": 0.949833
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 673896334,
+                "ops_per_sec": 296.7815521608105,
+                "p50_ms": 3.16,
+                "p95_ms": 4.062125,
+                "p99_ms": 4.119583
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 761107834,
+                "ops_per_sec": 2102.1988324456006,
+                "p50_ms": 7.826583,
+                "p95_ms": 8.216375,
+                "p99_ms": 8.435584
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 410449375,
+                "ops_per_sec": 3898.1664912999317,
+                "p50_ms": 3.914333,
+                "p95_ms": 4.460041,
+                "p99_ms": 4.697958,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "hemefox",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 16940,
+          "total": 18100
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:18.239Z",
+        "completed": "2027-01-02T11:10:23.577Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:18.240Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 3.204858958,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 51009625,
+                "ops_per_sec": 19604.143335694,
+                "p50_ms": 0.035042,
+                "p95_ms": 0.095625,
+                "p99_ms": 0.110917
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 58897083,
+                "ops_per_sec": 135830.15647820794,
+                "p50_ms": 0.093,
+                "p95_ms": 0.20225,
+                "p99_ms": 0.271583
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 18682542,
+                "ops_per_sec": 16057.772009826072,
+                "p50_ms": 0.057625,
+                "p95_ms": 0.072958,
+                "p99_ms": 0.089125
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 52969333,
+                "ops_per_sec": 45309.2358176381,
+                "p50_ms": 0.248042,
+                "p95_ms": 0.530291,
+                "p99_ms": 1.021458
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 741570667,
+                "ops_per_sec": 269.6978304294229,
+                "p50_ms": 3.857917,
+                "p95_ms": 4.197208,
+                "p99_ms": 4.675291
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 497235917,
+                "ops_per_sec": 3217.788468808459,
+                "p50_ms": 4.96,
+                "p95_ms": 5.265166,
+                "p99_ms": 7.290792
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 402504750,
+                "ops_per_sec": 3975.108368286337,
+                "p50_ms": 3.851542,
+                "p95_ms": 4.176417,
+                "p99_ms": 4.605667,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 2,
+      "engine": "pg",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17240,
+          "total": 18000
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:24.668Z",
+        "completed": "2027-01-02T11:10:27.901Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:24.669Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "pg",
+              "label": "PostgreSQL",
+              "version": "16.16",
+              "driver": "pg",
+              "transport": "loopback TCP",
+              "durability": "fsync=on, synchronous_commit=on, wal_sync_method=fsync_writethrough",
+              "index": "B-tree (status, score DESC)"
+            },
+            "seed_s": 0.055750959,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 48628791,
+                "ops_per_sec": 20563.94945126232,
+                "p50_ms": 0.050791,
+                "p95_ms": 0.068375,
+                "p99_ms": 0.091333
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 75077125,
+                "ops_per_sec": 106557.09045864502,
+                "p50_ms": 0.119333,
+                "p95_ms": 0.252084,
+                "p99_ms": 0.483209
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 26561500,
+                "ops_per_sec": 11294.542853378009,
+                "p50_ms": 0.086167,
+                "p95_ms": 0.101708,
+                "p99_ms": 0.11075
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 48178750,
+                "ops_per_sec": 49814.49290402926,
+                "p50_ms": 0.218083,
+                "p95_ms": 0.47675,
+                "p99_ms": 1.547291
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 895072709,
+                "ops_per_sec": 223.44553463533208,
+                "p50_ms": 4.067375,
+                "p95_ms": 6.48775,
+                "p99_ms": 7.145417
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 761859500,
+                "ops_per_sec": 2100.1247605365556,
+                "p50_ms": 7.573333,
+                "p95_ms": 8.300167,
+                "p99_ms": 11.298417
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 394075708,
+                "ops_per_sec": 4060.1335416493116,
+                "p50_ms": 3.879375,
+                "p95_ms": 4.140583,
+                "p99_ms": 4.192917,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 2,
+      "engine": "redis",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 16920,
+          "total": 17970
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:29.007Z",
+        "completed": "2027-01-02T11:10:31.531Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:29.008Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "redis",
+              "label": "Redis",
+              "version": "8.6.10",
+              "driver": "ioredis",
+              "durability": "AOF, appendfsync always",
+              "index": "sorted set per status, ZREVRANGEBYSCORE + MGET",
+              "transport": "loopback TCP"
+            },
+            "seed_s": 0.131133125,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 38116000,
+                "ops_per_sec": 26235.70154265925,
+                "p50_ms": 0.031167,
+                "p95_ms": 0.063958,
+                "p99_ms": 0.072834
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 51934041,
+                "ops_per_sec": 154041.5466610811,
+                "p50_ms": 0.087,
+                "p95_ms": 0.176292,
+                "p99_ms": 0.200125
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 22014625,
+                "ops_per_sec": 13627.304575935315,
+                "p50_ms": 0.070708,
+                "p95_ms": 0.080792,
+                "p99_ms": 0.089708
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 58024709,
+                "ops_per_sec": 41361.68955194588,
+                "p50_ms": 0.327125,
+                "p95_ms": 0.648875,
+                "p99_ms": 1.444459
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 698953667,
+                "ops_per_sec": 286.1419997385893,
+                "p50_ms": 3.251458,
+                "p95_ms": 4.140417,
+                "p99_ms": 4.205958
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 753167125,
+                "ops_per_sec": 2124.3625045370904,
+                "p50_ms": 7.4625,
+                "p95_ms": 8.717042,
+                "p99_ms": 10.719084
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 410174042,
+                "ops_per_sec": 3900.7831704766922,
+                "p50_ms": 3.874375,
+                "p95_ms": 4.684541,
+                "p99_ms": 4.906458,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 2,
+      "engine": "sqlite",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17170,
+          "total": 18060
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:32.646Z",
+        "completed": "2027-01-02T11:10:41.030Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:32.646Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "sqlite",
+              "label": "SQLite",
+              "version": "3.54.0",
+              "driver": "node:sqlite",
+              "index": "SEARCH bench USING INDEX by_status_score (status=? AND score>? AND score<?)",
+              "durability": "WAL, synchronous=FULL, fullfsync=ON",
+              "transport": "worker per connection"
+            },
+            "seed_s": 0.018938042,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 14575250,
+                "ops_per_sec": 68609.45781375963,
+                "p50_ms": 0.012792,
+                "p95_ms": 0.020042,
+                "p99_ms": 0.041833
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 40829250,
+                "ops_per_sec": 195937.96114305308,
+                "p50_ms": 0.078625,
+                "p95_ms": 0.101458,
+                "p99_ms": 0.15
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 10424375,
+                "ops_per_sec": 28778.703759218177,
+                "p50_ms": 0.030834,
+                "p95_ms": 0.046959,
+                "p99_ms": 0.057584
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 25750125,
+                "ops_per_sec": 93203.43105130558,
+                "p50_ms": 0.144875,
+                "p95_ms": 0.237458,
+                "p99_ms": 0.315541
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 815798959,
+                "ops_per_sec": 245.15843982585912,
+                "p50_ms": 3.998583,
+                "p95_ms": 4.226875,
+                "p99_ms": 7.485541
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 7172050708,
+                "ops_per_sec": 223.08821634728466,
+                "p50_ms": 3.91,
+                "p95_ms": 44.060084,
+                "p99_ms": 1528.862708
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 2,
+      "engine": "rocksdb",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17300,
+          "total": 18030
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:42.143Z",
+        "completed": "2027-01-02T11:10:45.689Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:42.144Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "rocksdb",
+              "label": "RocksDB",
+              "version": "11.13.2",
+              "driver": "rocksdb-native",
+              "transport": "embedded, asynchronous sessions",
+              "durability": "WAL, WriteBatch sync=true",
+              "index": "secondary keys, reverse iterator + batch read"
+            },
+            "seed_s": 0.100699375,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 12833334,
+                "ops_per_sec": 77922.07387417798,
+                "p50_ms": 0.01175,
+                "p95_ms": 0.017625,
+                "p99_ms": 0.0265
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 44384375,
+                "ops_per_sec": 180243.61050482292,
+                "p50_ms": 0.085666,
+                "p95_ms": 0.109333,
+                "p99_ms": 0.194083
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 30671208,
+                "ops_per_sec": 9781.160233401957,
+                "p50_ms": 0.091792,
+                "p95_ms": 0.117834,
+                "p99_ms": 0.391375
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 124425584,
+                "ops_per_sec": 19288.637616521053,
+                "p50_ms": 0.720375,
+                "p95_ms": 1.579584,
+                "p99_ms": 2.132833
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 757044041,
+                "ops_per_sec": 264.18542273421053,
+                "p50_ms": 3.870041,
+                "p95_ms": 4.179417,
+                "p99_ms": 4.743958
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 2244904709,
+                "ops_per_sec": 712.7251297507079,
+                "p50_ms": 22.085875,
+                "p95_ms": 27.054667,
+                "p99_ms": 31.95125
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 2,
+      "engine": "hemefox",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17290,
+          "total": 17950
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:46.794Z",
+        "completed": "2027-01-02T11:10:51.890Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:46.795Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 3.068052334,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 48915292,
+                "ops_per_sec": 20443.504661078176,
+                "p50_ms": 0.034708,
+                "p95_ms": 0.096375,
+                "p99_ms": 0.114416
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 60185417,
+                "ops_per_sec": 132922.564946256,
+                "p50_ms": 0.094916,
+                "p95_ms": 0.207833,
+                "p99_ms": 0.280833
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 17627459,
+                "ops_per_sec": 17018.902157140175,
+                "p50_ms": 0.053416,
+                "p95_ms": 0.072375,
+                "p99_ms": 0.083208
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 50558750,
+                "ops_per_sec": 47469.52802432813,
+                "p50_ms": 0.249833,
+                "p95_ms": 0.527375,
+                "p99_ms": 0.9365
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 713472208,
+                "ops_per_sec": 280.3192580698252,
+                "p50_ms": 3.79125,
+                "p95_ms": 4.174708,
+                "p99_ms": 4.252541
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 432828583,
+                "ops_per_sec": 3696.6135390370005,
+                "p50_ms": 4.084083,
+                "p95_ms": 5.109958,
+                "p99_ms": 7.756542
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 398908666,
+                "ops_per_sec": 4010.9431967065866,
+                "p50_ms": 3.835917,
+                "p95_ms": 4.133625,
+                "p99_ms": 4.214292,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 2,
+      "engine": "zig",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17390,
+          "total": 17990
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:10:53.000Z",
+        "completed": "2027-01-02T11:11:00.145Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:10:53.001Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 4.704951458,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 47083209,
+                "ops_per_sec": 21238.994139078328,
+                "p50_ms": 0.033541,
+                "p95_ms": 0.093916,
+                "p99_ms": 0.1055
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 59925292,
+                "ops_per_sec": 133499.55808308785,
+                "p50_ms": 0.093833,
+                "p95_ms": 0.203709,
+                "p99_ms": 0.28525
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 21131791,
+                "ops_per_sec": 14196.61968074547,
+                "p50_ms": 0.067959,
+                "p95_ms": 0.081,
+                "p99_ms": 0.093083
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 53651500,
+                "ops_per_sec": 44733.13886843798,
+                "p50_ms": 0.277875,
+                "p95_ms": 0.575042,
+                "p99_ms": 1.611
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 729963000,
+                "ops_per_sec": 273.9864897261916,
+                "p50_ms": 3.87125,
+                "p95_ms": 4.150875,
+                "p99_ms": 4.1905
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 747138625,
+                "ops_per_sec": 2141.5035262030524,
+                "p50_ms": 7.190708,
+                "p95_ms": 8.196625,
+                "p99_ms": 12.006375
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 400526250,
+                "ops_per_sec": 3994.7444143798316,
+                "p50_ms": 3.808583,
+                "p95_ms": 4.134791,
+                "p99_ms": 4.247083,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 3,
+      "engine": "zig",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17250,
+          "total": 18120
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:01.264Z",
+        "completed": "2027-01-02T11:11:08.680Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:01.265Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 4.972107042,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 49952209,
+                "ops_per_sec": 20019.134689318744,
+                "p50_ms": 0.034458,
+                "p95_ms": 0.095167,
+                "p99_ms": 0.111
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 60416250,
+                "ops_per_sec": 132414.70630831938,
+                "p50_ms": 0.09475,
+                "p95_ms": 0.204625,
+                "p99_ms": 0.262125
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 20988375,
+                "ops_per_sec": 14293.626829137558,
+                "p50_ms": 0.066625,
+                "p95_ms": 0.081667,
+                "p99_ms": 0.090875
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 52532959,
+                "ops_per_sec": 45685.604726739264,
+                "p50_ms": 0.267292,
+                "p95_ms": 0.553708,
+                "p99_ms": 1.920542
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 692111750,
+                "ops_per_sec": 288.9706756170517,
+                "p50_ms": 3.162209,
+                "p95_ms": 4.128625,
+                "p99_ms": 4.165292
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 792975083,
+                "ops_per_sec": 2017.7178757582726,
+                "p50_ms": 8.000042,
+                "p95_ms": 8.253125,
+                "p99_ms": 8.472917
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 409433875,
+                "ops_per_sec": 3907.8349342735746,
+                "p50_ms": 3.944084,
+                "p95_ms": 4.684458,
+                "p99_ms": 5.9325,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 3,
+      "engine": "hemefox",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17410,
+          "total": 18020
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:09.790Z",
+        "completed": "2027-01-02T11:11:15.062Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:09.791Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 3.1614965,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 49570375,
+                "ops_per_sec": 20173.339418957392,
+                "p50_ms": 0.034875,
+                "p95_ms": 0.096,
+                "p99_ms": 0.114458
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 59118708,
+                "ops_per_sec": 135320.95457837137,
+                "p50_ms": 0.093,
+                "p95_ms": 0.203917,
+                "p99_ms": 0.27825
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 17684333,
+                "ops_per_sec": 16964.16822732302,
+                "p50_ms": 0.053833,
+                "p95_ms": 0.073958,
+                "p99_ms": 0.084834
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 49769917,
+                "ops_per_sec": 48221.90079199851,
+                "p50_ms": 0.249125,
+                "p95_ms": 0.520041,
+                "p99_ms": 0.893542
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 707994542,
+                "ops_per_sec": 282.48805341779035,
+                "p50_ms": 3.787084,
+                "p95_ms": 4.153291,
+                "p99_ms": 4.192083
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 495958125,
+                "ops_per_sec": 3226.0788146176656,
+                "p50_ms": 4.915791,
+                "p95_ms": 5.283417,
+                "p99_ms": 7.709959
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 404979458,
+                "ops_per_sec": 3950.8176733250507,
+                "p50_ms": 3.86525,
+                "p95_ms": 4.302,
+                "p99_ms": 4.662125,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 3,
+      "engine": "rocksdb",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17480,
+          "total": 18060
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:16.176Z",
+        "completed": "2027-01-02T11:11:19.961Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:16.176Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "rocksdb",
+              "label": "RocksDB",
+              "version": "11.13.2",
+              "driver": "rocksdb-native",
+              "transport": "embedded, asynchronous sessions",
+              "durability": "WAL, WriteBatch sync=true",
+              "index": "secondary keys, reverse iterator + batch read"
+            },
+            "seed_s": 0.100640334,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 12648333,
+                "ops_per_sec": 79061.80205723553,
+                "p50_ms": 0.011917,
+                "p95_ms": 0.01625,
+                "p99_ms": 0.0265
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 43207666,
+                "ops_per_sec": 185152.32921861598,
+                "p50_ms": 0.0835,
+                "p95_ms": 0.104625,
+                "p99_ms": 0.185583
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 30201708,
+                "ops_per_sec": 9933.213048745454,
+                "p50_ms": 0.089916,
+                "p95_ms": 0.11525,
+                "p99_ms": 0.390125
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 119867916,
+                "ops_per_sec": 20022.03825751004,
+                "p50_ms": 0.690875,
+                "p95_ms": 1.438291,
+                "p99_ms": 1.789125
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 776831416,
+                "ops_per_sec": 257.45611709400794,
+                "p50_ms": 3.905417,
+                "p95_ms": 4.215834,
+                "p99_ms": 4.914292
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 2473064958,
+                "ops_per_sec": 646.9704707206482,
+                "p50_ms": 24.817,
+                "p95_ms": 29.984958,
+                "p99_ms": 31.008458
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 3,
+      "engine": "sqlite",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17440,
+          "total": 18050
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:21.072Z",
+        "completed": "2027-01-02T11:11:28.689Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:21.073Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "sqlite",
+              "label": "SQLite",
+              "version": "3.54.0",
+              "driver": "node:sqlite",
+              "index": "SEARCH bench USING INDEX by_status_score (status=? AND score>? AND score<?)",
+              "durability": "WAL, synchronous=FULL, fullfsync=ON",
+              "transport": "worker per connection"
+            },
+            "seed_s": 0.018736,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 14859584,
+                "ops_per_sec": 67296.63495290313,
+                "p50_ms": 0.013,
+                "p95_ms": 0.020167,
+                "p99_ms": 0.028084
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 41188875,
+                "ops_per_sec": 194227.2033407079,
+                "p50_ms": 0.078875,
+                "p95_ms": 0.100625,
+                "p99_ms": 0.173875
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 10590167,
+                "ops_per_sec": 28328.165174354664,
+                "p50_ms": 0.031708,
+                "p95_ms": 0.048042,
+                "p99_ms": 0.064333
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 25407625,
+                "ops_per_sec": 94459.83243219308,
+                "p50_ms": 0.145917,
+                "p95_ms": 0.232,
+                "p99_ms": 0.297292
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 821103750,
+                "ops_per_sec": 243.57457873015437,
+                "p50_ms": 4.027625,
+                "p95_ms": 4.202458,
+                "p99_ms": 5.059125
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 6408891166,
+                "ops_per_sec": 249.65317065894453,
+                "p50_ms": 3.887167,
+                "p95_ms": 9.067958,
+                "p99_ms": 1261.01975
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 3,
+      "engine": "redis",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17320,
+          "total": 18110
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:29.809Z",
+        "completed": "2027-01-02T11:11:32.333Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:29.809Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "redis",
+              "label": "Redis",
+              "version": "8.6.10",
+              "driver": "ioredis",
+              "durability": "AOF, appendfsync always",
+              "index": "sorted set per status, ZREVRANGEBYSCORE + MGET",
+              "transport": "loopback TCP"
+            },
+            "seed_s": 0.14826025,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 39344459,
+                "ops_per_sec": 25416.53959455892,
+                "p50_ms": 0.032125,
+                "p95_ms": 0.0645,
+                "p99_ms": 0.076375
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 52215500,
+                "ops_per_sec": 153211.21123038177,
+                "p50_ms": 0.087667,
+                "p95_ms": 0.179375,
+                "p99_ms": 0.198875
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 22015708,
+                "ops_per_sec": 13626.634219530892,
+                "p50_ms": 0.070333,
+                "p95_ms": 0.082291,
+                "p99_ms": 0.09975
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 57835333,
+                "ops_per_sec": 41497.124257934156,
+                "p50_ms": 0.323167,
+                "p95_ms": 0.641541,
+                "p99_ms": 1.252583
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 736029708,
+                "ops_per_sec": 271.7281623637941,
+                "p50_ms": 3.765541,
+                "p95_ms": 4.23725,
+                "p99_ms": 4.866875
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 744212375,
+                "ops_per_sec": 2149.9239380425515,
+                "p50_ms": 7.401667,
+                "p95_ms": 8.559209,
+                "p99_ms": 8.841958
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 399962750,
+                "ops_per_sec": 4000.3725346922934,
+                "p50_ms": 3.870375,
+                "p95_ms": 4.167542,
+                "p99_ms": 4.299833,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 3,
+      "engine": "pg",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17440,
+          "total": 18070
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:33.451Z",
+        "completed": "2027-01-02T11:11:36.453Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:33.451Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "pg",
+              "label": "PostgreSQL",
+              "version": "16.16",
+              "driver": "pg",
+              "transport": "loopback TCP",
+              "durability": "fsync=on, synchronous_commit=on, wal_sync_method=fsync_writethrough",
+              "index": "B-tree (status, score DESC)"
+            },
+            "seed_s": 0.057012083,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 47266209,
+                "ops_per_sec": 21156.763386714596,
+                "p50_ms": 0.039416,
+                "p95_ms": 0.073083,
+                "p99_ms": 0.091042
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 74860916,
+                "ops_per_sec": 106864.84253011277,
+                "p50_ms": 0.117834,
+                "p95_ms": 0.24525,
+                "p99_ms": 0.445166
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 28429458,
+                "ops_per_sec": 10552.43473160832,
+                "p50_ms": 0.091333,
+                "p95_ms": 0.102708,
+                "p99_ms": 0.111667
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 48938667,
+                "ops_per_sec": 49040.97612630111,
+                "p50_ms": 0.226292,
+                "p95_ms": 0.490416,
+                "p99_ms": 1.546084
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 719750125,
+                "ops_per_sec": 277.8742136376843,
+                "p50_ms": 3.778666,
+                "p95_ms": 4.197583,
+                "p99_ms": 4.243041
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 727943750,
+                "ops_per_sec": 2197.9720273716202,
+                "p50_ms": 7.035,
+                "p95_ms": 8.189083,
+                "p99_ms": 10.724125
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 400209708,
+                "ops_per_sec": 3997.9040188600325,
+                "p50_ms": 3.903541,
+                "p95_ms": 4.217166,
+                "p99_ms": 4.279916,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 4,
+      "engine": "sqlite",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17410,
+          "total": 18020
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:37.554Z",
+        "completed": "2027-01-02T11:11:45.869Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:37.555Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "sqlite",
+              "label": "SQLite",
+              "version": "3.54.0",
+              "driver": "node:sqlite",
+              "index": "SEARCH bench USING INDEX by_status_score (status=? AND score>? AND score<?)",
+              "durability": "WAL, synchronous=FULL, fullfsync=ON",
+              "transport": "worker per connection"
+            },
+            "seed_s": 0.021896667,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 14361834,
+                "ops_per_sec": 69628.99028076776,
+                "p50_ms": 0.012583,
+                "p95_ms": 0.020667,
+                "p99_ms": 0.039834
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 41350500,
+                "ops_per_sec": 193468.0354530175,
+                "p50_ms": 0.079125,
+                "p95_ms": 0.103375,
+                "p99_ms": 0.159959
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 10757708,
+                "ops_per_sec": 27886.981130181262,
+                "p50_ms": 0.031917,
+                "p95_ms": 0.046833,
+                "p99_ms": 0.056167
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 25579458,
+                "ops_per_sec": 93825.28746308855,
+                "p50_ms": 0.14225,
+                "p95_ms": 0.249875,
+                "p99_ms": 0.320542
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 802005916,
+                "ops_per_sec": 249.37471907626178,
+                "p50_ms": 3.85575,
+                "p95_ms": 4.358125,
+                "p99_ms": 4.80475
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 7124846625,
+                "ops_per_sec": 224.566237592518,
+                "p50_ms": 3.947458,
+                "p95_ms": 37.252208,
+                "p99_ms": 1659.143958
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 4,
+      "engine": "rocksdb",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17430,
+          "total": 18110
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:46.984Z",
+        "completed": "2027-01-02T11:11:50.527Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:46.985Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "rocksdb",
+              "label": "RocksDB",
+              "version": "11.13.2",
+              "driver": "rocksdb-native",
+              "transport": "embedded, asynchronous sessions",
+              "durability": "WAL, WriteBatch sync=true",
+              "index": "secondary keys, reverse iterator + batch read"
+            },
+            "seed_s": 0.10084,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 13043625,
+                "ops_per_sec": 76665.80417636968,
+                "p50_ms": 0.011875,
+                "p95_ms": 0.017667,
+                "p99_ms": 0.02625
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 42965875,
+                "ops_per_sec": 186194.27627157597,
+                "p50_ms": 0.082709,
+                "p95_ms": 0.105833,
+                "p99_ms": 0.161125
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 29768083,
+                "ops_per_sec": 10077.907939184393,
+                "p50_ms": 0.087834,
+                "p95_ms": 0.115625,
+                "p99_ms": 0.29225
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 119398125,
+                "ops_per_sec": 20100.81816611442,
+                "p50_ms": 0.683709,
+                "p95_ms": 1.474125,
+                "p99_ms": 1.835458
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 668780208,
+                "ops_per_sec": 299.05191213433756,
+                "p50_ms": 3.143458,
+                "p95_ms": 3.9285,
+                "p99_ms": 4.205709
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 2333006333,
+                "ops_per_sec": 685.8103972407862,
+                "p50_ms": 22.944417,
+                "p95_ms": 28.992125,
+                "p99_ms": 31.929792
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 4,
+      "engine": "hemefox",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17490,
+          "total": 18140
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:51.641Z",
+        "completed": "2027-01-02T11:11:56.816Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:51.642Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 3.049314667,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 50357500,
+                "ops_per_sec": 19858.015191381623,
+                "p50_ms": 0.036834,
+                "p95_ms": 0.094833,
+                "p99_ms": 0.113
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 60545583,
+                "ops_per_sec": 132131.85179833847,
+                "p50_ms": 0.095458,
+                "p95_ms": 0.216292,
+                "p99_ms": 0.280958
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 17768125,
+                "ops_per_sec": 16884.167575363186,
+                "p50_ms": 0.056083,
+                "p95_ms": 0.073459,
+                "p99_ms": 0.088708
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 50528084,
+                "ops_per_sec": 47498.33775608828,
+                "p50_ms": 0.264917,
+                "p95_ms": 0.571625,
+                "p99_ms": 1.245083
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 723950125,
+                "ops_per_sec": 276.26212510150475,
+                "p50_ms": 3.83325,
+                "p95_ms": 4.19775,
+                "p99_ms": 4.266416
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 505986250,
+                "ops_per_sec": 3162.141263720111,
+                "p50_ms": 4.972833,
+                "p95_ms": 5.490958,
+                "p99_ms": 7.729875
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 399648042,
+                "ops_per_sec": 4003.5226795881563,
+                "p50_ms": 3.839208,
+                "p95_ms": 4.115041,
+                "p99_ms": 4.219333,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 4,
+      "engine": "zig",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17580,
+          "total": 18150
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:11:57.938Z",
+        "completed": "2027-01-02T11:12:05.203Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:11:57.939Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 4.824986459,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 47454458,
+                "ops_per_sec": 21072.83577024523,
+                "p50_ms": 0.034875,
+                "p95_ms": 0.092584,
+                "p99_ms": 0.112083
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 59839375,
+                "ops_per_sec": 133691.23591280825,
+                "p50_ms": 0.0955,
+                "p95_ms": 0.208458,
+                "p99_ms": 0.286
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 20878125,
+                "ops_per_sec": 14369.106421194432,
+                "p50_ms": 0.067375,
+                "p95_ms": 0.082625,
+                "p99_ms": 0.093333
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 53051666,
+                "ops_per_sec": 45238.91860436579,
+                "p50_ms": 0.261542,
+                "p95_ms": 0.557291,
+                "p99_ms": 0.901125
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 686602000,
+                "ops_per_sec": 291.28956804669957,
+                "p50_ms": 3.18775,
+                "p95_ms": 4.125,
+                "p99_ms": 4.18025
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 796103000,
+                "ops_per_sec": 2009.790190465304,
+                "p50_ms": 8.002208,
+                "p95_ms": 8.258833,
+                "p99_ms": 8.57175
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 401123292,
+                "ops_per_sec": 3988.7985362864442,
+                "p50_ms": 3.857834,
+                "p95_ms": 4.150083,
+                "p99_ms": 4.655667,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 4,
+      "engine": "pg",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17580,
+          "total": 18120
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:06.317Z",
+        "completed": "2027-01-02T11:12:09.427Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:06.318Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "pg",
+              "label": "PostgreSQL",
+              "version": "16.16",
+              "driver": "pg",
+              "transport": "loopback TCP",
+              "durability": "fsync=on, synchronous_commit=on, wal_sync_method=fsync_writethrough",
+              "index": "B-tree (status, score DESC)"
+            },
+            "seed_s": 0.058768708,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 49668417,
+                "ops_per_sec": 20133.518650292397,
+                "p50_ms": 0.04875,
+                "p95_ms": 0.067291,
+                "p99_ms": 0.0845
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 76349083,
+                "ops_per_sec": 104781.87406651629,
+                "p50_ms": 0.118167,
+                "p95_ms": 0.254,
+                "p99_ms": 0.47325
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 27192833,
+                "ops_per_sec": 11032.318699563228,
+                "p50_ms": 0.085291,
+                "p95_ms": 0.10675,
+                "p99_ms": 0.162
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 47625459,
+                "ops_per_sec": 50393.215107911084,
+                "p50_ms": 0.222583,
+                "p95_ms": 0.477375,
+                "p99_ms": 1.58075
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 741379292,
+                "ops_per_sec": 269.76744853564105,
+                "p50_ms": 3.8925,
+                "p95_ms": 4.165917,
+                "p99_ms": 5.3435
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 766875292,
+                "ops_per_sec": 2086.3887736260513,
+                "p50_ms": 7.16175,
+                "p95_ms": 9.844458,
+                "p99_ms": 11.7725
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 405703125,
+                "ops_per_sec": 3943.7704602349318,
+                "p50_ms": 3.907125,
+                "p95_ms": 4.406042,
+                "p99_ms": 6.052542,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 4,
+      "engine": "redis",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 16790,
+          "total": 18110
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:10.535Z",
+        "completed": "2027-01-02T11:12:13.053Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:10.536Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "redis",
+              "label": "Redis",
+              "version": "8.6.10",
+              "driver": "ioredis",
+              "durability": "AOF, appendfsync always",
+              "index": "sorted set per status, ZREVRANGEBYSCORE + MGET",
+              "transport": "loopback TCP"
+            },
+            "seed_s": 0.13326775,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 34856666,
+                "ops_per_sec": 28688.91706395557,
+                "p50_ms": 0.024167,
+                "p95_ms": 0.062541,
+                "p99_ms": 0.072292
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 52382958,
+                "ops_per_sec": 152721.4251627409,
+                "p50_ms": 0.086167,
+                "p95_ms": 0.177167,
+                "p99_ms": 0.202292
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 22639834,
+                "ops_per_sec": 13250.980550475768,
+                "p50_ms": 0.071833,
+                "p95_ms": 0.08175,
+                "p99_ms": 0.09175
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 58109917,
+                "ops_per_sec": 41301.039889628475,
+                "p50_ms": 0.325875,
+                "p95_ms": 0.646459,
+                "p99_ms": 1.292916
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 702973250,
+                "ops_per_sec": 284.50584712860694,
+                "p50_ms": 3.738042,
+                "p95_ms": 4.174667,
+                "p99_ms": 4.217583
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 783347417,
+                "ops_per_sec": 2042.516468781565,
+                "p50_ms": 7.896333,
+                "p95_ms": 8.674417,
+                "p99_ms": 8.8885
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 399955667,
+                "ops_per_sec": 4000.4433791408187,
+                "p50_ms": 3.842417,
+                "p95_ms": 4.130375,
+                "p99_ms": 4.191333,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 5,
+      "engine": "redis",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17510,
+          "total": 18090
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:14.172Z",
+        "completed": "2027-01-02T11:12:16.686Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:14.173Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "redis",
+              "label": "Redis",
+              "version": "8.6.10",
+              "driver": "ioredis",
+              "durability": "AOF, appendfsync always",
+              "index": "sorted set per status, ZREVRANGEBYSCORE + MGET",
+              "transport": "loopback TCP"
+            },
+            "seed_s": 0.128854875,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 38231542,
+                "ops_per_sec": 26156.412943009203,
+                "p50_ms": 0.039875,
+                "p95_ms": 0.062708,
+                "p99_ms": 0.069625
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 52844916,
+                "ops_per_sec": 151386.3698827717,
+                "p50_ms": 0.088125,
+                "p95_ms": 0.179375,
+                "p99_ms": 0.201542
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 22320584,
+                "ops_per_sec": 13440.508545833747,
+                "p50_ms": 0.070917,
+                "p95_ms": 0.082542,
+                "p99_ms": 0.103167
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 58061291,
+                "ops_per_sec": 41335.62927493293,
+                "p50_ms": 0.327875,
+                "p95_ms": 0.645875,
+                "p99_ms": 1.358625
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 739938625,
+                "ops_per_sec": 270.29268812666726,
+                "p50_ms": 3.868333,
+                "p95_ms": 4.178042,
+                "p99_ms": 4.233041
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 743130084,
+                "ops_per_sec": 2153.055076693679,
+                "p50_ms": 7.33425,
+                "p95_ms": 8.634083,
+                "p99_ms": 11.271875
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 399297958,
+                "ops_per_sec": 4007.0327632379226,
+                "p50_ms": 3.861875,
+                "p95_ms": 4.104542,
+                "p99_ms": 4.202833,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 5,
+      "engine": "pg",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17560,
+          "total": 18100
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:17.805Z",
+        "completed": "2027-01-02T11:12:20.859Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:17.806Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "pg",
+              "label": "PostgreSQL",
+              "version": "16.16",
+              "driver": "pg",
+              "transport": "loopback TCP",
+              "durability": "fsync=on, synchronous_commit=on, wal_sync_method=fsync_writethrough",
+              "index": "B-tree (status, score DESC)"
+            },
+            "seed_s": 0.057906167,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 47797250,
+                "ops_per_sec": 20921.705746669526,
+                "p50_ms": 0.04625,
+                "p95_ms": 0.06575,
+                "p99_ms": 0.079583
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 75272541,
+                "ops_per_sec": 106280.45624233676,
+                "p50_ms": 0.11725,
+                "p95_ms": 0.247917,
+                "p99_ms": 0.542458
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 27986708,
+                "ops_per_sec": 10719.37435442568,
+                "p50_ms": 0.088541,
+                "p95_ms": 0.105958,
+                "p99_ms": 0.1475
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 48107667,
+                "ops_per_sec": 49888.097878452514,
+                "p50_ms": 0.219042,
+                "p95_ms": 0.475042,
+                "p99_ms": 1.572792
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 711272041,
+                "ops_per_sec": 281.18636537268304,
+                "p50_ms": 3.813875,
+                "p95_ms": 4.134417,
+                "p99_ms": 4.2295
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 736874208,
+                "ops_per_sec": 2171.3339707501336,
+                "p50_ms": 7.06725,
+                "p95_ms": 8.253042,
+                "p99_ms": 10.720375
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 400185208,
+                "ops_per_sec": 3998.1487771532024,
+                "p50_ms": 3.887333,
+                "p95_ms": 4.192833,
+                "p99_ms": 4.7035,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 5,
+      "engine": "zig",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17390,
+          "total": 18030
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:21.950Z",
+        "completed": "2027-01-02T11:12:29.061Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:21.951Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 4.702394459,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 50691250,
+                "ops_per_sec": 19727.270485537443,
+                "p50_ms": 0.035208,
+                "p95_ms": 0.097667,
+                "p99_ms": 0.114583
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 60861334,
+                "ops_per_sec": 131446.34654245336,
+                "p50_ms": 0.09475,
+                "p95_ms": 0.211333,
+                "p99_ms": 0.279583
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 22050625,
+                "ops_per_sec": 13605.056546016269,
+                "p50_ms": 0.069417,
+                "p95_ms": 0.083542,
+                "p99_ms": 0.09675
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 53545542,
+                "ops_per_sec": 44821.6585425543,
+                "p50_ms": 0.248541,
+                "p95_ms": 0.532958,
+                "p99_ms": 0.886334
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 694897667,
+                "ops_per_sec": 287.8121621323561,
+                "p50_ms": 3.208541,
+                "p95_ms": 4.118791,
+                "p99_ms": 4.1765
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 752152542,
+                "ops_per_sec": 2127.2280696486696,
+                "p50_ms": 7.289209,
+                "p95_ms": 8.153791,
+                "p99_ms": 8.396583
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 402354916,
+                "ops_per_sec": 3976.588669293157,
+                "p50_ms": 3.8545,
+                "p95_ms": 4.1965,
+                "p99_ms": 4.528209,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 5,
+      "engine": "hemefox",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17320,
+          "total": 18140
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:30.181Z",
+        "completed": "2027-01-02T11:12:35.347Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:30.181Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "bench_status_score"
+            },
+            "seed_s": 3.082832875,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 51191334,
+                "ops_per_sec": 19534.55637628041,
+                "p50_ms": 0.035875,
+                "p95_ms": 0.093167,
+                "p99_ms": 0.116416
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 59330209,
+                "ops_per_sec": 134838.5609091652,
+                "p50_ms": 0.092375,
+                "p95_ms": 0.2095,
+                "p99_ms": 0.293875
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 18118959,
+                "ops_per_sec": 16557.24260979894,
+                "p50_ms": 0.0585,
+                "p95_ms": 0.073875,
+                "p99_ms": 0.083625
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 53782542,
+                "ops_per_sec": 44624.14587990281,
+                "p50_ms": 0.266208,
+                "p95_ms": 0.568,
+                "p99_ms": 1.059708
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 691682125,
+                "ops_per_sec": 289.15016417404166,
+                "p50_ms": 3.223167,
+                "p95_ms": 4.1785,
+                "p99_ms": 4.222208
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 486804375,
+                "ops_per_sec": 3286.741208930179,
+                "p50_ms": 4.855583,
+                "p95_ms": 5.288958,
+                "p99_ms": 7.635875
+              },
+              "realtime_fanout": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 404999750,
+                "ops_per_sec": 3950.619722604767,
+                "p50_ms": 3.882459,
+                "p95_ms": 4.30225,
+                "p99_ms": 4.902791,
+                "subscribers": 16,
+                "writes": 100,
+                "metric_unit": "deliveries/s"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 5,
+      "engine": "rocksdb",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 16690,
+          "total": 18120
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:36.463Z",
+        "completed": "2027-01-02T11:12:40.145Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:36.464Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "rocksdb",
+              "label": "RocksDB",
+              "version": "11.13.2",
+              "driver": "rocksdb-native",
+              "transport": "embedded, asynchronous sessions",
+              "durability": "WAL, WriteBatch sync=true",
+              "index": "secondary keys, reverse iterator + batch read"
+            },
+            "seed_s": 0.099759917,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 12669208,
+                "ops_per_sec": 78931.53226310595,
+                "p50_ms": 0.012,
+                "p95_ms": 0.01725,
+                "p99_ms": 0.025084
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 42947083,
+                "ops_per_sec": 186275.74776149524,
+                "p50_ms": 0.083,
+                "p95_ms": 0.1055,
+                "p99_ms": 0.174958
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 30196375,
+                "ops_per_sec": 9934.967359492653,
+                "p50_ms": 0.091083,
+                "p95_ms": 0.120333,
+                "p99_ms": 0.297792
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 118460875,
+                "ops_per_sec": 20259.853728076887,
+                "p50_ms": 0.689292,
+                "p95_ms": 1.402792,
+                "p99_ms": 1.730416
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 729804333,
+                "ops_per_sec": 274.0460572190108,
+                "p50_ms": 3.834083,
+                "p95_ms": 4.171,
+                "p99_ms": 4.210333
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 2416993833,
+                "ops_per_sec": 661.9793473010487,
+                "p50_ms": 24.054208,
+                "p95_ms": 29.04925,
+                "p99_ms": 32.004208
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 5,
+      "engine": "sqlite",
+      "suite": "node-compare",
+      "before": [
+        {
+          "idle": 17230,
+          "total": 18010
+        }
+      ],
+      "run": {
+        "suite": "node-compare",
+        "format": 2,
+        "started": "2027-01-02T11:12:41.259Z",
+        "completed": "2027-01-02T11:12:49.011Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:41.260Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "smoke": false,
+        "records": 10000,
+        "clients": 16,
+        "subscribers": 16,
+        "counts": {
+          "warmup_gets": 200,
+          "warmup_ranges": 30,
+          "point_get_1c": 1000,
+          "point_get_nc": 8000,
+          "range_1c": 300,
+          "range_nc": 2400,
+          "write_1c": 200,
+          "write_nc": 1600,
+          "events": 100
+        },
+        "window": 500,
+        "results": [
+          {
+            "info": {
+              "engine": "sqlite",
+              "label": "SQLite",
+              "version": "3.54.0",
+              "driver": "node:sqlite",
+              "index": "SEARCH bench USING INDEX by_status_score (status=? AND score>? AND score<?)",
+              "durability": "WAL, synchronous=FULL, fullfsync=ON",
+              "transport": "worker per connection"
+            },
+            "seed_s": 0.01784325,
+            "inserts_read_back": 1800,
+            "workloads": {
+              "point_get_1c": {
+                "ops": 1000,
+                "errors": 0,
+                "elapsed_ns": 14926208,
+                "ops_per_sec": 66996.2524976203,
+                "p50_ms": 0.0135,
+                "p95_ms": 0.021625,
+                "p99_ms": 0.040041
+              },
+              "point_get_nc": {
+                "ops": 8000,
+                "errors": 0,
+                "elapsed_ns": 41821167,
+                "ops_per_sec": 191290.69258158194,
+                "p50_ms": 0.080291,
+                "p95_ms": 0.1005,
+                "p99_ms": 0.154833
+              },
+              "range_1c": {
+                "ops": 300,
+                "errors": 0,
+                "elapsed_ns": 10351375,
+                "ops_per_sec": 28981.657026240475,
+                "p50_ms": 0.030542,
+                "p95_ms": 0.046041,
+                "p99_ms": 0.059458
+              },
+              "range_nc": {
+                "ops": 2400,
+                "errors": 0,
+                "elapsed_ns": 25838458,
+                "ops_per_sec": 92884.79985918665,
+                "p50_ms": 0.148584,
+                "p95_ms": 0.23575,
+                "p99_ms": 0.280208
+              },
+              "write_1c": {
+                "ops": 200,
+                "errors": 0,
+                "elapsed_ns": 825261458,
+                "ops_per_sec": 242.3474379679561,
+                "p50_ms": 4.047375,
+                "p95_ms": 4.794875,
+                "p99_ms": 6.062417
+              },
+              "write_nc": {
+                "ops": 1600,
+                "errors": 0,
+                "elapsed_ns": 6536809750,
+                "ops_per_sec": 244.7677171574406,
+                "p50_ms": 3.914333,
+                "p95_ms": 20.032541,
+                "p99_ms": 1255.640125
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "engine": "hemefox",
+      "suite": "cold-disk",
+      "before": [
+        {
+          "idle": 17140,
+          "total": 17990
+        }
+      ],
+      "run": {
+        "suite": "cold-disk",
+        "format": 2,
+        "started": "2027-01-02T11:12:50.122Z",
+        "completed": "2027-01-02T11:13:38.580Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:12:50.123Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "phase": "all",
+        "smoke": false,
+        "records": 100000,
+        "clients": 16,
+        "reads": 5000,
+        "queries": 500,
+        "results": [
+          {
+            "blob_bytes": 2048,
+            "window": 1500,
+            "block_cache_mib": 32,
+            "process_restart_per_workload": true,
+            "os_cache": "uncontrolled",
+            "workloads": {
+              "point_get": {
+                "ops": 5000,
+                "errors": 0,
+                "elapsed_ns": 49988375,
+                "ops_per_sec": 100023.2554068821,
+                "p50_ms": 0.166,
+                "p95_ms": 0.231375,
+                "p99_ms": 0.316792
+              },
+              "range": {
+                "ops": 500,
+                "errors": 0,
+                "elapsed_ns": 20129959,
+                "ops_per_sec": 24838.600019006495,
+                "p50_ms": 0.474708,
+                "p95_ms": 1.117542,
+                "p99_ms": 1.627166
+              }
+            },
+            "seed_s": 47.832538125,
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "cold_status_score"
+            },
+            "disk_bytes": 705728839,
+            "disk_to_cache": 21.03235837817192,
+            "blob_to_cache": 6.103515625
+          }
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "engine": "zig",
+      "suite": "cold-disk",
+      "before": [
+        {
+          "idle": 17470,
+          "total": 17970
+        }
+      ],
+      "run": {
+        "suite": "cold-disk",
+        "format": 2,
+        "started": "2027-01-02T11:13:39.679Z",
+        "completed": "2027-01-02T11:14:34.547Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:13:39.680Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "phase": "all",
+        "smoke": false,
+        "records": 100000,
+        "clients": 16,
+        "reads": 5000,
+        "queries": 500,
+        "results": [
+          {
+            "blob_bytes": 2048,
+            "window": 1500,
+            "block_cache_mib": 32,
+            "process_restart_per_workload": true,
+            "os_cache": "uncontrolled",
+            "workloads": {
+              "point_get": {
+                "ops": 5000,
+                "errors": 0,
+                "elapsed_ns": 53945834,
+                "ops_per_sec": 92685.56307795705,
+                "p50_ms": 0.162041,
+                "p95_ms": 0.258833,
+                "p99_ms": 0.472542
+              },
+              "range": {
+                "ops": 500,
+                "errors": 0,
+                "elapsed_ns": 21761917,
+                "ops_per_sec": 22975.917057307037,
+                "p50_ms": 0.43225,
+                "p95_ms": 1.971667,
+                "p99_ms": 3.754917
+              }
+            },
+            "seed_s": 53.481927041,
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "cold_status_score"
+            },
+            "disk_bytes": 476402265,
+            "disk_to_cache": 14.197893887758255,
+            "blob_to_cache": 6.103515625
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "zig",
+      "suite": "cold-disk",
+      "before": [
+        {
+          "idle": 17400,
+          "total": 17960
+        }
+      ],
+      "run": {
+        "suite": "cold-disk",
+        "format": 2,
+        "started": "2027-01-02T11:14:35.645Z",
+        "completed": "2027-01-02T11:15:30.524Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:14:35.646Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "phase": "all",
+        "smoke": false,
+        "records": 100000,
+        "clients": 16,
+        "reads": 5000,
+        "queries": 500,
+        "results": [
+          {
+            "blob_bytes": 2048,
+            "window": 1500,
+            "block_cache_mib": 32,
+            "process_restart_per_workload": true,
+            "os_cache": "uncontrolled",
+            "workloads": {
+              "point_get": {
+                "ops": 5000,
+                "errors": 0,
+                "elapsed_ns": 51659542,
+                "ops_per_sec": 96787.54023796805,
+                "p50_ms": 0.160458,
+                "p95_ms": 0.232084,
+                "p99_ms": 0.564291
+              },
+              "range": {
+                "ops": 500,
+                "errors": 0,
+                "elapsed_ns": 21181584,
+                "ops_per_sec": 23605.411191155486,
+                "p50_ms": 0.406041,
+                "p95_ms": 1.766958,
+                "p99_ms": 3.651416
+              }
+            },
+            "seed_s": 53.540063375,
+            "info": {
+              "engine": "zig",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Zig 8d57d98",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "cold_status_score"
+            },
+            "disk_bytes": 476403394,
+            "disk_to_cache": 14.19792753458023,
+            "blob_to_cache": 6.103515625
+          }
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "engine": "hemefox",
+      "suite": "cold-disk",
+      "before": [
+        {
+          "idle": 17170,
+          "total": 17950
+        }
+      ],
+      "run": {
+        "suite": "cold-disk",
+        "format": 2,
+        "started": "2027-01-02T11:15:31.621Z",
+        "completed": "2027-01-02T11:16:20.648Z",
+        "host": {
+          "node": "v26.13.0",
+          "platform": "darwin",
+          "release": "25.4.0",
+          "arch": "arm64",
+          "cpu": "Apple M5 Max",
+          "logical_cpus": 18,
+          "memory_bytes": 51539607552,
+          "storage": {
+            "observed_at": "2027-01-02T11:15:31.622Z",
+            "filesystem": "APFS",
+            "medium": "SSD",
+            "location": "Internal",
+            "protocol": "Apple Fabric",
+            "bytes": 1995165736960
+          }
+        },
+        "phase": "all",
+        "smoke": false,
+        "records": 100000,
+        "clients": 16,
+        "reads": 5000,
+        "queries": 500,
+        "results": [
+          {
+            "blob_bytes": 2048,
+            "window": 1500,
+            "block_cache_mib": 32,
+            "process_restart_per_workload": true,
+            "os_cache": "uncontrolled",
+            "workloads": {
+              "point_get": {
+                "ops": 5000,
+                "errors": 0,
+                "elapsed_ns": 50165584,
+                "ops_per_sec": 99669.92510243675,
+                "p50_ms": 0.16275,
+                "p95_ms": 0.228041,
+                "p99_ms": 0.30875
+              },
+              "range": {
+                "ops": 500,
+                "errors": 0,
+                "elapsed_ns": 19740000,
+                "ops_per_sec": 25329.280648429583,
+                "p50_ms": 0.485916,
+                "p95_ms": 1.080459,
+                "p99_ms": 1.592417
+              }
+            },
+            "seed_s": 48.384871125,
+            "info": {
+              "engine": "hemefox",
+              "driver": "@hemefox/sdk",
+              "transport": "WebSocket",
+              "label": "Hemefox",
+              "durability": "WAL group commit, F_FULLFSYNC requested",
+              "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+              "access": "loopback dev, unindexed scan threshold 0",
+              "index": "cold_status_score"
+            },
+            "disk_bytes": 706414132,
+            "disk_to_cache": 21.05278170108795,
+            "blob_to_cache": 6.103515625
+          }
+        ]
+      }
+    }
+  ],
+  "summary": [
+    {
+      "suite": "node-compare",
+      "info": {
+        "engine": "hemefox",
+        "driver": "@hemefox/sdk",
+        "transport": "WebSocket",
+        "label": "Hemefox",
+        "durability": "WAL group commit, F_FULLFSYNC requested",
+        "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+        "access": "loopback dev, unindexed scan threshold 0",
+        "index": "bench_status_score"
+      },
+      "runs": 6,
+      "rates": {
+        "point_get_1c": {
+          "ops_per_sec": 19784.104751476265,
+          "p50_ms": 0.0349585,
+          "p95_ms": 0.0958125,
+          "p99_ms": 0.11443700000000001
+        },
+        "point_get_nc": {
+          "ops_per_sec": 133880.5629277106,
+          "p50_ms": 0.093958,
+          "p95_ms": 0.20866649999999998,
+          "p99_ms": 0.28089549999999996
+        },
+        "range_1c": {
+          "ops_per_sec": 16720.70509258106,
+          "p50_ms": 0.056604,
+          "p95_ms": 0.0732085,
+          "p99_ms": 0.08422950000000001
+        },
+        "range_nc": {
+          "ops_per_sec": 47058.07680808953,
+          "p50_ms": 0.257375,
+          "p95_ms": 0.5491455,
+          "p99_ms": 1.040583
+        },
+        "write_1c": {
+          "ops_per_sec": 278.29069158566494,
+          "p50_ms": 3.8122499999999997,
+          "p95_ms": 4.187854,
+          "p99_ms": 4.2594785
+        },
+        "write_nc": {
+          "ops_per_sec": 3256.410011773922,
+          "p50_ms": 4.885687,
+          "p95_ms": 5.285771,
+          "p99_ms": 7.719917
+        },
+        "realtime_fanout": {
+          "ops_per_sec": 3988.2133613288674,
+          "p50_ms": 3.8569164999999996,
+          "p95_ms": 4.162667,
+          "p99_ms": 4.419042
+        }
+      }
+    },
+    {
+      "suite": "node-compare",
+      "info": {
+        "engine": "zig",
+        "driver": "@hemefox/sdk",
+        "transport": "WebSocket",
+        "label": "Zig 8d57d98",
+        "durability": "WAL group commit, F_FULLFSYNC requested",
+        "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+        "access": "loopback dev, unindexed scan threshold 0",
+        "index": "bench_status_score"
+      },
+      "runs": 6,
+      "rates": {
+        "point_get_1c": {
+          "ops_per_sec": 20119.555523656796,
+          "p50_ms": 0.0343955,
+          "p95_ms": 0.095771,
+          "p99_ms": 0.112208
+        },
+        "point_get_nc": {
+          "ops_per_sec": 133294.86229568167,
+          "p50_ms": 0.09475,
+          "p95_ms": 0.205021,
+          "p99_ms": 0.2810415
+        },
+        "range_1c": {
+          "ops_per_sec": 14248.07743956523,
+          "p50_ms": 0.067625,
+          "p95_ms": 0.0813335,
+          "p99_ms": 0.093208
+        },
+        "range_nc": {
+          "ops_per_sec": 45185.94199371888,
+          "p50_ms": 0.260896,
+          "p95_ms": 0.550354,
+          "p99_ms": 0.933458
+        },
+        "write_1c": {
+          "ops_per_sec": 288.3914188747039,
+          "p50_ms": 3.1981455,
+          "p95_ms": 4.1218955,
+          "p99_ms": 4.170896
+        },
+        "write_nc": {
+          "ops_per_sec": 2063.5615058137937,
+          "p50_ms": 7.908250000000001,
+          "p95_ms": 8.2290835,
+          "p99_ms": 8.5223335
+        },
+        "realtime_fanout": {
+          "ops_per_sec": 3982.693602789801,
+          "p50_ms": 3.856167,
+          "p95_ms": 4.1732915,
+          "p99_ms": 4.591938000000001
+        }
+      }
+    },
+    {
+      "suite": "node-compare",
+      "info": {
+        "engine": "pg",
+        "label": "PostgreSQL",
+        "version": "16.16",
+        "driver": "pg",
+        "transport": "loopback TCP",
+        "durability": "fsync=on, synchronous_commit=on, wal_sync_method=fsync_writethrough",
+        "index": "B-tree (status, score DESC)"
+      },
+      "runs": 6,
+      "rates": {
+        "point_get_1c": {
+          "ops_per_sec": 20730.358549769313,
+          "p50_ms": 0.04725,
+          "p95_ms": 0.067833,
+          "p99_ms": 0.08475
+        },
+        "point_get_nc": {
+          "ops_per_sec": 106162.52629076308,
+          "p50_ms": 0.1180005,
+          "p95_ms": 0.25000049999999996,
+          "p99_ms": 0.4782295
+        },
+        "range_1c": {
+          "ops_per_sec": 10927.69958921918,
+          "p50_ms": 0.086542,
+          "p95_ms": 0.1039585,
+          "p99_ms": 0.13064599999999998
+        },
+        "range_nc": {
+          "ops_per_sec": 49851.295391240885,
+          "p50_ms": 0.2223125,
+          "p95_ms": 0.4770625,
+          "p99_ms": 1.576771
+        },
+        "write_1c": {
+          "ops_per_sec": 277.0082517096909,
+          "p50_ms": 3.8394795000000004,
+          "p95_ms": 4.1599585,
+          "p99_ms": 4.2362705
+        },
+        "write_nc": {
+          "ops_per_sec": 2145.7898078658936,
+          "p50_ms": 7.0952915,
+          "p95_ms": 8.313333499999999,
+          "p99_ms": 11.0126255
+        },
+        "realtime_fanout": {
+          "ops_per_sec": 3998.0263980066175,
+          "p50_ms": 3.8954370000000003,
+          "p95_ms": 4.184479,
+          "p99_ms": 4.3560625
+        }
+      }
+    },
+    {
+      "suite": "node-compare",
+      "info": {
+        "engine": "redis",
+        "label": "Redis",
+        "version": "8.6.10",
+        "driver": "ioredis",
+        "durability": "AOF, appendfsync always",
+        "index": "sorted set per status, ZREVRANGEBYSCORE + MGET",
+        "transport": "loopback TCP"
+      },
+      "runs": 6,
+      "rates": {
+        "point_get_1c": {
+          "ops_per_sec": 26221.8923801212,
+          "p50_ms": 0.029042,
+          "p95_ms": 0.06422900000000001,
+          "p99_ms": 0.0736465
+        },
+        "point_get_nc": {
+          "ops_per_sec": 152966.31819656133,
+          "p50_ms": 0.0877505,
+          "p95_ms": 0.179,
+          "p99_ms": 0.2008335
+        },
+        "range_1c": {
+          "ops_per_sec": 13626.969397733104,
+          "p50_ms": 0.0705205,
+          "p95_ms": 0.0820205,
+          "p99_ms": 0.091167
+        },
+        "range_nc": {
+          "ops_per_sec": 41348.6594134394,
+          "p50_ms": 0.3265,
+          "p95_ms": 0.6461669999999999,
+          "p99_ms": 1.3257705
+        },
+        "write_1c": {
+          "ops_per_sec": 274.1849302166786,
+          "p50_ms": 3.7863125,
+          "p95_ms": 4.1763545,
+          "p99_ms": 4.225312000000001
+        },
+        "write_nc": {
+          "ops_per_sec": 2114.4590152792853,
+          "p50_ms": 7.507292,
+          "p95_ms": 8.6511455,
+          "p99_ms": 9.578375000000001
+        },
+        "realtime_fanout": {
+          "ops_per_sec": 4003.7380711893707,
+          "p50_ms": 3.8521460000000003,
+          "p95_ms": 4.1376875,
+          "p99_ms": 4.3976665
+        }
+      }
+    },
+    {
+      "suite": "node-compare",
+      "info": {
+        "engine": "sqlite",
+        "label": "SQLite",
+        "version": "3.54.0",
+        "driver": "node:sqlite",
+        "index": "SEARCH bench USING INDEX by_status_score (status=? AND score>? AND score<?)",
+        "durability": "WAL, synchronous=FULL, fullfsync=ON",
+        "transport": "worker per connection"
+      },
+      "runs": 6,
+      "rates": {
+        "point_get_1c": {
+          "ops_per_sec": 67386.41349534274,
+          "p50_ms": 0.013125,
+          "p95_ms": 0.02075,
+          "p99_ms": 0.039625
+        },
+        "point_get_nc": {
+          "ops_per_sec": 193936.79165703518,
+          "p50_ms": 0.0789375,
+          "p95_ms": 0.1010415,
+          "p99_ms": 0.1559585
+        },
+        "range_1c": {
+          "ops_per_sec": 28521.52803773838,
+          "p50_ms": 0.031583,
+          "p95_ms": 0.046896,
+          "p99_ms": 0.0571255
+        },
+        "range_nc": {
+          "ops_per_sec": 93514.35925719707,
+          "p50_ms": 0.144375,
+          "p95_ms": 0.2355,
+          "p99_ms": 0.301083
+        },
+        "write_1c": {
+          "ops_per_sec": 242.96100834905525,
+          "p50_ms": 4.0375,
+          "p95_ms": 4.5765,
+          "p99_ms": 5.97575
+        },
+        "write_nc": {
+          "ops_per_sec": 234.77905557390804,
+          "p50_ms": 3.926229,
+          "p95_ms": 18.977562499999998,
+          "p99_ms": 1542.487875
+        }
+      }
+    },
+    {
+      "suite": "node-compare",
+      "info": {
+        "engine": "rocksdb",
+        "label": "RocksDB",
+        "version": "11.13.2",
+        "driver": "rocksdb-native",
+        "transport": "embedded, asynchronous sessions",
+        "durability": "WAL, WriteBatch sync=true",
+        "index": "secondary keys, reverse iterator + batch read"
+      },
+      "runs": 6,
+      "rates": {
+        "point_get_1c": {
+          "ops_per_sec": 78426.80306864197,
+          "p50_ms": 0.011896,
+          "p95_ms": 0.017271,
+          "p99_ms": 0.0259375
+        },
+        "point_get_nc": {
+          "ops_per_sec": 185692.32210748756,
+          "p50_ms": 0.08302100000000001,
+          "p95_ms": 0.1058955,
+          "p99_ms": 0.179229
+        },
+        "range_1c": {
+          "ops_per_sec": 10006.437649338524,
+          "p50_ms": 0.089083,
+          "p95_ms": 0.1167295,
+          "p99_ms": 0.353292
+        },
+        "range_nc": {
+          "ops_per_sec": 20050.385324157665,
+          "p50_ms": 0.6895625000000001,
+          "p95_ms": 1.437875,
+          "p99_ms": 1.8122915000000002
+        },
+        "write_1c": {
+          "ops_per_sec": 269.5014346293242,
+          "p50_ms": 3.852062,
+          "p95_ms": 4.1667085,
+          "p99_ms": 4.219104
+        },
+        "write_nc": {
+          "ops_per_sec": 697.8648622487957,
+          "p50_ms": 22.515146,
+          "p95_ms": 28.410958,
+          "p99_ms": 31.469125
+        }
+      }
+    },
+    {
+      "suite": "cold-disk",
+      "info": {
+        "engine": "hemefox",
+        "driver": "@hemefox/sdk",
+        "transport": "WebSocket",
+        "label": "Hemefox",
+        "durability": "WAL group commit, F_FULLFSYNC requested",
+        "server_sha256": "4540a2fe3c4358e6964bcba49c02360909b57725bf7edd032e4e96a443aaefe6",
+        "access": "loopback dev, unindexed scan threshold 0",
+        "index": "cold_status_score"
+      },
+      "runs": 2,
+      "rates": {
+        "point_get": {
+          "ops_per_sec": 99846.59025465943,
+          "p50_ms": 0.164375,
+          "p95_ms": 0.229708,
+          "p99_ms": 0.312771
+        },
+        "range": {
+          "ops_per_sec": 25083.94033371804,
+          "p50_ms": 0.480312,
+          "p95_ms": 1.0990005,
+          "p99_ms": 1.6097915
+        }
+      },
+      "disk_bytes": 706071485.5
+    },
+    {
+      "suite": "cold-disk",
+      "info": {
+        "engine": "zig",
+        "driver": "@hemefox/sdk",
+        "transport": "WebSocket",
+        "label": "Zig 8d57d98",
+        "durability": "WAL group commit, F_FULLFSYNC requested",
+        "server_sha256": "88c189a04e161f53573681259c53f3c7015374a08d62206a0320993557c41732",
+        "access": "loopback dev, unindexed scan threshold 0",
+        "index": "cold_status_score"
+      },
+      "runs": 2,
+      "rates": {
+        "point_get": {
+          "ops_per_sec": 94736.55165796255,
+          "p50_ms": 0.1612495,
+          "p95_ms": 0.2454585,
+          "p99_ms": 0.5184165000000001
+        },
+        "range": {
+          "ops_per_sec": 23290.66412423126,
+          "p50_ms": 0.4191455,
+          "p95_ms": 1.8693125,
+          "p99_ms": 3.7031665
+        }
+      },
+      "disk_bytes": 476402829.5
+    }
+  ]
+}
