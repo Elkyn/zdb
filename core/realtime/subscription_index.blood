@@ -234,30 +234,12 @@ pub fn SubscriptionIndex.lookup_candidates(
     let has_field_preds = !idx.watched_fields_by_col.is_empty()
     let has_wildcards = !idx.by_wildcard_prefix.is_empty()
 
-    // Fast-path: exact-path subscribers only (no dedup set or ancestor key allocs needed)
-    if !has_collection && !has_field_preds && !has_wildcards {
-        if idx.by_exact_path.get_view_str(ev.record_path.bytes) is .Some(bucket) {
-            let out: Vec<u64> = Vec.with_capacity(bucket.len())
-            for sid in bucket {
-                out.push(sid)
-            }
-            idx.total_candidates_evaluated = idx.total_candidates_evaluated + out.len()
-            return out
-        }
-        return Vec.new()
-    }
-
-    let seen: Set<u64> = Set.new()
+    // Registration assigns a subscription to exactly one bucket family.
+    // A path and each of its ancestors are visited once, so only the
+    // predicate index needs to merge hits (before/after and array elements).
     let out: Vec<u64> = Vec.new()
-
-    // 1. Exact-path subscribers
     if idx.by_exact_path.get_view_str(ev.record_path.bytes) is .Some(bucket) {
-        for sid in bucket {
-            if !seen.contains(sid) {
-                seen.insert(sid)
-                out.push(sid)
-            }
-        }
+        out.append_copy(bucket)
     }
 
     // 2. Direct collection & field-predicate subscribers on parent collection
@@ -268,17 +250,13 @@ pub fn SubscriptionIndex.lookup_candidates(
             if has_collection {
                 if idx.by_collection.index_of_slice_opt(col_key.view_of()) is .Some(bi) {
                     let bvals = idx.by_collection.values_view()[bi]
-                    for sid in bvals {
-                        if !seen.contains(sid) {
-                            seen.insert(sid)
-                            out.push(sid)
-                        }
-                    }
+                    out.append_copy(bvals)
                 }
             }
 
             if has_field_preds {
                 if idx.watched_fields_by_col.index_of_slice_opt(col_key.view_of()) is .Some(wi) {
+                    let seen: Set<u64> = Set.new()
                     let wfields = idx.watched_fields_by_col.values_view()[wi]
                     for wf in wfields {
                         if ev.before_indexed_fields is .Object(_) {
@@ -314,12 +292,7 @@ pub fn SubscriptionIndex.lookup_candidates(
             let anc_key = build_collection_key(ev.partition_id, anc.bytes)
             if idx.by_wildcard_prefix.index_of_slice_opt(anc_key.view_of()) is .Some(wi) {
                 let bvals = idx.by_wildcard_prefix.values_view()[wi]
-                for sid in bvals {
-                    if !seen.contains(sid) {
-                        seen.insert(sid)
-                        out.push(sid)
-                    }
-                }
+                out.append_copy(bvals)
             }
             cur_opt = anc.parent()
         }
@@ -349,8 +322,7 @@ priv fn SubscriptionIndex.collect_field_candidates(
         if idx.by_field_predicate.index_of_slice_opt(pkey.view_of()) is .Some(pi) {
             let bvals = idx.by_field_predicate.values_view()[pi]
             for sid in bvals {
-                if !seen.contains(sid) {
-                    seen.insert(sid)
+                if seen.insert(sid) {
                     out.push(sid)
                 }
             }
@@ -370,8 +342,7 @@ priv fn SubscriptionIndex.collect_field_candidates(
                 if idx.by_field_predicate.index_of_slice_opt(pkey.view_of()) is .Some(pi) {
                     let bvals = idx.by_field_predicate.values_view()[pi]
                     for sid in bvals {
-                        if !seen.contains(sid) {
-                            seen.insert(sid)
+                        if seen.insert(sid) {
                             out.push(sid)
                         }
                     }
@@ -631,4 +602,54 @@ test "SubscriptionIndex routes writes only to matching candidate subscriptions a
     assert idx.unregister_subscription(2u64)
     assert idx.subscription_count() == 3
     assert !idx.unregister_subscription(2u64)
+}
+
+test "SubscriptionIndex combines disjoint paths and deduplicates repeated predicate hits after re-registration" {
+    let idx = SubscriptionIndex.new()
+    let col = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+    let path = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    for id in 1u64..6u64 {
+        idx.register_subscription(SubscriptionSpec {
+            sub_id: id, class: .ClassA, partition_id: "acme",
+            collection_prefix: col.clone(),
+        })
+    }
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 1u64, class: .ClassA, partition_id: "acme",
+        collection_prefix: col.clone(), exact_path: .Some(path.clone()),
+    })
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 2u64, class: .ClassC, partition_id: "acme",
+        collection_prefix: col.clone(), is_wide_wildcard: true,
+    })
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 3u64, class: .ClassC, partition_id: "acme",
+        collection_prefix: zdb_core.model.path.Path.parse("/orgs/acme")?, is_wide_wildcard: true,
+    })
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 4u64, class: .ClassB, partition_id: "acme",
+        collection_prefix: col.clone(),
+        filters: [zdb_core.codec.wire_codec.QueryFilter {
+            field: "status", op: .In, value: .Array([
+                zdb_core.model.value.Value.String("open"), zdb_core.model.value.Value.String("closed"),
+                zdb_core.model.value.Value.String("open"),
+            ].to_vec()),
+        }].to_vec(),
+    })
+    let ev = zdb_core.model.mutation.ChangeEvent {
+        partition_id: "acme", revision: 2u64, ordinal: 0u32, tx_id: 2u64,
+        mutation_id: "m2", record_path: path.clone(), op: .Update, changed_fields: Vec.new(),
+        before_indexed_fields: zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "status", value: .String("open") },
+        ])?,
+        after_or_delta: zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "status", value: .String("closed") },
+        ])?,
+    }
+    let cands = idx.lookup_candidates(ev)
+    assert cands.len() == 5u64
+    for id in 1u64..6u64 { assert cands.contains(id) }
+    assert idx.unregister_subscription(4u64)
+    let next = idx.lookup_candidates(ev)
+    assert next.len() == 4u64 && !next.contains(4u64)
 }

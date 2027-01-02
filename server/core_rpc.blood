@@ -886,7 +886,7 @@ pub fn CoreRpcHandle.close(move h: CoreRpcHandle) needs { std.sys.Net, std.sys.P
         listen_port: _,
     } = move h
     std.sync.Shared.release_mutex_with(move peers_mu) { move pt => close_peers_table(move pt) }
-    std.sync.Shared.release_mutex(move realtime_engine)
+    std.sync.Shared.release_mutex_with(move realtime_engine) { move rt => rt.close() }
     std.sync.Shared.release_atomic(move ev_lost)
     std.sync.Shared.release_with(move ev_ch) { move ch =>
         std.sync.Channel.close_drain(move ch) { move _ => {} }

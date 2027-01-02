@@ -76,7 +76,7 @@ priv fn apply_drain_to_mirrors(
 ) {
     assert dr.force_resync is .None
     for it in dr.items.view_of() {
-        match it.payload {
+        match it.payload() {
             .ChangeEvent(ev) => {
                 if ev.op == .Delete {
                     let _ = mirror_a.remove(ev.record_path.bytes)
@@ -203,6 +203,7 @@ pub fn run_realtime_seed(seed: u64) fails {
                     max_subscriptions_per_tenant: 64u64,
                 },
             })
+            defer rt.close()
 
             rt.register_connection(1u64, "acme")
             rt.register_connection(2u64, "acme")
@@ -378,7 +379,7 @@ pub fn run_realtime_seed(seed: u64) fails {
 
                     let dr2 = rt.drain_connection(2u64)?
                     for it in dr2.items.view_of() {
-                        if it.payload is .Invalidate(_) {
+                        if it.payload() is .Invalidate(_) {
                             class_c_signals = class_c_signals + 1u64
                         }
                     }
@@ -393,7 +394,7 @@ pub fn run_realtime_seed(seed: u64) fails {
 
             let dr2_final = rt.drain_connection(2u64)?
             for it in dr2_final.items.view_of() {
-                if it.payload is .Invalidate(_) {
+                if it.payload() is .Invalidate(_) {
                     class_c_signals = class_c_signals + 1u64
                 }
             }
@@ -499,7 +500,7 @@ pub fn run_realtime_seed(seed: u64) fails {
             clk.advance_ms(50i64)
             let dr_rev1 = rt.drain_connection(1u64)?
             for it in dr_rev1.items.view_of() {
-                match it.payload {
+                match it.payload() {
                     .ChangeEvent(ev) => {
                         if ev.record_path.bytes == "/orgs/acme/posts/p_classified" ||
                             ev.record_path.bytes == "/orgs/acme/posts/p_after_revoke"

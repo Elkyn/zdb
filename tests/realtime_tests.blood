@@ -99,6 +99,7 @@ test "realtime: RealtimeEngine Class A gap-free snapshot and replay, (rev, ordin
         let prh = zdb_server.http_ws.make_prh_state(pe)
         provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
             let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt.close()
             rt.register_connection(1u64, "acme")
 
             // Commit p1 at rev=1
@@ -273,6 +274,7 @@ test "realtime: Class B top-K snapshot and replay, enter, exit with K+1 refill, 
                     max_pending_bytes: 64u64 * 1024u64,
                 },
             })
+            defer rt.close()
 
             rt.register_connection(1u64, "acme")
             rt.register_connection(2u64, "acme")
@@ -373,14 +375,14 @@ test "realtime: Class B top-K snapshot and replay, enter, exit with K+1 refill, 
             for cid in cids {
                 let d = rt.drain_connection(cid)?
                 assert d.items.len() == 2u64
-                match d.items[0].payload {
+                match d.items[0].payload() {
                     .ViewDelta(vd) => {
                         assert vd.kind == .Exit
                         assert vd.record_path.bytes == "/orgs/acme/posts/p2"
                     }
                     _ => assert false,
                 }
-                match d.items[1].payload {
+                match d.items[1].payload() {
                     .ViewDelta(vd) => {
                         assert vd.kind == .Enter
                         assert vd.record_path.bytes == "/orgs/acme/posts/p4"
@@ -401,14 +403,14 @@ test "realtime: Class B top-K snapshot and replay, enter, exit with K+1 refill, 
 
             let d_refill = rt.drain_connection(1u64)?
             assert d_refill.items.len() == 2u64
-            match d_refill.items[0].payload {
+            match d_refill.items[0].payload() {
                 .ViewDelta(vd) => {
                     assert vd.kind == .Exit
                     assert vd.record_path.bytes == "/orgs/acme/posts/p4"
                 }
                 _ => assert false,
             }
-            match d_refill.items[1].payload {
+            match d_refill.items[1].payload() {
                 .ViewDelta(vd) => {
                     assert vd.kind == .Refill
                     assert vd.record_path.bytes == "/orgs/acme/posts/p2"
@@ -472,6 +474,7 @@ test "realtime: Class C throttled invalidation debounced across burst writes" {
                 coalesce_window_ns: 0u64,
                 class_c_throttle_ns: 50u64 * zdb_core.realtime.types.ns_per_ms,
             })
+            defer rt.close()
 
             rt.register_connection(1u64, "acme")
             let sub_c = rt.subscribe_class_c(
@@ -503,7 +506,7 @@ test "realtime: Class C throttled invalidation debounced across burst writes" {
             // Drain within throttle window -> only the initial leading-edge InvalidateSignal (rev 1) emitted
             let d1 = rt.drain_connection(1u64)?
             assert d1.items.len() == 1u64
-            match d1.items[0].payload {
+            match d1.items[0].payload() {
                 .Invalidate(sig) => assert sig.revision == 1u64,
                 _ => assert false,
             }
@@ -512,7 +515,7 @@ test "realtime: Class C throttled invalidation debounced across burst writes" {
             clk.advance_ms(50i64)
             let d2 = rt.drain_connection(1u64)?
             assert d2.items.len() == 1u64
-            match d2.items[0].payload {
+            match d2.items[0].payload() {
                 .Invalidate(sig) => assert sig.revision == 5u64,
                 _ => assert false,
             }
@@ -580,6 +583,7 @@ test "realtime: live ACL revocation drops buffered deltas in Coalescer and Backp
                     max_pending_bytes: 64u64 * 1024u64,
                 },
             })
+            defer rt.close()
 
             rt.register_connection(1u64, "acme")
             let alice_rt = make_rt_auth("alice", tracker.current_version())
@@ -685,6 +689,7 @@ test "realtime: slow-client backpressure bounds pending_socket_bytes and emits F
                     max_pending_bytes: max_pending,
                 },
             })
+            defer rt.close()
 
             rt.register_connection(1u64, "acme")
             let sub_a = rt.subscribe_class_a(
@@ -797,6 +802,7 @@ test "realtime: rapid burst into Coalescer and BackpressureManager with mid-burs
                             max_tenant_pending_bytes: 2u64 * 1024u64 * 1024u64,
                         },
                     })
+                    defer rt.close()
 
                     rt.register_connection(1u64, "acme")
                     rt.register_connection(2u64, "acme")
@@ -888,7 +894,7 @@ test "realtime: rapid burst into Coalescer and BackpressureManager with mid-burs
                     for alice_conn in alice_conns {
                         let dr = rt.drain_connection(alice_conn)?
                         for it in dr.items {
-                            match it.payload {
+                            match it.payload() {
                                 .ChangeEvent(_) => assert false,
                                 .ViewDelta(vd) => assert vd.kind == .Exit,
                                 .Invalidate(_) => assert false,
@@ -947,6 +953,7 @@ test "realtime: slow client overload triggers FORCE_RESYNC with bounded memory w
                     max_tenant_pending_bytes: max_tenant_bytes,
                 },
             })
+            defer rt.close()
 
             rt.register_connection(1u64, "tenant_a")
             rt.register_connection(2u64, "tenant_a")
@@ -1346,6 +1353,7 @@ test "realtime: redacts unauthorized before_indexed_fields and stops delivery af
         let prh = zdb_server.http_ws.make_prh_state(pe)
         provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
             let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt.close()
             rt.register_connection(1u64, "acme")
 
             let alice_ctx = make_ctx_auth("alice", 1u64)
@@ -1486,6 +1494,7 @@ test "realtime: RealtimeEngine.subscribeClassA redacts unauthorized before_index
         let prh = zdb_server.http_ws.make_prh_state(pe)
         provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
             let rt_eng = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt_eng.close()
             let alice_ctx = make_ctx_auth("alice", 1u64)
             let bob_rt = make_rt_auth("bob", 1u64)
 
@@ -1602,6 +1611,7 @@ test "realtime: RealtimeEngine Class B and Class C subscriptions stop delivering
         let prh = zdb_server.http_ws.make_prh_state(pe)
         provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
             let rt_eng = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt_eng.close()
             rt_eng.register_connection(1u64, "acme")
 
             let bob_rt = make_rt_auth("bob", 1u64, .Some(1_700_000_005i64))

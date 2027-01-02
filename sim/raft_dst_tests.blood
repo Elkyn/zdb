@@ -23,7 +23,7 @@ priv fn SimNodeRuntime.close(move rt_state: SimNodeRuntime, move sim_io: zdb_cor
         pe,
         rt_host,
         rt_chan,
-        rt: _,
+        rt,
         raft,
     } = move rt_state
 
@@ -31,6 +31,7 @@ priv fn SimNodeRuntime.close(move rt_state: SimNodeRuntime, move sim_io: zdb_cor
         zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
     } {
         raft.close()
+        rt.close()
         rt_host.close()
         std.sync.Channel.release(move rt_chan)
         pe.close()
@@ -197,6 +198,7 @@ priv fn start_node_runtime(
             .Ok(rn) => move rn,
             .Err(e) => {
                 rt_host.close()
+                rt.close()
                 std.sync.Channel.release(move rt_chan)
                 pe.close()
                 ms.close()
@@ -629,7 +631,7 @@ pub fn run_raft_seed(seed: u64) fails {
                         nodes[li].runtime[0].rt.drain_connection(1u64)?
                     }
                     for it in dr.items.view_of() {
-                        if it.payload is .ChangeEvent(ev) {
+                        if it.payload() is .ChangeEvent(ev) {
                             assert !rt_seen_revs.contains(ev.revision)
                             let _ = rt_seen_revs.insert(ev.revision)
                             if ev.revision > rt_last_cursor.revision {
@@ -992,7 +994,7 @@ pub fn run_raft_seed(seed: u64) fails {
                 }
                 let saw_final_rt = false
                 for it in dr2.items.view_of() {
-                    if it.payload is .ChangeEvent(ev) {
+                    if it.payload() is .ChangeEvent(ev) {
                         assert !rt_seen_revs.contains(ev.revision)
                         let _ = rt_seen_revs.insert(ev.revision)
                         if ev.record_path.bytes == pstr {

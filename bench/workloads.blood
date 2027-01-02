@@ -1010,6 +1010,7 @@ fn run_w6(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
     let rss_end: Option<u64> = .None
     provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+        defer rt.close()
         tracker.reset()
         let t0 = zdb_bench.stats.now_ns()
 
@@ -1133,6 +1134,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
 
     provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(rt_cfg)
+        defer rt.close()
         let c: u64 = 0u64
         while c < n_conns {
             rt.register_connection(c + 1u64, "acme")
@@ -1180,7 +1182,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
             rt.tick() catch { _ => assert false }
             let dc: u64 = 0u64
             while dc < n_conns {
-                let _ = rt.backpressure.drain_connection(dc + 1u64)
+                rt.backpressure.drain_connection(dc + 1u64).close()
                 dc = dc + 1u64
             }
             rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
@@ -1260,6 +1262,7 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
 
     provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(rt_cfg)
+        defer rt.close()
         let s: u64 = 0u64
         while s < n_subs {
             let cid = s + 1u64
@@ -1289,7 +1292,7 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
             rt.tick() catch { _ => assert false }
             let di: u64 = 0u64
             while di < n_subs {
-                let _ = rt.backpressure.drain_connection(di + 1u64)
+                rt.backpressure.drain_connection(di + 1u64).close()
                 di = di + 1u64
             }
             rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
@@ -1357,6 +1360,7 @@ fn run_w9(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
 
         provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
             let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt.close()
             rt.register_connection(1u64, "acme")
             let init_out = rt.subscribe_class_a(1u64, posts_col, .DirectCollection, .None, .None) catch { _ => assert false }
             let old_cursor = match init_out {

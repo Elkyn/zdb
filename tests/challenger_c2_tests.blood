@@ -1815,6 +1815,7 @@ test "c2.realtime: backpressure bounds and auth-generation revocation" {
                     max_subscriptions_per_tenant: 64u64,
                 },
             })
+            defer rt.close()
 
             rt.register_connection(1u64, "t1")
             rt.register_connection(2u64, "t1")

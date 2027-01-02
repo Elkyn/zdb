@@ -88,6 +88,7 @@ test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry,
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         // Seed p1 at revision 1
@@ -202,6 +203,7 @@ test "Realtime Class A exact_path subscription, replay, and unsubscribe" {
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let target = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?

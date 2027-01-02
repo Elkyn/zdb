@@ -401,6 +401,7 @@ priv fn run_phases_resume_to_e(
             zdb_sim.PartitionRealtimeHostLayer(host.handle()),
         } {
             let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt.close()
             rt.register_connection(1u64, "acme")
             let sub_out = rt.subscribe_class_a(
                 1u64,
@@ -478,6 +479,7 @@ priv fn run_phases_resume_to_e(
             zdb_sim.PartitionRealtimeHostLayer(host_rest.handle()),
         } {
             let rt_rest = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt_rest.close()
             rt_rest.register_connection(1u64, "acme")
             let resync_out = rt_rest.subscribe_class_a(
                 1u64,

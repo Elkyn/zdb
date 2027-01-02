@@ -945,6 +945,7 @@ test "security: fractional JWT exp is enforced in JwtValidator, effectiveExpSec,
         let prh = zdb_server.http_ws.make_prh_state(pe)
         provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
             let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            defer rt.close()
             rt.register_connection(1u64, "acme")
             let bob_rt = zdb_server.http_ws.rt_from_auth(bob)
             let sub = rt.subscribe_class_a(

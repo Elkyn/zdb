@@ -1535,7 +1535,7 @@ pub fn ServerRuntime.close(move rt: ServerRuntime) needs { std.sys.Poll, zdb_cor
     std.sync.Shared.release_atomic(move cached_epoch_atomic)
     std.sync.Shared.release_atomic(move cached_seq_atomic)
     std.sync.Shared.release_mutex_with(move ws_conns) { move conns => ws_conn_table_release(move conns) }
-    std.sync.Shared.release_mutex(move realtime)
+    std.sync.Shared.release_mutex_with(move realtime) { move rt => rt.close() }
     prh_close_state(move prh_state)
     online_index_builder.close()
     gc_manager.close()

@@ -45,6 +45,7 @@ pub enum RealtimeError {
 priv fn map_bp_err(e: zdb_core.realtime.backpressure.BackpressureError) -> RealtimeError {
     match e {
         .ConnectionNotFound => .ConnectionNotFound,
+        .DuplicateSubscription => .QueryExecutionFailed,
         .QuotaExceeded => .QuotaExceeded,
     }
 }
@@ -242,7 +243,7 @@ priv fn ActiveSub.mark_event_seen(mut sub: ActiveSub, revision: u64, ordinal: u3
 /// - `Coalescer` (burst coalescing + `(revision, ordinal)` deduplication)
 /// - `BackpressureManager` (bounded per-conn/per-tenant queues + `FORCE_RESYNC`)
 /// - Live ACL revocation (`security_version` bump -> immediate view invalidation + queued delta filtering)
-pub struct RealtimeEngine {
+pub linear struct RealtimeEngine {
     config: RealtimeConfig,
     next_sub_id: u64 = 1,
     last_seen_security_version: u64,
@@ -252,6 +253,11 @@ pub struct RealtimeEngine {
     view_maintainer: zdb_core.realtime.view_maintainer.ViewMaintainer,
     coalescer: zdb_core.realtime.coalescer.Coalescer,
     backpressure: zdb_core.realtime.backpressure.BackpressureManager,
+}
+
+pub fn RealtimeEngine.close(move rt: RealtimeEngine) {
+    let RealtimeEngine { backpressure, .. } = move rt
+    backpressure.close()
 }
 
 pub fn RealtimeEngine.new(config: RealtimeConfig) -> RealtimeEngine needs { zdb_core.realtime.types.RealtimeHost } {
@@ -1692,8 +1698,10 @@ pub fn RealtimeEngine.ingest_events(
         }
 
         let evaluated_views: Set<u64> = Set.new()
-        let shared_ev_id: Option<u64> = .None
-        let shared_ev_bytes: u64 = 0
+        let event: Option<zdb_core.realtime.backpressure.SharedPayload> = .None
+        defer zdb_core.realtime.backpressure.SharedPayload.clear(move event)
+        let scrubbed: Option<zdb_core.realtime.backpressure.SharedPayload> = .None
+        defer zdb_core.realtime.backpressure.SharedPayload.clear(move scrubbed)
         let enqueued_count: u64 = 0
 
         // Lazily extracted once per event only if an authenticated subscriber evaluates RLS.
@@ -1834,27 +1842,24 @@ pub fn RealtimeEngine.ingest_events(
                         rt.coalescer.mark_seen_direct(sid, ev.revision, ev.ordinal)
                     }
                     if coal_ok {
-                        let status: zdb_core.realtime.backpressure.EnqueueStatus = if need_before_scrub {
-                            let scrubbed = zdb_core.model.mutation.ChangeEvent {
-                                before_indexed_fields: .Absent,
-                                ..ev.clone()
-                            }
-                            let sbytes = zdb_core.realtime.backpressure.estimate_event_bytes(scrubbed)
-                            let sp_id = rt.backpressure.alloc_shared_payload(.ChangeEvent(move scrubbed))
-                            let st = rt.backpressure.enqueue_shared_payload_for_conn(sub_conn_id, sid, sbytes, sp_id)
-                            rt.backpressure.release_shared_payload(sp_id)
-                            st
-                        } else {
-                            let sp_id = match shared_ev_id {
-                                .Some(existing_id) => existing_id,
-                                .None => {
-                                    shared_ev_bytes = zdb_core.realtime.backpressure.estimate_event_bytes(ev)
-                                    let id = rt.backpressure.alloc_shared_payload(.ChangeEvent(ev.clone()))
-                                    shared_ev_id = .Some(id)
-                                    id
+                        // Share only between recipients of the same authorized variant.
+                        let status = if need_before_scrub {
+                            if scrubbed is .None {
+                                let clean = zdb_core.model.mutation.ChangeEvent {
+                                    before_indexed_fields: .Absent, ..ev.clone()
                                 }
+                                zdb_core.realtime.backpressure.SharedPayload.install(mut scrubbed, .ChangeEvent(move clean))
                             }
-                            rt.backpressure.enqueue_shared_payload_for_conn(sub_conn_id, sid, shared_ev_bytes, sp_id)
+                            if scrubbed is .Some(body) {
+                                rt.backpressure.enqueue_shared_payload_for_conn(sub_conn_id, sid, body)
+                            } else { continue }
+                        } else {
+                            if event is .None {
+                                zdb_core.realtime.backpressure.SharedPayload.install(mut event, .ChangeEvent(ev.clone()))
+                            }
+                            if event is .Some(body) {
+                                rt.backpressure.enqueue_shared_payload_for_conn(sub_conn_id, sid, body)
+                            } else { continue }
                         }
                         match status {
                             .Enqueued => {
@@ -1907,10 +1912,9 @@ pub fn RealtimeEngine.ingest_events(
             } else if action == 3u8 {
                 // Class B shared view evaluation
                 if rt.view_maintainer.get_view_id_for_sub(sid) is .Some(vid) {
-                    if evaluated_views.contains(vid) {
+                    if !evaluated_views.insert(vid) {
                         continue
                     }
-                    evaluated_views.insert(vid)
                 }
 
                 let eval_opt: Option<zdb_core.realtime.view_maintainer.ViewEvalOutput> = try {
@@ -1933,9 +1937,6 @@ pub fn RealtimeEngine.ingest_events(
                         continue
                     }
                     e => {
-                        if shared_ev_id is .Some(id) {
-                            rt.backpressure.release_shared_payload(id)
-                        }
                         if enqueued_count > 0 {
                             rt.sub_index.record_fanout(enqueued_count)
                         }
@@ -1949,8 +1950,8 @@ pub fn RealtimeEngine.ingest_events(
                 }
 
                 for vd in eval_out.deltas {
-                    let shared_vd_id: Option<u64> = .None
-                    let vd_bytes: u64 = 0
+                    let shared_delta: Option<zdb_core.realtime.backpressure.SharedPayload> = .None
+                    defer zdb_core.realtime.backpressure.SharedPayload.clear(move shared_delta)
 
                     for target_sid in eval_out.subscriber_ids {
                         let tsi = match rt.sub_index_of(target_sid) {
@@ -1968,25 +1969,18 @@ pub fn RealtimeEngine.ingest_events(
                         }
                         let target_conn_id = target_sub.conn_id
 
-                        let svd_id = match shared_vd_id {
-                            .Some(id) => id,
-                            .None => {
-                                vd_bytes = zdb_core.realtime.backpressure.estimate_view_delta_bytes(vd)
-                                let id = rt.backpressure.alloc_shared_payload(.ViewDelta(vd.clone()))
-                                shared_vd_id = .Some(id)
-                                id
-                            }
+                        if shared_delta is .None {
+                            zdb_core.realtime.backpressure.SharedPayload.install(mut shared_delta, .ViewDelta(vd.clone()))
                         }
-                        let status = rt.backpressure.enqueue_shared_payload_for_conn(target_conn_id, target_sid, vd_bytes, svd_id)
+                        let status = if shared_delta is .Some(body) {
+                            rt.backpressure.enqueue_shared_payload_for_conn(target_conn_id, target_sid, body)
+                        } else { continue }
                         rt.mark_sub_dirty_for_conn(target_sid, target_conn_id, status)
                         if status == .Enqueued {
                             enqueued_count = enqueued_count + 1
                         }
                     }
 
-                    if shared_vd_id is .Some(id) {
-                        rt.backpressure.release_shared_payload(id)
-                    }
                 }
 
                 for target_sid in eval_out.subscriber_ids {
@@ -2016,9 +2010,6 @@ pub fn RealtimeEngine.ingest_events(
 
         if enqueued_count > 0 {
             rt.sub_index.record_fanout(enqueued_count)
-        }
-        if shared_ev_id is .Some(id) {
-            rt.backpressure.release_shared_payload(id)
         }
     }
 }
@@ -2131,6 +2122,55 @@ priv struct SubBuilder {
     invalidates: Vec<zdb_core.realtime.view_maintainer.InvalidateSignal>,
 }
 
+/// All drain APIs enforce the same policy at delivery. The queue retains
+/// its original payload until after the sanitized, owned result is built.
+priv fn RealtimeEngine.authorize_queued(
+    mut rt: RealtimeEngine,
+    entry: zdb_core.realtime.backpressure.QueuedEntry,
+    cur_sec_ver: u64,
+) -> Option<zdb_core.realtime.backpressure.OutboundPayload> needs {
+    zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock,
+} {
+    let sub_id = entry.sub_id
+    let result: Option<zdb_core.realtime.backpressure.OutboundPayload> = entry.with_payload { body =>
+        match body {
+            .ChangeEvent(ev) => {
+                let sanitized: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sub_id) {
+                    .Some(s) => rt.sanitize_event_for_class_a_sub(s, ev, cur_sec_ver),
+                    .None => .None,
+                }
+                match move sanitized {
+                    .Some(san) => .Some(.ChangeEvent(move san)),
+                    .None => .None,
+                }
+            }
+            .ViewDelta(vd) => {
+                let sanitized = rt.deliver_view_delta_for_sub_id(sub_id, vd, cur_sec_ver)
+                match move sanitized {
+                    .Some(san) => .Some(.ViewDelta(move san)),
+                    .None => .None,
+                }
+            }
+            .Invalidate(sig) => {
+                let ok = match rt.subs.get_view(sub_id) {
+                    .Some(s) => rt.passes_invalidate_rls(s, sig, cur_sec_ver),
+                    .None => false,
+                }
+                if ok {
+                    .Some(.Invalidate(zdb_core.realtime.view_maintainer.InvalidateSignal {
+                        sub_id: sig.sub_id, partition_id: sig.partition_id.clone(),
+                        revision: sig.revision, trigger_path: sig.trigger_path.clone(),
+                        trigger_doc: .None,
+                    }))
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Single-pass O(M) connection-grouped drain returning one RLS-sanitized `DrainedSubBatch`
 /// per active subscription on `conn_id` that has deliverable items or a pending `FORCE_RESYNC`.
 pub fn RealtimeEngine.drain_connection_events(
@@ -2181,7 +2221,8 @@ pub fn RealtimeEngine.drain_connection_events(
         })
     }
 
-    let drained = rt.backpressure.drain_all_for_connection(conn_id)
+    let drained = rt.backpressure.drain_connection(conn_id)
+    defer drained.close()
     if drained.items.is_empty() {
         return out
     }
@@ -2190,7 +2231,7 @@ pub fn RealtimeEngine.drain_connection_events(
     let sub_to_idx: Map<u64, u64> = Map.new()
     let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
 
-    for it in move drained.items {
+    for it in drained.items {
         let sub_id = it.sub_id
         let b_idx: u64 = match sub_to_idx.get_view(sub_id) {
             .Some(existing) => existing,
@@ -2213,32 +2254,12 @@ pub fn RealtimeEngine.drain_connection_events(
             }
         }
 
-        match it.payload {
-            .ChangeEvent(ev) => {
-                let san_opt: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sub_id) {
-                    .Some(s) => rt.sanitize_event_for_class_a_sub(s, ev, cur_sec_ver),
-                    .None => .None,
-                }
-                if san_opt is .Some(san) {
-                    builders[b_idx].events.push(move san)
-                }
-            }
-            .ViewDelta(vd) => {
-                if rt.deliver_view_delta_for_sub_id(sub_id, vd, cur_sec_ver) is .Some(san_vd) {
-                    builders[b_idx].view_deltas.push(move san_vd)
-                }
-            }
-            .Invalidate(sig) => {
-                let ok = match rt.subs.get_view(sub_id) {
-                    .Some(s) => rt.passes_invalidate_rls(s, sig, cur_sec_ver),
-                    .None => false,
-                }
-                if ok {
-                    builders[b_idx].invalidates.push(zdb_core.realtime.view_maintainer.InvalidateSignal {
-                        trigger_doc: .None,
-                        ..sig
-                    })
-                }
+        let sanitized = rt.authorize_queued(it, cur_sec_ver)
+        if move sanitized is .Some(body) {
+            match move body {
+                .ChangeEvent(ev) => builders[b_idx].events.push(move ev),
+                .ViewDelta(vd) => builders[b_idx].view_deltas.push(move vd),
+                .Invalidate(sig) => builders[b_idx].invalidates.push(move sig),
             }
         }
     }
@@ -2323,38 +2344,19 @@ pub fn RealtimeEngine.drain_subscription_events(
     }
 
     let extracted = rt.backpressure.extract_sub_items(conn_id, sub_id)
+    defer extracted.close()
     let events_out: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
     let vd_out: Vec<zdb_core.realtime.view_maintainer.ViewDelta> = Vec.new()
     let inv_out: Vec<zdb_core.realtime.view_maintainer.InvalidateSignal> = Vec.new()
 
     let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
-    for it in move extracted {
-        match it.payload {
-            .ChangeEvent(ev) => {
-                let san_opt: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sub_id) {
-                    .Some(s) => rt.sanitize_event_for_class_a_sub(s, ev, cur_sec_ver),
-                    .None => .None,
-                }
-                if san_opt is .Some(san) {
-                    events_out.push(move san)
-                }
-            }
-            .ViewDelta(vd) => {
-                if rt.deliver_view_delta_for_sub_id(sub_id, vd, cur_sec_ver) is .Some(san_vd) {
-                    vd_out.push(move san_vd)
-                }
-            }
-            .Invalidate(sig) => {
-                let ok = match rt.subs.get_view(sub_id) {
-                    .Some(s) => rt.passes_invalidate_rls(s, sig, cur_sec_ver),
-                    .None => false,
-                }
-                if ok {
-                    inv_out.push(zdb_core.realtime.view_maintainer.InvalidateSignal {
-                        trigger_doc: .None,
-                        ..sig
-                    })
-                }
+    for it in extracted.items {
+        let sanitized = rt.authorize_queued(it, cur_sec_ver)
+        if move sanitized is .Some(body) {
+            match move body {
+                .ChangeEvent(ev) => events_out.push(move ev),
+                .ViewDelta(vd) => vd_out.push(move vd),
+                .Invalidate(sig) => inv_out.push(move sig),
             }
         }
     }
@@ -2416,6 +2418,7 @@ pub fn RealtimeEngine.drain_connection(
 
     let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
     let drained_raw = rt.backpressure.drain_connection(conn_id)
+    defer drained_raw.close()
 
     for sid in rt.backpressure.connection_sub_ids(conn_id) {
         if rt.dirty_subs.remove(sid) {
@@ -2435,60 +2438,17 @@ pub fn RealtimeEngine.drain_connection(
                 }
             }
         }
-        return drained_raw
+        return zdb_core.realtime.backpressure.DrainResult {
+            items: Vec.new(),
+            force_resync: drained_raw.force_resync.clone(),
+        }
     }
 
     let kept_items: Vec<zdb_core.realtime.backpressure.OutboundItem> = Vec.with_capacity(drained_raw.items.len())
-    for item in move drained_raw.items {
-        let keep = match item.payload {
-            .ChangeEvent(ev) => match rt.subs.get_view(item.sub_id) {
-                .Some(s) => passes_outbound_rls_for_sub(s, ev, cur_sec_ver),
-                .None => false,
-            },
-            .ViewDelta(vd) => {
-                if vd.kind == .Exit {
-                    let expired = match rt.subs.get_view(item.sub_id) {
-                        .Some(s) => match s.auth {
-                            .Some(a) => is_auth_expired(a),
-                            .None => false,
-                        },
-                        .None => true,
-                    }
-                    if expired {
-                        false
-                    } else if rt.subs.index_of_opt(item.sub_id) is .Some(si) {
-                        let took = false
-                        rt.subs.with_value_mut(si) { mut s =>
-                            took = s.take_delivered_path(vd.record_path.bytes)
-                        }
-                        took
-                    } else {
-                        false
-                    }
-                } else {
-                    let passed = match rt.subs.get_view(item.sub_id) {
-                        .Some(s) => rt.passes_view_delta_rls(s, vd, cur_sec_ver),
-                        .None => false,
-                    }
-                    if !passed {
-                        false
-                    } else if rt.subs.index_of_opt(item.sub_id) is .Some(si) {
-                        rt.subs.with_value_mut(si) { mut s =>
-                            s.record_delivered_path(vd.record_path.bytes)
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
-            .Invalidate(sig) => match rt.subs.get_view(item.sub_id) {
-                .Some(s) => rt.passes_invalidate_rls(s, sig, cur_sec_ver),
-                .None => false,
-            },
-        }
-        if keep {
-            kept_items.push(move item)
+    for item in drained_raw.items {
+        let sanitized = rt.authorize_queued(item, cur_sec_ver)
+        if move sanitized is .Some(body) {
+            kept_items.push(zdb_core.realtime.backpressure.OutboundItem.new(item.sub_id, item.byte_size, move body))
         }
     }
 
@@ -2562,9 +2522,9 @@ priv fn RealtimeEngine.filter_connection_queued_rls(
             items_snap.insert(sid, move s)
         }
     }
-    rt.backpressure.filter_connection_queued(conn_id, { item =>
-        match items_snap.get_view(item.sub_id) {
-            .Some(s) => match item.payload {
+    rt.backpressure.filter_connection_queued(conn_id, { sid, body =>
+        match items_snap.get_view(sid) {
+            .Some(s) => match body {
                 .ChangeEvent(ev) => passes_outbound_rls_for_sub(s, ev, cur_sec_ver),
                 .ViewDelta(vd) => passes_view_delta_rls_for_sub(s, vd, cur_sec_ver),
                 .Invalidate(sig) => passes_invalidate_rls_for_sub(s, sig, cur_sec_ver),
@@ -2596,9 +2556,9 @@ priv fn RealtimeEngine.apply_security_version_change(
     rt.subs.for_each { sid, s =>
         subs_snap.insert(sid, s.clone())
     }
-    rt.backpressure.filter_all_queued { item =>
-        match subs_snap.get_view(item.sub_id) {
-            .Some(s) => match item.payload {
+    rt.backpressure.filter_all_queued { sid, body =>
+        match subs_snap.get_view(sid) {
+            .Some(s) => match body {
                 .ChangeEvent(ev) => passes_outbound_rls_for_sub(s, ev, new_sec_ver),
                 .ViewDelta(vd) => passes_view_delta_rls_for_sub(s, vd, new_sec_ver),
                 .Invalidate(sig) => passes_invalidate_rls_for_sub(s, sig, new_sec_ver),
@@ -3593,6 +3553,7 @@ test "RealtimeEngine integrates Class A/B/C, coalescing, revocation, and backpre
                 max_pending_bytes: 4096,
             },
         })
+        defer rt.close()
         rt.register_connection(1u64, "acme")
         rt.register_connection(2u64, "acme")
 
@@ -3648,14 +3609,14 @@ test "RealtimeEngine integrates Class A/B/C, coalescing, revocation, and backpre
 
         let d1_after = rt.drain_connection(1u64)?
         for it in d1_after.items {
-            if it.payload is .ViewDelta(vd) {
+            if it.payload() is .ViewDelta(vd) {
                 assert vd.record_path.bytes != "/orgs/acme/posts/p_secret"
             }
         }
     }
 }
 
-test "RealtimeEngine Gate 2 repairs: projected RLS, Class C errors & wide-wildcard, Coalescer public->private" {
+test "RealtimeEngine projected RLS, Class C errors and wildcard invalidation on visibility changes" {
     let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
     defer clk.close()
     let host = zdb_core.realtime.types.MemRealtimeHost.new("acme")
@@ -3706,6 +3667,7 @@ test "RealtimeEngine Gate 2 repairs: projected RLS, Class C errors & wide-wildca
                 max_pending_bytes: 16 * 1024,
             },
         })
+        defer rt.close()
         rt.register_connection(1u64, "acme")
         rt.register_connection(2u64, "acme")
 
@@ -3802,7 +3764,7 @@ test "RealtimeEngine Gate 2 repairs: projected RLS, Class C errors & wide-wildca
         let saw_p_burst = false
         let saw_p_existing_delete = false
         for it in d1.items {
-            match it.payload {
+            match it.payload() {
                 .ViewDelta(vd) => {
                     if vd.record_path.bytes == "/orgs/acme/posts/p_alice" {
                         saw_alice_vd = true
@@ -3834,7 +3796,10 @@ test "RealtimeEngine Gate 2 repairs: projected RLS, Class C errors & wide-wildca
         // Wide-wildcard Class C signal delivered while Alice is member
         let d2 = rt.drain_connection(2u64)?
         assert d2.items.len() >= 1
-        assert d2.items[0].payload is .Invalidate(_)
+        assert d2.items[0].payload() is .Invalidate(_)
+        if d2.items[0].payload() is .Invalidate(signal) {
+            assert signal.trigger_doc is .None
+        }
 
         // Wide-wildcard Class C signal blocked after Alice is revoked
         let ev_pub2 = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p_new_pub")?, doc_pub, "b-pub-2")
@@ -3871,6 +3836,7 @@ test "RealtimeEngine O(matching) dirty_subs with 1000 idle subs and zero-leak un
                 max_subscriptions_per_tenant: 4096,
             },
         })
+        defer rt.close()
 
         let cid: u64 = 1
         while cid <= 10 {
@@ -3980,6 +3946,7 @@ test "RealtimeEngine Class B filtered+sorted+limited top-5 live query (insert, u
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = RealtimeEngine.new(RealtimeConfig {})
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let sub_res = rt.subscribe_query(
@@ -4128,6 +4095,7 @@ test "RealtimeEngine Class B/C RLS revocation and unauthorized field redaction v
         let rt = RealtimeEngine.new(RealtimeConfig {
             class_c_throttle_ns: 0,
         })
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let sub_b = rt.subscribe_class_b(
@@ -4243,6 +4211,7 @@ test "RealtimeEngine subscribeQuery supports or_groups and fulltext live Class B
                 unindexed_scan_threshold: 1000,
             },
         })
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let grp1: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
@@ -4322,6 +4291,7 @@ test "ChangeOp.view_exit, ChangeOp.view_invalidate, Class C wire events, and out
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = RealtimeEngine.new(RealtimeConfig { class_c_throttle_ns: 0 })
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let sub_b = rt.subscribe_query(
@@ -4445,6 +4415,7 @@ test "RealtimeEngine O(N) connection-grouped drain for 1000 dirty subs on 1 conn
                 max_subscriptions_per_tenant: 2000,
             },
         })
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let col = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
@@ -4504,6 +4475,7 @@ test "RealtimeEngine Class C 16 count subscriptions with 64 KiB docs never bypas
                 max_subscriptions_per_tenant: 64,
             },
         })
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let col = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
@@ -4617,6 +4589,7 @@ test "Downgraded Class B subscription detaches from stale SharedView and never l
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = RealtimeEngine.new(RealtimeConfig {})
+        defer rt.close()
         rt.register_connection(1u64, "acme")
         rt.register_connection(2u64, "acme")
 
@@ -4729,6 +4702,7 @@ test "RealtimeEngine redacts cursor.revision on empty authenticated Class A/B/C 
             coalesce_window_ns: 0,
             class_c_throttle_ns: 0,
         })
+        defer rt.close()
         rt.register_connection(1u64, "u:alice")
         rt.register_connection(2u64, "u:bob")
 
@@ -4942,6 +4916,7 @@ test "Backpressure overflow preserves per-subscription FORCE_RESYNC across indiv
                 max_subscriptions_per_tenant: 32,
             },
         })
+        defer rt.close()
         rt.register_connection(1u64, "tenant-a")
 
         let s1 = rt.subscribe_class_a(1u64, zdb_core.model.path.Path.parse("/orgs/acme/a")?, .DirectCollection, .None, .None)?
@@ -5069,6 +5044,7 @@ test "JWT refresh with RLS-referenced jti detaches Class B view and delivered_pa
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = RealtimeEngine.new(RealtimeConfig {})
+        defer rt.close()
         rt.register_connection(1u64, "acme")
         rt.register_connection(2u64, "acme")
         rt.register_connection(3u64, "acme")
@@ -5226,6 +5202,7 @@ test "Class B retained view memory budgets enforce per-view, per-tenant, global,
             max_tenant_view_bytes: 64 * 1024,
             max_total_view_bytes: 96 * 1024,
         })
+        defer rt.close()
         rt.register_connection(1u64, "tenant_a")
         rt.register_connection(2u64, "tenant_a")
         rt.register_connection(3u64, "tenant_b")
@@ -5432,6 +5409,7 @@ test "security.realtime.class_b: outright membership revocation fires FORCE_RESY
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = RealtimeEngine.new(RealtimeConfig {})
+        defer rt.close()
         rt.register_connection(1u64, "acme")
         rt.register_connection(2u64, "acme")
         rt.register_connection(3u64, "acme")
@@ -5581,6 +5559,7 @@ test "realtime.drainConnection: force_resync on connection drops queued items cl
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = RealtimeEngine.new(RealtimeConfig {})
+        defer rt.close()
         rt.register_connection(1u64, "acme")
 
         let q = zdb_core.codec.wire_payloads.QueryAst {
@@ -5624,6 +5603,7 @@ test "Class A resumes require a fresh snapshot after either losing or gaining ac
         zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
     } {
         let rt = RealtimeEngine.new(RealtimeConfig { coalesce_window_ns: 0 })
+        defer rt.close()
         rt.register_connection(1u64, "u:alice")
         let _ = host.put(zdb_core.model.path.Path.parse("/orgs/victim/posts/p1")?, .Int64(1), "m1")
         for kind in [zdb_core.realtime.types.SubscriptionKind.ExactPath, zdb_core.realtime.types.SubscriptionKind.DirectCollection] {
