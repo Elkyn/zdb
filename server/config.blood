@@ -1,5 +1,9 @@
 namespace zdb_server.config
 
+// The staged engine must measure level debt with the same targets as
+// the database that publishes the checkpoint.
+pub const l1_target_bytes: u64 = 64u64 * 1024u64 * 1024u64
+
 @derive(Copy, Eq, Show)
 pub enum ConfigError {
     InvalidMode,

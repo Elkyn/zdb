@@ -15,8 +15,13 @@ pub enum IndexManagerError {
     CorruptIndexDef,
     CorruptIndexKey,
     StorageFailure,
+    WriteBusy,
     TooManyArrayElements,
     CodecError,
+}
+
+priv fn map_catalog_write(e: zdb_core.storage.lsm.LsmError) -> IndexManagerError {
+    if e == .WriteStall { .WriteBusy } else { .StorageFailure }
 }
 
 priv struct IndexManagerState {
@@ -779,7 +784,7 @@ pub fn IndexManager.drop_catalog_index(
         if existing.state == .Dropping { return }
         let batch = zdb_core.storage.wal.WriteBatch.new()
         IndexManager.stage_drop(lsm, mut batch, existing)?
-        try { let _ = lsm.apply_write_batch(batch, true)? } catch { _ => fail IndexManagerError.StorageFailure }
+        try { let _ = lsm.apply_write_batch(batch, true)? } catch { e => fail map_catalog_write(e) }
         let _ = im.set_index_state(index_id, .Dropping)
     }
 }
@@ -812,7 +817,7 @@ pub fn IndexManager.persist_index_def(
     try {
         let _ = lsm.apply_write_batch(batch, true)?
     } catch {
-        _ => fail IndexManagerError.StorageFailure
+        e => fail map_catalog_write(e)
     }
 }
 
@@ -826,7 +831,7 @@ pub fn IndexManager.delete_persisted_index_def(
     try {
         let _ = lsm.apply_write_batch(batch, true)?
     } catch {
-        _ => fail IndexManagerError.StorageFailure
+        e => fail map_catalog_write(e)
     }
 }
 
@@ -890,7 +895,7 @@ pub fn IndexManager.persist_index_state(
     try {
         let _ = lsm.apply_write_batch(batch, true)?
     } catch {
-        _ => fail IndexManagerError.StorageFailure
+        e => fail map_catalog_write(e)
     }
 }
 

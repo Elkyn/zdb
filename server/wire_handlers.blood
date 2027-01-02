@@ -1469,41 +1469,13 @@ priv fn handle_sync_pull_req(
     }
 }
 
-priv fn index_defs_match(a: zdb_core.model.schema.IndexDef, b: zdb_core.model.schema.IndexDef) -> bool {
-    if a.state == .Dropping || b.state == .Dropping { return false }
-    if a.collection_pattern != b.collection_pattern || a.kind != b.kind || a.collection_group != b.collection_group {
-        return false
-    }
-    if a.fields.len() != b.fields.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.fields.len() {
-        if a.fields[i].name != b.fields[i].name || a.fields[i].direction != b.fields[i].direction {
-            return false
-        }
-        i = i + 1u64
-    }
-    if a.kind == .Vector {
-        if a.vector_dims != b.vector_dims || a.vector_metric != b.vector_metric {
-            return false
-        }
-    }
-    if a.kind == .Geo {
-        if a.geo_curve != b.geo_curve || a.geo_min_level != b.geo_min_level || a.geo_max_level != b.geo_max_level {
-            return false
-        }
-    }
-    true
-}
-
 priv fn find_matching_index_in_mgr(
     im: zdb_core.partition.index_manager.IndexManager,
     probe: zdb_core.model.schema.IndexDef,
 ) -> Option<zdb_core.model.schema.IndexDef> {
     let list = im.list_indexes()
     for d in move list {
-        if index_defs_match(d, probe) {
+        if zdb_core.model.schema.IndexDef.same_definition(d, probe) {
             return .Some(move d)
         }
     }
@@ -1811,69 +1783,33 @@ priv fn handle_admin_index_req(
             .Err(_) => return encode_error_frame(req_id, .InternalError, "write admission failed"),
         }
         if action == 0u8 {
-            let final_id = id
+            // Idempotent retries resume the same in-progress definition.
             if id == 0u32 {
-                // Lookup, allocation and publication use the same exclusive catalog lock.
-                if find_matching_index_in_mgr(rt.partition_engine.index_mgr, requested) is .Some(_) {
-                    rt.engine_lock.unlock_exclusive()
-                    return index_catalog_reply(rt, req_id)
-                }
-                final_id = try { rt.partition_engine.index_mgr.next_catalog_id(rt.lsm)? } catch {
-                    _ => {
-                        rt.engine_lock.unlock_exclusive()
-                        return encode_error_frame(req_id, .InternalError, "cannot allocate index ID")
+                if find_matching_index_in_mgr(rt.partition_engine.index_mgr, requested) is .Some(found) {
+                    requested.id = found.id
+                    requested.name = found.name.clone()
+                } else {
+                    requested.id = try { rt.partition_engine.index_mgr.next_catalog_id(rt.lsm)? } catch {
+                        _ => {
+                            rt.engine_lock.unlock_exclusive()
+                            return encode_error_frame(req_id, .InternalError, "cannot allocate index ID")
+                        }
                     }
-                }
-                if name.len() == 0u64 {
-                    requested.name = "idx_${final_id}"
+                    if name.len() == 0u64 { requested.name = "idx_${requested.id}" }
                 }
             }
-            let retired = try { zdb_core.partition.index_manager.IndexManager.is_retired(rt.lsm, final_id)? } catch {
-                _ => {
-                    rt.engine_lock.unlock_exclusive()
-                    return encode_error_frame(req_id, .InternalError, "cannot read index catalog")
-                }
+            let code = rt.partition_engine.install_local_index(requested, true)
+            if rt.partition_engine.index_mgr.get_index(requested.id) is .Some(current) {
+                should_wake_builder = current.state == .Building
             }
-            if retired {
+            if code != .Ok {
                 rt.engine_lock.unlock_exclusive()
-                return encode_error_frame(req_id, .InvalidArgument, "index ID retired")
-            }
-            let new_def = move requested
-            new_def.id = final_id
-            let add_ok = try {
-                rt.partition_engine.index_mgr.add_index(clone_index_def(new_def, .None))?
-                true
-            } catch {
-                _ => false
-            }
-            if !add_ok {
-                rt.engine_lock.unlock_exclusive()
-                return encode_error_frame(req_id, .InvalidArgument, "add index failed")
-            }
-            if state == .Ready {
-                if (try { rt.partition_engine.backfill_catalog(new_def, true)? }) is .Err(_) {
-                    let _ = rt.partition_engine.index_mgr.remove_index(final_id)
-                    rt.engine_lock.unlock_exclusive()
-                    return encode_error_frame(req_id, .InternalError, "backfill index failed")
+                if should_wake_builder {
+                    rt.index_wake.notify()
+                    std.sync.Shared.with_mutex(rt.worker_rt) { wr => zdb_server.background_workers.wake_index_builder(wr) }
                 }
+                return encode_error_frame(req_id, code, "check index state before retrying the same definition")
             }
-            let persist_ok = try {
-                zdb_core.partition.index_manager.IndexManager.persist_index_def(
-                    rt.lsm,
-                    zdb_core.partition.security_catalog.catalog_partition_id,
-                    clone_index_def(new_def, .None),
-                )?
-                true
-            } catch {
-                _ => false
-            }
-            if !persist_ok {
-                let _ = rt.partition_engine.index_mgr.remove_index(final_id)
-                let code = rt.catalog_failure()
-                rt.engine_lock.unlock_exclusive()
-                return encode_error_frame(req_id, code, "verify index state before retrying")
-            }
-            should_wake_builder = state == .Building
         } else if action == 1u8 {
             let prev = match rt.partition_engine.index_mgr.get_index(id) {
                 .Some(d) => move d,
@@ -1902,16 +1838,16 @@ priv fn handle_admin_index_req(
                 rt.engine_lock.unlock_exclusive()
                 return encode_error_frame(req_id, .OutcomeUnknown, "verify index state before retrying")
             }
-            if persisted is .Err(_) {
-                let code = rt.catalog_failure()
+            if persisted is .Err(error) {
+                let code = if error == .WriteBusy { zdb_core.model.record.ErrorCode.WriteBusy } else { rt.catalog_failure() }
                 rt.engine_lock.unlock_exclusive()
                 return encode_error_frame(req_id, code, "verify index state before retrying")
             }
             should_wake_builder = state == .Building
         } else if action == 2u8 {
             let res = try { rt.partition_engine.index_mgr.drop_catalog_index(rt.lsm, id)? }
-            if res is .Err(_) {
-                let code = rt.catalog_failure()
+            if res is .Err(error) {
+                let code = if error == .WriteBusy { zdb_core.model.record.ErrorCode.WriteBusy } else { rt.catalog_failure() }
                 rt.engine_lock.unlock_exclusive()
                 return encode_error_frame(req_id, code, "verify index state before retrying")
             }

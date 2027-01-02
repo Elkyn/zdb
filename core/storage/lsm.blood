@@ -3752,6 +3752,12 @@ priv fn finish_flush_locked(
     }
 }
 
+/// The manifest's L0 count or pending byte limit blocks new writes.
+/// This is also meaningful on a private engine without a worker.
+pub fn LsmEngine.compaction_stalled(eng: LsmEngine) -> bool {
+    atomic_load_bool(eng.l0_stalled)
+}
+
 pub fn LsmEngine.compact_step(
     eng: LsmEngine,
 ) -> zdb_core.storage.compaction.CompactionStepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { LsmError } {
@@ -3775,6 +3781,14 @@ pub fn LsmEngine.create_checkpoint(
     let snap = eng.open_snapshot()
     defer eng.release_snapshot(snap)
 
+    // Wake maintenance after dropping both gates, including when a
+    // later checkpoint step fails after publishing a new L0 file.
+    let flushed = false
+    defer {
+        if flushed && eng.config.background_compaction && eng.config.auto_compact_on_flush {
+            signal_bg_worker(eng)
+        }
+    }
     // Keep the write gate for the complete cut. Otherwise a second writer
     // can advance the log between flush and timestamp capture. The gate is
     // released before any table upload, which uses the pinned readers.
@@ -3786,7 +3800,7 @@ pub fn LsmEngine.create_checkpoint(
     defer release_bg_lock(eng)
     // Flushing the cut is required. Leave optional compaction for the
     // maintenance worker or a later normal flush, outside this write gate.
-    while flush_one_imm_step(eng, false)? {}
+    while flush_one_imm_step(eng, false)? { flushed = true }
 
     let ts_ns = zdb_core.io.clock.Clock.now_ns()
     let cp_res: Result<Checkpoint, Vec<zdb_core.storage.sstable.SstableReader>> =
@@ -6583,5 +6597,25 @@ test "Storage counts every finished flush and compaction table even when the man
         let _ = db.compact_step()?
         assert db.stats().physical_bytes_written - failed == failed - before
         assert db.get("a", .None)? is .Some(_) && db.get("b", .None)? is .Some(_)
+    }
+}
+
+test "checkpoint flush schedules maintenance while pinned files survive compaction" {
+    let io = zdb_core.io.sim_io.SimStorageIo.new(8851u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer io.close()
+    let clk = zdb_core.io.clock.SimClock.new(0i64)
+    defer clk.close()
+    provide { zdb_core.io.sim_io.SimStorageLayer(io.handle()), zdb_core.io.clock.SimClockLayer(clk.handle()) } {
+        let db = LsmEngine.open("cp-queue", LsmConfig { background_compaction: true, l0_compaction_trigger: 1u64 })?
+        defer db.close()
+        let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("k", "v")], [], true)?
+        std.sync.Shared.with_mutex(db.bg_signal) { mut bs => bs.work_pending = false }
+        let cp = db.create_checkpoint()?
+        defer cp.close()
+        assert std.sync.Shared.with_mutex(db.bg_signal) { bs => bs.work_pending }
+        assert cp.segment_paths.len() == 1u64 && db.stats().l0_count == 1u64
+        let (_, compacted) = db.step_background_work()?
+        assert compacted == 1u64 && db.stats().l0_count == 0u64 && cp.seq == 1u64
+        assert std.bytes.eq(db.get("k", .None)?.get()?.view_of(), "v")
     }
 }

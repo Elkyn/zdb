@@ -274,6 +274,7 @@ pub fn PartitionEngine.new(
         zdb_core.partition.index_manager.IndexManagerError.DuplicateIndexName |
         zdb_core.partition.index_manager.IndexManagerError.CorruptIndexDef |
         zdb_core.partition.index_manager.IndexManagerError.CorruptIndexKey |
+        zdb_core.partition.index_manager.IndexManagerError.WriteBusy |
         zdb_core.partition.index_manager.IndexManagerError.StorageFailure |
         zdb_core.partition.index_manager.IndexManagerError.TooManyArrayElements |
         zdb_core.partition.index_manager.IndexManagerError.CodecError => false
@@ -3352,6 +3353,8 @@ priv fn on_post_commit_built_in_indexes(
 
 priv fn map_idx_error(e: zdb_core.partition.index_manager.IndexManagerError) -> PartitionError {
     match e {
+        .WriteBusy => .WriteBusy,
+        .StorageFailure => .StorageFailure,
         .TooManyArrayElements => .ArrayIndexLimitExceeded,
         _ => .InvalidArgument,
     }
@@ -3362,6 +3365,7 @@ pub fn PartitionEngine.mutate_with_schema_version(
     env: zdb_core.model.mutation.MutationEnvelope,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
     schema_version_opt: Option<u64>,
+    applied_update: Option<zdb_core.consensus.raft_log.AppliedUpdate> = .None,
 ) -> MutateOutcome
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
@@ -3839,6 +3843,7 @@ pub fn PartitionEngine.mutate_with_schema_version(
     )
     write_rev_ts_to_batch(mut batch, target_pid, rev, zdb_core.io.clock.Clock.now_ns())
 
+    if applied_update is .Some(update) { update.stage(mut batch) }
     let applied_seq = try {
         apply_batch_for_engine(pe, batch)?
     } catch {
@@ -3904,6 +3909,7 @@ pub fn PartitionEngine.delete_subtree(
     base_revision: u64,
     expected_generation: Option<u64>,
     max_sync_delete_records_in: u64,
+    applied_update: Option<zdb_core.consensus.raft_log.AppliedUpdate> = .None,
 ) -> MutateOutcome
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
@@ -4147,6 +4153,7 @@ pub fn PartitionEngine.delete_subtree(
     stage_meta_u64(mut batch, pid, zdb_core.partition.change_journal.meta_next_tx_id, tx_id + 1u64)
     write_rev_ts_to_batch(mut batch, pid, rev, zdb_core.io.clock.Clock.now_ns())
 
+    if applied_update is .Some(update) { update.stage(mut batch) }
     let applied_seq = try {
         apply_batch_for_engine(pe, batch)?
     } catch {
@@ -4275,8 +4282,10 @@ pub fn PartitionEngine.backfill_catalog(
                 let batch = zdb_core.storage.wal.WriteBatch.new()
                 let (n, done) = fill_backfill_chunk(mut it, pid, def, mut batch, true)?
                 if n > 0u64 {
-                    try { let _ = pe.lsm.apply_write_batch(batch, sync_wal)? }
-                        catch { _ => fail PartitionError.StorageFailure }
+                    try { let _ = pe.lsm.apply_write_batch(batch, sync_wal)? } catch {
+                        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
+                        _ => fail PartitionError.StorageFailure,
+                    }
                     count = count + n
                 }
                 if done { break }
@@ -4286,6 +4295,61 @@ pub fn PartitionEngine.backfill_catalog(
         after = move page.resume
     }
     count
+}
+
+priv fn catalog_error(
+    pe: PartitionEngine, err: zdb_core.partition.index_manager.IndexManagerError,
+) -> zdb_core.model.record.ErrorCode {
+    if pe.lsm.is_poisoned() { return .OutcomeUnknown }
+    match err {
+        .WriteBusy => .WriteBusy,
+        .InvalidIndexDef | .DuplicateIndexId | .DuplicateIndexName => .InvalidArgument,
+        _ => .InternalError,
+    }
+}
+
+// The caller owns the engine catalog lock. Serialize with a builder
+// step as well, including standalone use of the partition engine.
+pub fn PartitionEngine.install_local_index(
+    pe: PartitionEngine, requested: zdb_core.model.schema.IndexDef, sync_wal: bool,
+) -> zdb_core.model.record.ErrorCode needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if requested.id == 0u32 || requested.state == .Dropping { return .InvalidArgument }
+    acquire_write_gate(pe)
+    defer release_write_gate(pe)
+    let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+    let id = requested.id
+    if pe.index_mgr.get_index(id) is .Some(existing) {
+        if !existing.same_definition(requested) || existing.name != requested.name { return .InvalidArgument }
+        if existing.state == .Ready || requested.state == .Building { return .Ok }
+    } else {
+        let retired = try { zdb_core.partition.index_manager.IndexManager.is_retired(pe.lsm, id)? }
+            catch { e => return catalog_error(pe, e) }
+        if retired { return .InvalidArgument }
+        let building = requested.clone()
+        building.state = .Building
+        try { pe.index_mgr.add_index(building)? } catch { e => return catalog_error(pe, e) }
+        // Never write an index key before its owner and definition are
+        // durable. Only a refusal before this point removes the reservation.
+        try {
+            zdb_core.partition.index_manager.IndexManager.persist_index_def(pe.lsm, catalog, building)?
+        } catch {
+            e => {
+                let _ = pe.index_mgr.remove_index(id)
+                return catalog_error(pe, e)
+            }
+        }
+        if requested.state == .Building { return .Ok }
+    }
+
+    // Repeating a bounded batch writes the same deterministic keys.
+    // Ordinary mutations maintain Building indexes while the build waits.
+    try { let _ = pe.backfill_catalog(requested, sync_wal)? } catch {
+        e => return if pe.lsm.is_poisoned() { .OutcomeUnknown } else { e.to_error_code() },
+    }
+    try { zdb_core.partition.index_manager.IndexManager.persist_index_def(pe.lsm, catalog, requested)? }
+        catch { e => return catalog_error(pe, e) }
+    if !pe.index_mgr.set_index_state(id, .Ready) { return .OutcomeUnknown }
+    .Ok
 }
 
 pub fn PartitionEngine.is_index_online_build_complete(
@@ -4319,7 +4383,10 @@ pub fn PartitionEngine.backfill_index(
             zdb_core.partition.index_manager.IndexManager.persist_index_def(
                 pe.lsm, zdb_core.partition.security_catalog.catalog_partition_id, def,
             )?
-        } catch { _ => fail PartitionError.StorageFailure }
+        } catch {
+            zdb_core.partition.index_manager.IndexManagerError.WriteBusy => fail PartitionError.WriteBusy,
+            _ => fail PartitionError.StorageFailure,
+        }
         if !pe.index_mgr.set_index_state(index_id, .Ready) { fail PartitionError.NotFound }
         return n
     }
@@ -5641,5 +5708,92 @@ test "schema and mutation pressure leaves no revision and retries after compacti
         let applied = pe.mutate(request, .None)?
         assert !applied.replayed && applied.status == .Ok
         assert pe.delete_schema_rule("/notes")? && pe.active_schema_version() == 2u64
+    }
+}
+
+test "a paused local index build retains ownership across reopen and resumes after pressure" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(12378u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core.io.clock.SimClockLayer(clk.handle()) } {
+        let fields: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        fields.push(zdb_core.model.schema.IndexField { name: "status" })
+        let def = zdb_core.model.schema.IndexDef {
+            id: 17u32, name: "orders_status", collection_pattern: "/orders", kind: .Scalar, fields,
+        }
+        let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+        let dir = "paused-index"
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {})?
+            defer db.close()
+            let batch = zdb_core.storage.wal.WriteBatch.new()
+            for i in 0u64..257u64 {
+                let path = zdb_core.model.path.Path.parse("/orders/o${i}")?
+                let rec = zdb_core.model.record.RecordEnvelope {
+                    partition_id: "orders", path: path.clone(), revision: i + 1u64, generation: 1u64,
+                    deleted: false, payload: zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "status", value: .String("new") },
+                    ])?,
+                }
+                batch.put_owned(zdb_core.codec.storage_codec.encode_record_key("orders", path),
+                    zdb_core.codec.storage_codec.encode_record_value(rec)?)
+            }
+            let _ = db.apply_write_batch(batch, true)?
+            db.flush()?
+        }
+        {
+            // Refuse the second data chunk. The first one and Building
+            // are already durable, while Ready has not been published.
+            let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 1u64, l0_compaction_trigger: 3u64, l0_stall_count: 3u64, auto_compact_on_flush: false,
+            })?
+            defer db.close()
+            let pe = make_test_pe(db)
+            defer pe.close()
+            assert pe.install_local_index(def, true) == .WriteBusy
+            assert pe.index_mgr.get_index(def.id).get()?.state == .Building
+            let it = db.iterator([2u8], [3u8], .None)?
+            defer it.close()
+            let count = 0u64
+            while it.next()? is .Some(_) { count = count + 1u64 }
+            assert count == 256u64
+            let previous = db.latest_durable_seq()
+            let other = def.clone()
+            other.id = 18u32
+            other.name = "other"
+            assert pe.install_local_index(other, true) == .WriteBusy
+            assert pe.index_mgr.get_index(other.id) is .None
+            assert (try { pe.index_mgr.drop_catalog_index(db, def.id)? }) is .Err(.WriteBusy)
+            assert pe.index_mgr.get_index(def.id).get()?.state == .Building
+            assert db.latest_durable_seq() == previous
+        }
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {})?
+            defer db.close()
+            let pe = make_test_pe(db)
+            defer pe.close()
+            assert pe.index_mgr.load_persisted_indexes(db, catalog, .None)? == 1u64
+            assert pe.index_mgr.get_index(def.id).get()?.state == .Building
+            let mismatch = def.clone()
+            mismatch.fields[0u64].name = "quantity"
+            assert pe.install_local_index(mismatch, true) == .InvalidArgument
+            assert pe.install_local_index(def, true) == .Ok
+            assert pe.index_mgr.get_index(def.id).get()?.state == .Ready
+            let done = db.latest_durable_seq()
+            assert pe.install_local_index(def, true) == .Ok
+            assert db.latest_durable_seq() == done
+        }
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {})?
+        defer db.close()
+        let pe = make_test_pe(db)
+        defer pe.close()
+        assert pe.index_mgr.load_persisted_indexes(db, catalog, .None)? == 1u64
+        assert pe.index_mgr.get_index(def.id).get()?.state == .Ready
+        let it = db.iterator([2u8], [3u8], .None)?
+        defer it.close()
+        let count = 0u64
+        while it.next()? is .Some(_) { count = count + 1u64 }
+        assert count == 257u64
     }
 }

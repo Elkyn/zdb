@@ -589,6 +589,11 @@ test "server: auto-boundary discovery in /admin/schema, SchemaRegistry strict/wa
                 assert ready_res.body_str().contains(r#""current_seq":"#)
 
                 // 7. POST /admin/backup + /metrics + POST /admin/restore
+                for malformed in ["{", "[]", "false", "{\"other\":1}", "{\"backup_id\":false}",
+                    "{\"backup_id\":\"../invalid\"}", "{\"backup_id\":\"a\",\"extra\":true}"] {
+                    let bad = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "POST", "/admin/backup", .None, malformed)?
+                    assert bad.status == 400u16
+                }
                 let bres = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "POST", "/admin/backup", .None, "{}")?
                 assert bres.status == 200u16
                 let bp = std.json.Value.parse_bytes(bres.body_slice())?

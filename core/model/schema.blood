@@ -157,6 +157,23 @@ pub struct IndexDef {
     collection_group: bool = false,
 }
 
+/// Physical definition used by idempotent catalog lookups. Names and
+/// allocated IDs are independent of the key layout and build parameters.
+/// Only a live or in-progress definition can satisfy a new request.
+pub fn IndexDef.same_definition(a: IndexDef, b: IndexDef) -> bool {
+    if a.state == .Dropping || b.state == .Dropping { return false }
+    if a.kind != b.kind || a.collection_group != b.collection_group ||
+        a.collection_pattern != b.collection_pattern || a.fields != b.fields { return false }
+    match a.kind {
+        .Vector => a.vector_dims == b.vector_dims && a.vector_metric == b.vector_metric &&
+            a.vector_m == b.vector_m && a.vector_ef_construction == b.vector_ef_construction,
+        .ArrayContains => a.max_array_index_elements == b.max_array_index_elements,
+        .Geo => a.geo_curve == b.geo_curve && a.geo_min_level == b.geo_min_level &&
+            a.geo_max_level == b.geo_max_level,
+        _ => true,
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub enum FieldType {
     Any,
@@ -803,4 +820,28 @@ test "SchemaRule codec roundtrip" {
     assert dec[0].fields.len() == 2
     assert dec[0].fields[1].field_type == .Geo
     assert dec[0].fields[1].nullable
+}
+
+test "index identity includes array bounds and vector construction settings" {
+    let fields: Vec<IndexField> = Vec.new()
+    fields.push(IndexField { name: "tags" })
+    let def = IndexDef { id: 1u32, name: "a", collection_pattern: "/items", fields, kind: .ArrayContains }
+    let alt = def.clone()
+    alt.id = 2u32
+    alt.name = "b"
+    alt.state = .Building
+    assert def.same_definition(alt)
+    alt.max_array_index_elements = 12u64
+    assert !def.same_definition(alt)
+    def.kind = .Vector
+    alt.kind = .Vector
+    assert def.same_definition(alt)
+    alt.vector_m = 18u16
+    assert !def.same_definition(alt)
+    alt.vector_m = def.vector_m
+    alt.vector_ef_construction = 124u16
+    assert !def.same_definition(alt)
+    alt.vector_ef_construction = def.vector_ef_construction
+    alt.state = .Dropping
+    assert !def.same_definition(alt)
 }

@@ -3,12 +3,12 @@ namespace zdb_bench.checkpoint_capture
 // Time the entire cut. With no competing writers the call also bounds
 // the interval in which the engine holds its write gate. No upload here.
 priv fn measure(dir: str, trial: u64, posix: zdb_core_posix.posix_io.PosixStorageIo)
-    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Stdio, std.os.Libc }
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions }
     fails { zdb_core.storage.lsm.LsmError, std.sys.IoError }
 {
     let cfg = zdb_core.storage.lsm.LsmConfig {
         l0_compaction_trigger: 4u64, l0_stall_count: 12u64,
-        auto_compact_on_flush: true, background_compaction: false,
+        auto_compact_on_flush: true, background_compaction: false, wal_sync_durable_meta_per_commit: true,
     }
     let value = Vec.filled(1024u64, 85u8)
     let samples: Vec<u64> = Vec.with_capacity(8u64)
@@ -44,12 +44,14 @@ priv fn measure(dir: str, trial: u64, posix: zdb_core_posix.posix_io.PosixStorag
             }
         }
     }
+    let crc = zdb_core_posix.checksum.CrcInstructions.provider()
+    let sync = zdb_bench.stats.host_sync()
     let syncs = posix.sync_stats()
     if syncs.failed != 0u64 || syncs.primary == 0u64 || syncs.fallback != 0u64 {
         fail zdb_core.storage.lsm.LsmError.EnginePoisoned
     }
     for i in 0u64..samples.len() {
-        let line = "{\"trial\":$trial,\"l0_before\":$i,\"rows\":1024,\"value_bytes\":1024,\"trigger\":4,\"capture_ns\":${samples[i]},\"trial_syncs\":${syncs.primary},\"verified_rows\":8192}\n"
+        let line = "{\"file_sync\":\"${sync}\",\"crc\":\"${crc}\",\"wal_sync_durable_meta_per_commit\":${cfg.wal_sync_durable_meta_per_commit},\"trial_fallback\":${syncs.fallback},\"trial_failed\":${syncs.failed},\"trial\":$trial,\"l0_before\":$i,\"rows\":1024,\"value_bytes\":1024,\"trigger\":4,\"capture_ns\":${samples[i]},\"trial_syncs\":${syncs.primary},\"verified_rows\":8192}\n"
         std.sys.Stdio.write_out_no_sigpipe(line)?
     }
 }

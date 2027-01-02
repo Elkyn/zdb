@@ -1296,7 +1296,7 @@ pub fn ServerRuntime.init(
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         block_cache_bytes: cache_bytes,
         enable_group_commit: opts.group_commit,
-        l1_max_bytes: 64u64 * 1024u64 * 1024u64,
+        l1_max_bytes: zdb_server.config.l1_target_bytes,
         max_memtable_bytes: opts.max_memtable_bytes,
         max_immutable_memtables: opts.max_immutable_memtables,
         background_compaction: true,

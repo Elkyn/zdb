@@ -71,11 +71,13 @@ Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `no
 
 ### Continuous archiving
 
+Send `POST /admin/backup` with an empty body or `{}` to request a generated ID. To supply a name, send `{"backup_id":"nightly-01"}`. Use up to 128 ASCII letters, digits, periods, underscores or hyphens. A single or double period is invalid. An invalid body returns HTTP 400 before checkpoint capture. A file or snapshot outside the transfer budget returns HTTP 413 with `backup_too_large`.
+
 Use the backup API for a running database. It captures a consistent checkpoint. The archiver requires an attached engine or WAL. It samples the retained interval, byte offset and sequence together after all configured syncs complete. It reads through that offset, validates every frame in the prefix and exports immutable segment headers and frames. The mutable local slots stay on the host. It checks that the retained files cover consecutive segment IDs and sequences through the recorded watermark, even if the active segment has no frames. New data must extend the previously archived bytes. A missing file or shortened prefix stops publication and leaves the retention point unchanged.
 
 While an archive reader holds a segment, cleanup records a pending prune and returns. Appends and rotations continue. The next flush or background archive poll retries with the current retention limits. A crash can leave obsolete files separated by a gap below the manifest floor. The archiver starts with the contiguous suffix and still checks its starting sequence against the remote manifest. A successful manifest upload allows pruning through the last archived sealed segment. Check `wal_prune_errors_total` for cleanup failures. The engine keeps the last error in `LsmStats.last_prune_error` and retries obsolete segments and leftover markers on subsequent passes.
 
-If the durable interval has not changed, the background worker skips scanning until cleanup is due or 30 seconds have elapsed. It checks these conditions once per poll. Explicit archive requests always perform the full check. The worker counts failures to delete superseded objects in `archive_delete_errors_total` and retries in memory. A restart can lose a pending deletion. Configure a retention policy for obsolete objects separately from the active backup set.
+The background worker rechecks an unchanged durable interval every 30 seconds. At each poll it can delete up to 16 obsolete objects after the 60-second grace period. A cleanup-only poll leaves the upload timer and published sequence unchanged. Explicit archive requests always perform the full check. The worker counts failures to delete superseded objects in `archive_delete_errors_total` and retries in memory. A restart can lose a pending deletion. Configure a retention policy for obsolete objects separately from the active backup set.
 
 The server polls every two seconds. A changed active segment uploads its entire durable prefix, so a small write can trigger a multi-megabyte upload. Compare the increases in `archive_segment_bytes_uploaded_total` (completed segment PUT bodies, including repeats) and `archive_new_bytes_published_total` (new segment bytes in published manifests). Both counters exclude metadata and transport overhead.
 
@@ -89,7 +91,7 @@ Each manifest or page must fit within 8 MiB and the configured object response l
 
 Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.
 
-Before publishing a restore, the engine updates partition epochs in the private staging directory. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.
+Restore uses the server’s 64 MiB level-one target. If compaction debt blocks writes, it compacts the private staging copy before replaying another group or writing epochs. A stalled step that cannot move data stops the restore. Before publication the engine sets the database and partition epochs to one above the larger of the archive and destination epochs. It reads the destination manifest under the publication lock. A corrupt or unreadable manifest, one above the 64 MiB file limit, or an exhausted epoch requires a fresh destination. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.
 
 ### Choosing a restore destination
 
@@ -109,6 +111,7 @@ Pass a checkpoint ID and `--endpoint`, set `HEMEFOX_BACKUP_ENDPOINT`, or supply 
 | 500 | `outcome_unknown` | A directory sync or rollback failed. The target may have changed. Keep it offline and inspect the reported path. |
 | 500 | `restored_cleanup_required` | The new directory is durable. Check the remaining files and the parent directory before starting the service. |
 | 502 | `archive_unavailable` | Check connectivity and archive credentials. |
+| 503 | `restore_write_stalled` | The staged engine could not compact enough data to admit a write. The destination is unchanged. |
 | 503 | `restore_preparation_failed` | Check directory sync support and disk health. |
 
 The CLI reports `RestoredCleanupRequired` and the path when cleanup fails. After `outcome_unknown` or `restored_cleanup_required`, do not repeat the restore against that target automatically.
@@ -151,6 +154,10 @@ Embedded access defaults to `allow_anonymous=true` and `sync_wal=true`. Without 
 The configuration JSON, authentication context, path and each policy string may each occupy at most 64 KiB. A change pull accepts partition IDs of 1–256 bytes. Each wire request, encoded value and index definition has a 16 MiB limit. Set `max_payload_bytes` between 1 and 16,777,216 inclusive. Leave space for the request metadata and frame header within the wire limit.
 
 Readers can share a handle. Mutations, policy changes and index updates wait for active readers. Closing the handle prevents new calls from acquiring the engine. Calls already using it can finish. The data directory stays locked until the last call releases it.
+
+#### Creating an index
+
+Standalone creation persists the `Building` definition before writing the first secondary key. Once every partition is covered, a second catalog commit publishes `Ready`. If a batch returns `WRITE_BUSY`, back off and repeat the same ID and definition. A stopped build can already own keys. Reopening preserves that ownership. To abandon it, drop the index and use a new ID. A dropped ID remains retired after cleanup.
 
 #### Resuming a change pull
 

@@ -25,9 +25,13 @@ priv fn one(trial: u64, bytes: u64, threshold: u64)
             zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
             zdb_core.io.clock.SimClockLayer(clk.handle()), zdb_core_posix.checksum.NativeChecksums,
         } {
-            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+            let cfg = zdb_core.storage.lsm.LsmConfig {
                 max_memtable_bytes: 8_388_608u64, wal_segment_bytes: 8_388_608u64,
-            })?
+                wal_sync_durable_meta_per_commit: true,
+            }
+            let crc = zdb_core_posix.checksum.CrcInstructions.provider()
+            let sync = zdb_bench.stats.host_sync()
+            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
             defer lsm.close()
             let epoch = lsm.stats().database_epoch
             let arch = zdb_server.archive.wal_archiver.WalArchiver.init_with_options(
@@ -46,7 +50,8 @@ priv fn one(trial: u64, bytes: u64, threshold: u64)
                 let uploaded = arch.segment_bytes_uploaded()
                 let published = arch.new_bytes_published()
                 let seq = i + 1u64
-                let line = "{\"trial\":$trial,\"value_bytes\":$bytes,\"min_bytes\":$threshold,\"seq\":$seq,\"sent\":$sent,\"uploaded\":$uploaded,\"published\":$published,\"poll_ns\":$elapsed}\n"
+                let barriers = posix.sync_stats()
+                let line = "{\"file_sync\":\"${sync}\",\"crc\":\"${crc}\",\"wal_sync_durable_meta_per_commit\":${cfg.wal_sync_durable_meta_per_commit},\"syncs\":${barriers.primary},\"fallback\":${barriers.fallback},\"failed\":${barriers.failed},\"trial\":$trial,\"value_bytes\":$bytes,\"min_bytes\":$threshold,\"seq\":$seq,\"sent\":$sent,\"uploaded\":$uploaded,\"published\":$published,\"poll_ns\":$elapsed}\n"
                 std.sys.Stdio.write_out_no_sigpipe(line)?
             }
             let man = zdb_server.archive.wal_archiver.WalArchiver.load_manifest_for_node(store, epoch, "probe")?

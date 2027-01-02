@@ -216,6 +216,7 @@ function normalizeGeoCurveNum(curve: IndexDef["geoCurve"]): number {
 }
 
 function indexMatchesDef(existing: IndexDef, target: IndexDef): boolean {
+  if (normalizeStateNum(existing.state) === IndexState.DROPPING || normalizeStateNum(target.state) === IndexState.DROPPING) return false;
   if (existing.collectionPattern !== target.collectionPattern) return false;
   const existingKind = normalizeKindNum(existing.kind);
   const targetKind = normalizeKindNum(target.kind);
@@ -228,6 +229,8 @@ function indexMatchesDef(existing: IndexDef, target: IndexDef): boolean {
       return false;
     }
   }
+  if (targetKind === IndexKind.ARRAY_CONTAINS &&
+      (existing.maxArrayIndexElements ?? 64) !== (target.maxArrayIndexElements ?? 64)) return false;
   if (targetKind === IndexKind.VECTOR) {
     if ((existing.dimensions ?? 0) !== (target.dimensions ?? 0)) return false;
     if (normalizeVectorMetricNum(existing.metric) !== normalizeVectorMetricNum(target.metric)) return false;

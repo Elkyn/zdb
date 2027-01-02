@@ -23,14 +23,24 @@ priv fn entry_kind(parent: std.os.DirFd, name: str) -> std.sys.FileKind
     }
 }
 
+// PinExisting is used exactly once when caching a root for a client
+// that can later publish through the same descriptor. A read must not
+// create a missing directory, but the first pin must persist every link.
+@derive(Copy, Eq)
+priv enum WalkMode { Inspect, PinExisting, Create }
+
+priv fn walk_mode(create: bool) -> WalkMode {
+    if create { .Create } else { .Inspect }
+}
+
 priv fn open_component(
-    parent: std.os.DirFd, name: str, create: bool,
+    parent: std.os.DirFd, name: str, mode: WalkMode,
 ) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
     if !is_safe_path_segment(name) || name.contains("/") { fail .InvalidPath }
     match move try { parent.open_dir_at_nofollow(name)? } {
         .Ok(dir) => {
             // A prior creator may have exited between mkdir and fsync.
-            if create {
+            if mode != .Inspect {
                 try { parent.sync()? } catch {
                     e => { dir.close_quiet(); fail map_posix(e) }
                 }
@@ -41,7 +51,7 @@ priv fn open_component(
             if e.code == std.os.ENOTDIR {
                 if entry_kind(parent, name)? == .Symlink { fail .SymlinkNotAllowed }
             }
-            if e.code != std.os.ENOENT || !create { fail map_posix(e) }
+            if e.code != std.os.ENOENT || mode != .Create { fail map_posix(e) }
         }
     }
     try { parent.mkdir_at_bytes(name, 0o700u32)? } catch {
@@ -59,11 +69,11 @@ priv fn open_component(
 }
 
 priv fn walk_components(
-    move current: std.os.DirFd, path: str, create: bool,
+    move current: std.os.DirFd, path: str, mode: WalkMode,
 ) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
     for part in path.split("/") {
         if part.len() == 0u64 || part == "." { continue }
-        let next = try { open_component(current, part, create)? } catch {
+        let next = try { open_component(current, part, mode)? } catch {
             e => { current.close_quiet(); fail e }
         }
         current.close_quiet()
@@ -82,21 +92,27 @@ priv fn physical_path(path: str) -> str {
     path.clone()
 }
 
-priv fn open_root(path: str, create: bool) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
+priv fn open_root(path: str, mode: WalkMode) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
     if zdb_server.archive.paths.invalid(path) { fail .InvalidPath }
     let base = if path.starts_with("/") { "/" } else { "." }
     let anchor = try { std.os.DirFd.open_dir_nofollow(base)? } catch { e => fail map_posix(e) }
-    walk_components(move anchor, physical_path(path), create)?
+    walk_components(move anchor, physical_path(path), mode)?
 }
 
 // A restore destination may not exist yet. Check every component up to
 // the first missing name, leaving directory creation to the restore.
 pub fn check_directory_prefix(path: str) needs { std.os.Libc } fails { ObjectStoreError } {
-    match move try { open_root(path, false)? } {
+    match move try { open_root(path, .Inspect)? } {
         .Ok(dir) => close_dir(move dir),
         .Err(.NotFound) => {}
         .Err(e) => fail e,
     }
+}
+
+// Create missing parents without following links. The same barriers
+// cover an existing prefix left behind by a previous failed attempt.
+pub fn prepare_directory(path: str) needs { std.os.Libc } fails { ObjectStoreError } {
+    close_dir(open_root(path, .Create)?)
 }
 
 priv fn close_dir(move dir: std.os.DirFd) needs { std.os.Libc } {
@@ -111,7 +127,7 @@ priv fn ensure_dir_chain_nofollow(
     root: std.os.DirFd, path: str, create: bool,
 ) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
     if !is_safe_relative_path(path) { fail .InvalidPath }
-    walk_components(reopen_dir(root)?, path, create)?
+    walk_components(reopen_dir(root)?, path, walk_mode(create))?
 }
 
 priv fn check_bucket(root: std.os.DirFd, bucket: str, create: bool) needs { std.os.Libc } fails { ObjectStoreError } {
@@ -220,6 +236,17 @@ priv fn write_file_atomic_nofollow(
     }
 }
 
+// Inspect a destination under the cutover lock. Opening the live engine
+// here could repair or initialize the very tree that must remain unchanged
+// if staging fails. Use the archive's bounded, no-follow file reader instead.
+pub fn destination_manifest(path: str) -> Vec<u8>
+    needs { std.sys.Fs, std.os.Libc } fails { ObjectStoreError }
+{
+    let dir = open_root(path, .Inspect)?
+    defer close_dir(move dir)
+    read_file_all_bounded_nofollow(dir, "MANIFEST", default_max_response_body_bytes)?
+}
+
 priv fn read_file_all_bounded_nofollow(
     base_dir: std.os.DirFd,
     rel_path: str,
@@ -254,7 +281,7 @@ priv fn walk_dir_recursive_nofollow(
         match try { entry_kind(dir, entry.name)? } {
             .Ok(.Dir) => {
                 if !key.starts_with(prefix) && !prefix.starts_with(key) { continue }
-                let child = open_component(dir, entry.name, false)?
+                let child = open_component(dir, entry.name, .Inspect)?
                 defer child.close_quiet()
                 walk_dir_recursive_nofollow(child, key, prefix, depth + 1u64, mut out)?
             }

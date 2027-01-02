@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { resolve } from "node:path";
+import { storageInfo } from "./host_info.mjs";
 import { binaryInfo, sourceId, verifyBuild } from "./source_id.mjs";
 
 const args = process.argv.slice(2);
@@ -14,10 +15,29 @@ const started = saved?.started ?? new Date().toISOString();
 const source = saved?.source ?? sourceId();
 const binary = saved ? null : binaryInfo(executable, "hemefox-bench", source);
 verifyBuild(saved ?? { started, source, ...binary }, "hemefox-bench");
+if (!saved) mkdirSync(".hemefox-bench", { recursive: true });
+const storage = saved ? saved.storage : storageInfo(".hemefox-bench");
+assert(storage && Number.isFinite(Date.parse(storage.observed_at)));
+for (const field of ["filesystem", "medium"]) {
+  assert(typeof storage[field] === "string" && storage[field].length > 0);
+  if (storage[field] === "unknown") assert(storage.operator_description, "Set HEMEFOX_STORAGE_DESCRIPTION to identify the disk and filesystem");
+}
 const measure = flag => execFileSync(executable, [flag], { encoding: "utf8" })
   .trim().split("\n").map(row => JSON.parse(row));
 const checkpoints = saved ? saved.checkpoints : measure("--checkpoint-capture");
 const polls = saved ? saved.polls : measure("--archive-polling");
+const settings = {
+  file_sync: checkpoints[0].file_sync,
+  crc: checkpoints[0].crc,
+  wal_sync_durable_meta_per_commit: checkpoints[0].wal_sync_durable_meta_per_commit,
+};
+const os = saved ? saved.platform : platform();
+assert.equal(settings.file_sync, os === "darwin" ? "F_FULLFSYNC (fsync fallback)" : "fdatasync (fsync fallback)");
+assert(["portable", "arm_crc32c", "sse4.2"].includes(settings.crc));
+assert.equal(settings.wal_sync_durable_meta_per_commit, true);
+for (const row of [...checkpoints, ...polls]) {
+  for (const [key, value] of Object.entries(settings)) assert.equal(row[key], value);
+}
 const median = values => {
   const sorted = values.toSorted((a, b) => a - b);
   return (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
@@ -34,6 +54,8 @@ for (let l0 = 0; l0 < 8; l0++) {
     assert.equal(row.value_bytes, 1024);
     assert.equal(row.verified_rows, 8192);
     positive(row.trial_syncs);
+    assert.equal(row.trial_fallback, 0);
+    assert.equal(row.trial_failed, 0);
     assert.equal(row.trial_syncs, checkpoints.find(r => r.trial === row.trial).trial_syncs);
     positive(row.capture_ns);
   }
@@ -65,6 +87,10 @@ for (const bytes of [4096, 65536]) {
         }
         maxLag = Math.max(maxLag, seq - last);
         assert.equal(row.seq, seq);
+        positive(row.syncs);
+        assert(row.syncs >= seq && (seq === 1 || row.syncs > group[seq - 2].syncs));
+        assert.equal(row.fallback, 0);
+        assert.equal(row.failed, 0);
         assert.equal(row.sent, due);
         assert.equal(row.published, published);
         assert.equal(row.uploaded, uploaded);
@@ -78,13 +104,13 @@ for (const bytes of [4096, 65536]) {
     archive.push({ ...result, median_total_poll_ns: median(elapsed) });
   }
 }
-const summary = { capture, archive };
+const summary = { settings, capture, archive };
 if (saved) {
   assert.deepEqual(saved.summary, summary);
   console.log(args[1], "48 checkpoint captures and 336 archive polls verified");
 } else {
   assert.deepEqual(sourceId(), source);
   assert.deepEqual(binaryInfo(executable, "hemefox-bench", source), binary);
-  console.log(JSON.stringify({ started, source, ...binary, platform: platform(), arch: arch(),
+  console.log(JSON.stringify({ started, source, ...binary, storage, platform: platform(), arch: arch(),
     release: release(), cpu: cpus()[0].model, memory_bytes: totalmem(), summary, checkpoints, polls }, null, 2));
 }

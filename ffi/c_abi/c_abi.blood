@@ -379,14 +379,6 @@ priv fn parse_opt_index_id(id_str: Option<str>) -> Option<u32> {
     }
 }
 
-priv fn backfill_all_partitions(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
-    def: zdb_core.model.schema.IndexDef,
-    sync_wal: bool,
-) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.model.record.ErrorCode } {
-    try { let _ = pe.backfill_catalog(def, sync_wal)? } catch { e => fail e.to_error_code() }
-}
-
 priv fn hex_nibble(v: u8) -> u8 {
     if v < 10u8 {
         48u8 + v
@@ -1436,13 +1428,15 @@ priv fn retire_index(eng: ZdbEngineInner, id: u32) -> zdb_core.model.record.Erro
 {
     if id == 0u32 { return .InvalidArgument }
     let dropped = try { eng.pe.index_mgr.drop_catalog_index(eng.lsm, id)? }
-    if dropped is .Err(_) { return .InternalError }
+    if dropped is .Err(.WriteBusy) { return .WriteBusy }
+    if dropped is .Err(_) { return if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError } }
     let gc = zdb_core.partition.gc.GcManager.new(eng.pe, zdb_core.partition.gc.GcConfig {})
     defer gc.close()
     let sweep = try {
         gc.collect_dropped_indexes(zdb_core.partition.security_catalog.catalog_partition_id, 0u64)?
     }
-    if sweep is .Err(_) { return .InternalError }
+    if sweep is .Err(.WriteBusy) { return .WriteBusy }
+    if sweep is .Err(_) { return if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError } }
     .Ok
 }
 
@@ -1720,8 +1714,6 @@ pub fn register_index(
                 }
 
                 if state == .Dropping { return retire_index(eng, idx_id) }
-                let allowed = check_index_id(eng, idx_id)
-                if allowed != .Ok { return allowed }
                 let new_def = zdb_core.model.schema.IndexDef {
                     id: idx_id,
                     name: move name,
@@ -1739,33 +1731,7 @@ pub fn register_index(
                     geo_max_level: geo_max,
                     collection_group: collection_group,
                 }
-                let add_r: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                    eng.pe.index_mgr.add_index(new_def)?
-                }
-                if add_r is .Err(_) {
-                    return .InvalidArgument
-                }
-                if new_def.state == .Ready {
-                    let bf_r: Result<(), zdb_core.model.record.ErrorCode> = try {
-                        backfill_all_partitions(eng.pe, new_def, eng.sync_wal)?
-                    }
-                    if bf_r is .Err(_) {
-                        let _ = eng.pe.index_mgr.remove_index(new_def.id)
-                        return .InternalError
-                    }
-                }
-                let per_r: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                    zdb_core.partition.index_manager.IndexManager.persist_index_def(
-                        eng.lsm,
-                        zdb_core.partition.security_catalog.catalog_partition_id,
-                        new_def,
-                    )?
-                }
-                if per_r is .Err(_) {
-                    let _ = eng.pe.index_mgr.remove_index(new_def.id)
-                    return .InternalError
-                }
-                return .Ok
+                return eng.pe.install_local_index(new_def, eng.sync_wal)
             }
 
             // Binary AdminIndexReq payload
@@ -1934,67 +1900,23 @@ pub fn register_index(
                         geo_max_level: geo_max,
                         collection_group: collection_group,
                     }
-                    let add_r: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                        eng.pe.index_mgr.add_index(new_def)?
-                    }
-                    if add_r is .Err(_) {
-                        return .InvalidArgument
-                    }
-                    if new_def.state == .Ready {
-                        let bf_r: Result<(), zdb_core.model.record.ErrorCode> = try {
-                            backfill_all_partitions(eng.pe, new_def, eng.sync_wal)?
-                        }
-                        if bf_r is .Err(_) {
-                            let _ = eng.pe.index_mgr.remove_index(id)
-                            return .InternalError
-                        }
-                    }
-                    let per_r: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                        zdb_core.partition.index_manager.IndexManager.persist_index_def(
-                            eng.lsm,
-                            zdb_core.partition.security_catalog.catalog_partition_id,
-                            new_def,
-                        )?
-                    }
-                    if per_r is .Err(_) {
-                        let _ = eng.pe.index_mgr.remove_index(id)
-                        return .InternalError
-                    }
-                    .Ok
+                    eng.pe.install_local_index(new_def, eng.sync_wal)
                 }
                 1u8 => {
-                    let prev = match eng.pe.index_mgr.get_index(id) {
-                        .Some(p) => p,
-                        .None => return .NotFound,
+                    let prev = eng.pe.index_mgr.get_index(id) ?? { return .NotFound }
+                    if prev.state == .Dropping { return .InvalidArgument }
+                    if prev.state == state { return .Ok }
+                    prev.state = state
+                    if state == .Ready { return eng.pe.install_local_index(prev, eng.sync_wal) }
+                    try {
+                        zdb_core.partition.index_manager.IndexManager.persist_index_def(
+                            eng.lsm, zdb_core.partition.security_catalog.catalog_partition_id, prev,
+                        )?
+                    } catch {
+                        zdb_core.partition.index_manager.IndexManagerError.WriteBusy => return .WriteBusy,
+                        _ => return if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError },
                     }
-                    let prev_state = prev.state
-                    if state == .Ready && prev_state != .Ready {
-                        let ready_def = zdb_core.partition.index_manager.clone_index_def(prev)
-                        ready_def.state = .Ready
-                        let bf_r: Result<(), zdb_core.model.record.ErrorCode> = try {
-                            backfill_all_partitions(eng.pe, ready_def, eng.sync_wal)?
-                        }
-                        if bf_r is .Err(_) {
-                            return .InternalError
-                        }
-                    }
-                    if !eng.pe.index_mgr.set_index_state(id, state) {
-                        return .NotFound
-                    }
-                    if eng.pe.index_mgr.get_index(id) is .Some(updated) {
-                        let per_r: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                            zdb_core.partition.index_manager.IndexManager.persist_index_def(
-                                eng.lsm,
-                                zdb_core.partition.security_catalog.catalog_partition_id,
-                                updated,
-                            )?
-                        }
-                        if per_r is .Err(_) {
-                            let _ = eng.pe.index_mgr.set_index_state(id, prev_state)
-                            return .InternalError
-                        }
-                    }
-                    .Ok
+                    if eng.pe.index_mgr.set_index_state(id, state) { .Ok } else { .OutcomeUnknown }
                 }
                 _ => .InvalidArgument,
             }

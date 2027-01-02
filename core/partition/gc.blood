@@ -5,6 +5,7 @@ pub enum GcError {
     LeaseNotFound,
     InvalidConfig,
     StorageFailure,
+    WriteBusy,
     CorruptData,
 }
 
@@ -1020,7 +1021,10 @@ priv fn collect_index_page(
         deletes_left = deletes_left - builds
         if scans_left == 0u64 || deletes_left == 0u64 {
             try { let _ = g.pe.lsm.apply_write_batch(batch, g.pe.is_sync_wal())? }
-                catch { _ => fail GcError.StorageFailure }
+                catch {
+                    zdb_core.storage.lsm.LsmError.WriteStall => fail GcError.WriteBusy,
+                    _ => fail GcError.StorageFailure,
+                }
             out.push(DroppedIndexSweepStats {
                 index_id: def.id, keys_deleted: 0u64, checkpoints_deleted: builds,
                 scanned: builds, def_removed: false, has_more: true,
@@ -1084,6 +1088,7 @@ priv fn collect_index_page(
             try {
                 let _ = g.pe.lsm.apply_write_batch(batch, sync)?
             } catch {
+                zdb_core.storage.lsm.LsmError.WriteStall => fail GcError.WriteBusy,
                 _ => fail GcError.StorageFailure
             }
         }

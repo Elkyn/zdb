@@ -140,7 +140,7 @@ pub fn LocalObjectStoreServer.start(
     root_path: str,
     listen_addr: str,
 ) -> LocalObjectStoreServer needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { ObjectStoreError } {
-    let pinned = open_root(root_path, true)?
+    let pinned = open_root(root_path, .Create)?
     errdefer close_dir(move pinned)
     let addr = try { zdb_server.net_util.parse_listen_address(listen_addr)? } catch { _ => fail ObjectStoreError.InvalidEndpoint }
     let listen_fd = try {
@@ -785,7 +785,7 @@ priv fn ObjectStoreClient.local_root(
     let result: Result<std.os.DirFd, ObjectStoreError> = std.sync.Shared.with_mutex(c.pinned) { mut slot =>
         try {
             if slot is .None {
-                let root = open_root(root_path, create)?
+                let root = open_root(root_path, if create { .Create } else { .PinExisting })?
                 let old = std.mem.replace(mut slot, .Some(move root))
                 if move old is .Some(prev) { close_dir(move prev) }
             }
@@ -811,7 +811,7 @@ priv fn ObjectStoreClient.bucket_dir(
     if !is_safe_path_segment(bucket) || bucket.contains("/") { fail .InvalidPath }
     let root = c.local_root(root_path, create)?
     defer close_dir(move root)
-    open_component(root, bucket, create)?
+    open_component(root, bucket, walk_mode(create))?
 }
 
 pub fn ObjectStoreClient.duplicate(c: ObjectStoreClient) -> ObjectStoreClient {
@@ -2791,5 +2791,29 @@ test "local archive pins root identity through relocation and refuses linked roo
             }
         }
         assert std.sys.Fs.list(root)?.len() == 0u64
+    }
+}
+
+test "local archive pins existing ancestors on a first read before sharing the writer" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("hf-read-pin-")?
+        defer tmp.close_quiet()
+        let parent = "${tmp.path()}/existing/nested"
+        let root = "${parent}/archive"
+        let local = ObjectStoreClient.init_local_dir(root, "one")
+        defer local.close()
+        let copy = local.duplicate()
+        defer copy.close()
+        assert (try { local.local_identity()? }) is .Err(.NotFound)
+        assert !std.sys.Fs.exists(parent)?
+        std.sys.Fs.make_dir_all(root)?
+        let id = local.local_identity()?
+        std.sys.Fs.rename(root, "${parent}/prev")?
+        std.sys.Fs.create_dir(root)?
+        copy.put_object("dir/name", "data")?
+        assert copy.local_identity()? == id
+        assert std.sys.Fs.list(root)?.len() == 0u64
+        assert std.sys.Fs.read_text("${parent}/prev/one/dir/name")? == "data"
+        assert std.bytes.eq(local.get_object("dir/name")?.view_of(), "data")
     }
 }

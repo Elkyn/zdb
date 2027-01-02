@@ -2579,26 +2579,15 @@ priv fn clone_admin_index_def(
     }
 }
 
-priv fn admin_index_defs_match(a: zdb_core.model.schema.IndexDef, b: zdb_core.model.schema.IndexDef) -> bool {
-    if a.state == .Dropping || b.state == .Dropping { return false }
-    if a.collection_pattern != b.collection_pattern || a.kind != b.kind || a.collection_group != b.collection_group {
-        return false
+priv fn catalog_index_error(code: zdb_core.model.record.ErrorCode) -> HttpResponseData {
+    match code {
+        .WriteBusy => HttpResponseData.error_json(503u16, "write_busy",
+            "Index work paused. Check the catalog and retry the same definition after compaction."),
+        .InvalidArgument | .ArrayIndexLimitExceeded => HttpResponseData.error_json(
+            400u16, "invalid_argument", "Index definition conflicts with the catalog or indexed records."),
+        .OutcomeUnknown => withheld_reply(true),
+        _ => HttpResponseData.error_json(500u16, "internal_error", "Index update failed. Check the catalog before retrying."),
     }
-    if a.fields.len() != b.fields.len() { return false }
-    let i: u64 = 0u64
-    while i < a.fields.len() {
-        if a.fields[i].name != b.fields[i].name || a.fields[i].direction != b.fields[i].direction {
-            return false
-        }
-        i = i + 1u64
-    }
-    if a.kind == .Vector {
-        if a.vector_dims != b.vector_dims || a.vector_metric != b.vector_metric { return false }
-    }
-    if a.kind == .Geo {
-        if a.geo_curve != b.geo_curve || a.geo_min_level != b.geo_min_level || a.geo_max_level != b.geo_max_level { return false }
-    }
-    true
 }
 
 priv fn drop_index_http(
@@ -2612,9 +2601,8 @@ priv fn drop_index_http(
         if !rt.lock_exclusive_for_write() { return admission_failed() }
         let res = try { rt.partition_engine.index_mgr.drop_catalog_index(rt.lsm, index_id)? }
         rt.engine_lock.unlock_exclusive()
-        if res is .Err(_) {
-            return withheld_reply(true)
-        }
+        if res is .Err(.WriteBusy) { return catalog_index_error(.WriteBusy) }
+        if res is .Err(_) { return catalog_index_error(rt.catalog_failure()) }
     }
     rt.engine_lock.lock_shared()
     let defs = rt.partition_engine.index_mgr.list_indexes()
@@ -2883,7 +2871,7 @@ priv fn handle_admin_index_http(
             rt.engine_lock.unlock_shared()
             return withheld_reply(true)
         }
-        if !admin_index_defs_match(def_applied, probe) {
+        if !zdb_core.model.schema.IndexDef.same_definition(def_applied, probe) {
             rt.engine_lock.unlock_shared()
             return withheld_reply(true)
         }
@@ -2929,42 +2917,16 @@ priv fn handle_admin_index_http(
         geo_max_level: geo_max_level,
         collection_group: is_collection_group,
     }
-    if req_id != 0u32 {
-        for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
-            if ex.id == req_id && admin_index_defs_match(ex, probe) {
-                let defs = rt.partition_engine.index_mgr.list_indexes()
-                rt.engine_lock.unlock_exclusive()
-                let b = std.bytes.Bytes.new()
-                b.push_str("{\"ok\":true,\"id\":")
-                b.push_u64(ex.id.to_u64())
-                b.push_str(",\"name\":")
-                zdb_server.json_codec.write_json_string(mut b, ex.name)
-                b.push_str(",\"state\":")
-                zdb_server.json_codec.write_json_string(mut b, index_state_tag(ex.state))
-                b.push_str(",\"created\":false,\"indexes\":")
-                append_indexes_json(mut b, defs.view_of())
-                b.push_str("}")
-                return HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
-            }
+    created = true
+    for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
+        if (req_id == 0u32 || ex.id == req_id) && ex.same_definition(probe) {
+            created = false
+            resolved_id = ex.id
+            eff_name = ex.name.clone()
+            break
         }
-    } else {
-        for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
-            if admin_index_defs_match(ex, probe) {
-                let defs = rt.partition_engine.index_mgr.list_indexes()
-                rt.engine_lock.unlock_exclusive()
-                let b = std.bytes.Bytes.new()
-                b.push_str("{\"ok\":true,\"id\":")
-                b.push_u64(ex.id.to_u64())
-                b.push_str(",\"name\":")
-                zdb_server.json_codec.write_json_string(mut b, ex.name)
-                b.push_str(",\"state\":")
-                zdb_server.json_codec.write_json_string(mut b, index_state_tag(ex.state))
-                b.push_str(",\"created\":false,\"indexes\":")
-                append_indexes_json(mut b, defs.view_of())
-                b.push_str("}")
-                return HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
-            }
-        }
+    }
+    if resolved_id == 0u32 {
         resolved_id = try { rt.partition_engine.index_mgr.next_catalog_id(rt.lsm)? } catch {
             _ => {
                 rt.engine_lock.unlock_exclusive()
@@ -2972,76 +2934,20 @@ priv fn handle_admin_index_http(
             }
         }
     }
-    let retired = try { zdb_core.partition.index_manager.IndexManager.is_retired(rt.lsm, resolved_id)? } catch {
-        _ => {
-            rt.engine_lock.unlock_exclusive()
-            return HttpResponseData.error_json(500u16, "storage_error", "cannot read index catalog")
-        }
-    }
-    if retired {
-        rt.engine_lock.unlock_exclusive()
-        return HttpResponseData.error_json(400u16, "invalid_argument", "index ID retired")
-    }
-    if eff_name.len() == 0u64 {
-        eff_name = "idx_${resolved_id}"
-    }
-    let new_def = zdb_core.model.schema.IndexDef {
-        id: resolved_id,
-        name: eff_name.clone(),
-        collection_pattern: pattern.clone(),
-        kind: kind,
-        fields: clone_admin_index_fields(fields.view_of()),
-        state: state,
-        max_array_index_elements: max_arr,
-        vector_dims: vector_dims,
-        vector_metric: vector_metric,
-        vector_m: vector_m,
-        vector_ef_construction: vector_ef_c,
-        geo_min_level: geo_min_level,
-        geo_max_level: geo_max_level,
-        collection_group: is_collection_group,
-    }
-    let add_ok = try {
-        rt.partition_engine.index_mgr.add_index(clone_admin_index_def(new_def, .None))?
-        true
-    } catch {
-        _ => false
-    }
-    if !add_ok {
-        rt.engine_lock.unlock_exclusive()
-        return HttpResponseData.error_json(400u16, "invalid_argument", "failed to add index")
-    }
-    if state == .Ready {
-        if (try { rt.partition_engine.backfill_catalog(new_def, true)? }) is .Err(_) {
-            let _ = rt.partition_engine.index_mgr.remove_index(resolved_id)
-            rt.engine_lock.unlock_exclusive()
-            return HttpResponseData.error_json(500u16, "internal_error", "backfill index failed")
-        }
-    }
-    let persist_ok = try {
-        zdb_core.partition.index_manager.IndexManager.persist_index_def(
-            rt.lsm,
-            zdb_core.partition.security_catalog.catalog_partition_id,
-            clone_admin_index_def(new_def, .None),
-        )?
-        true
-    } catch {
-        _ => false
-    }
-    if !persist_ok {
-        let _ = rt.partition_engine.index_mgr.remove_index(resolved_id)
-        rt.engine_lock.unlock_exclusive()
-        return withheld_reply(true)
-    }
-    should_wake_builder = state == .Building
+    if eff_name.len() == 0u64 { eff_name = "idx_${resolved_id}" }
+    probe.id = resolved_id
+    probe.name = eff_name.clone()
+    let code = rt.partition_engine.install_local_index(probe, true)
+    let current = rt.partition_engine.index_mgr.get_index(resolved_id)
+    let installed = match current { .Some(d) => d.state, .None => state }
+    should_wake_builder = installed == .Building && current is .Some(_)
     let defs = rt.partition_engine.index_mgr.list_indexes()
     rt.engine_lock.unlock_exclusive()
     if should_wake_builder {
         rt.index_wake.notify()
-        std.sync.Shared.with_mutex(rt.worker_rt) { wr =>
-            zdb_server.background_workers.wake_index_builder(wr)
-        }
+        std.sync.Shared.with_mutex(rt.worker_rt) { wr => zdb_server.background_workers.wake_index_builder(wr) }
     }
+    if code != .Ok { return catalog_index_error(code) }
 
     let b = std.bytes.Bytes.new()
     b.push_str("{\"ok\":true,\"id\":")
@@ -3049,8 +2955,10 @@ priv fn handle_admin_index_http(
     b.push_str(",\"name\":")
     zdb_server.json_codec.write_json_string(mut b, eff_name)
     b.push_str(",\"state\":")
-    zdb_server.json_codec.write_json_string(mut b, index_state_tag(state))
-    b.push_str(",\"created\":true,\"indexes\":")
+    zdb_server.json_codec.write_json_string(mut b, index_state_tag(installed))
+    b.push_str(",\"created\":")
+    b.push_str(if created { "true" } else { "false" })
+    b.push_str(",\"indexes\":")
     append_indexes_json(mut b, defs.view_of())
     b.push_str("}")
     HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
@@ -3352,10 +3260,21 @@ priv fn handle_admin_backup_http(
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
 } {
-    let root_opt = parse_json_body(body)
-    let backup_id = match root_opt {
-        .Some(v) => j_str(v, "backup_id") ?? "",
-        .None => "",
+    let backup_id = if body.len == 0u64 { "" } else {
+        let root = parse_json_body(body) ?? {
+            return HttpResponseData.error_json(400u16, "invalid_json", "Expected a JSON object for backup.")
+        }
+        if !root.is_object() || root.len() > 1u64 {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "Only backup_id is accepted.")
+        }
+        if root.len() == 0u64 { "" } else {
+            j_str(root, "backup_id") ?? {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "Expected a backup_id string.")
+            }
+        }
+    }
+    if backup_id.len() > 0u64 && !zdb_server.archive.backup_restore.is_safe_backup_name(backup_id) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "Invalid backup ID.")
     }
     let client = try {
         zdb_server.background_workers.open_archive_client(rt.config, rt.config.archive_bucket)?
@@ -3375,9 +3294,6 @@ priv fn handle_admin_backup_http(
             rt.metrics.record_backup_failure()
             return HttpResponseData.error_json(500u16, "backup_failed", "manual backup lineage id load failed")
         }
-    }
-    if !zdb_server.archive.backup_restore.is_safe_backup_name(eff_id) {
-        return HttpResponseData.error_json(400u16, "invalid_argument", "invalid backup ID")
     }
     let cp_res = try { capture_backup_checkpoint(rt)? }
     let cp = match move cp_res {
@@ -3577,6 +3493,9 @@ priv fn handle_admin_restore_http(
         .Ok(s) => HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"previous_epoch\":${s.previous_epoch},\"new_epoch\":${s.new_epoch},\"sst_count\":${s.sst_count},\"wal_count\":${s.wal_count}}"),
         .Err(.BackupBudgetExceeded) => HttpResponseData.error_json(
             413u16, "backup_too_large", "A backup file or the complete snapshot exceeds the restore limit",
+        ),
+        .Err(.RestoreWriteStalled) => HttpResponseData.error_json(
+            503u16, "restore_write_stalled", "Staging compaction could not admit a write. The destination is unchanged.",
         ),
         .Err(.PreparationSyncFailed) => HttpResponseData.error_json(
             503u16, "restore_preparation_failed", "The target is unchanged. Check directory sync support and available storage.",

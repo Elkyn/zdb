@@ -1168,6 +1168,18 @@ priv fn encode_backup_resp(ok: bool, epoch: u64, sst_count: u32) -> Vec<u8> {
     out
 }
 
+// The only valid payload is one length-prefixed UTF-8 name. An
+// explicit zero-length string requests automatic naming.
+priv fn decode_backup_name(payload: [u8]) -> str fails { CoreRpcError } {
+    if payload.len > 132u64 { fail .InvalidEncoding }
+    let pos = 0u64
+    let name = read_bytes_str(payload, mut pos)?
+    if pos != payload.len || (name.len() > 0u64 && !zdb_server.archive.backup_restore.is_safe_backup_name(name)) {
+        fail .InvalidEncoding
+    }
+    name
+}
+
 priv fn handle_backup_rpc(
     h: CoreRpcHandle,
     backup_name: str,
@@ -1246,6 +1258,10 @@ priv fn handle_backup_rpc(
         .Err(.BackupAlreadyExists) => {
             h.runtime.metrics.record_backup_failure()
             backup_conflict()
+        }
+        .Err(.BackupBudgetExceeded) => {
+            h.runtime.metrics.record_backup_failure()
+            backup_failure(backup_too_large)
         }
         .Err(.PublicationUnknown(_)) => {
             h.runtime.metrics.record_backup_failure()
@@ -1554,11 +1570,15 @@ priv fn dispatch_core_wire_frame(
             if !is_rpc_admin_auth(auth_opt, h.runtime.config.allow_anonymous_dev) {
                 return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .PermissionDenied, "admin privileges required")
             }
-            let pos: u64 = 0u64
-            let bname = try { read_bytes_str(payload, mut pos)? } catch { _ => "rpc-backup" }
+            let bname = try { decode_backup_name(payload)? } catch {
+                _ => return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "invalid backup request"),
+            }
             let resp_p = handle_backup_rpc(h, bname)
             if resp_p.len() == 14u64 {
-                if resp_p[13] == 2u8 {
+                if resp_p[13] == backup_too_large {
+                    return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .RecordTooLarge, "backup_too_large")
+                }
+                if resp_p[13] == backup_exists {
                     return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument,
                         "backup ID already reserved, use a new ID")
                 }
@@ -1797,11 +1817,12 @@ priv fn receive_core_requests(h: CoreRpcHandle, peer: CorePeerConn) needs { std.
                     } catch { _ => break }
                     continue
                 }
-                let pos: u64 = 0u64
-                let bname = try { read_bytes_str(pkt.payload.view_of(), mut pos)? } catch { _ => "manual" }
                 let version = peer.security.current_version()
                 let expires = expires_at(auth_opt)
-                let resp = handle_backup_rpc(h, bname)
+                let resp = match move try { decode_backup_name(pkt.payload.view_of())? } {
+                    .Ok(bname) => handle_backup_rpc(h, bname),
+                    .Err(_) => backup_failure(backup_invalid),
+                }
                 let _ = try {
                     send_rpc_packet(
                         peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
@@ -2483,6 +2504,8 @@ pub struct PingInfo {
 @derive(Copy, Eq, Show)
 pub struct BackupRpcResult {
     pub already_exists: bool = false,
+    pub too_large: bool = false,
+    pub invalid_argument: bool = false,
     pub ok: bool,
     pub outcome_unknown: bool = false,
     pub epoch: u64,
@@ -3066,24 +3089,28 @@ priv fn redact_backup(response: [u8]) -> Vec<u8> {
     withheld_backup()
 }
 
-priv fn backup_conflict() -> Vec<u8> {
+priv const backup_unknown: u8 = 1u8
+priv const backup_exists: u8 = 2u8
+priv const backup_too_large: u8 = 3u8
+priv const backup_invalid: u8 = 4u8
+
+priv fn backup_failure(reason: u8) -> Vec<u8> {
     let reply = encode_backup_resp(false, 0u64, 0u32)
-    reply.push(2u8)
+    reply.push(reason)
     move reply
 }
 
-priv fn withheld_backup() -> Vec<u8> {
-    let reply = encode_backup_resp(false, 0u64, 0u32)
-    reply.push(1u8)
-    move reply
-}
+priv fn backup_conflict() -> Vec<u8> { backup_failure(backup_exists) }
+priv fn withheld_backup() -> Vec<u8> { backup_failure(backup_unknown) }
 
 priv fn decode_backup_result(resp: [u8]) -> BackupRpcResult fails { CoreRpcError } {
     if resp.len != 13u64 && resp.len != 14u64 { fail .InvalidResponse }
     if resp.len == 14u64 {
-        if resp[0] != 0u8 || (resp[13] != 1u8 && resp[13] != 2u8) { fail .InvalidResponse }
+        if resp[0] != 0u8 || resp[13] < backup_unknown || resp[13] > backup_invalid ||
+            read_u64_le_arr(resp, 1u64) != 0u64 || read_u32_le_arr(resp, 9u64) != 0u32 { fail .InvalidResponse }
         return BackupRpcResult {
-            ok: false, outcome_unknown: resp[13] == 1u8, already_exists: resp[13] == 2u8,
+            ok: false, outcome_unknown: resp[13] == backup_unknown, already_exists: resp[13] == backup_exists,
+            too_large: resp[13] == backup_too_large, invalid_argument: resp[13] == backup_invalid,
             epoch: 0u64, sst_count: 0u32,
         }
     }
@@ -3956,4 +3983,24 @@ test "Core RPC backup redaction preserves uncertainty without returning snapshot
     assert decode_backup_result(definite.view_of())? == refused
     original.push(1u8)
     assert (try { decode_backup_result(original.view_of())? }) is .Err(.InvalidResponse)
+}
+
+test "Core RPC backup names consume their entire payload and failures distinguish size and syntax" {
+    let payload: Vec<u8> = Vec.new()
+    assert (try { decode_backup_name(payload.view_of())? }) is .Err(_)
+    for name in ["", "sample"] {
+        payload.clear()
+        zdb_core.codec.wire_codec.write_bytes(mut payload, name)
+        assert decode_backup_name(payload.view_of())? == name
+        payload.push(0u8)
+        assert (try { decode_backup_name(payload.view_of())? }) is .Err(.InvalidEncoding)
+    }
+    payload.clear()
+    zdb_core.codec.wire_codec.write_bytes(mut payload, "../outside")
+    assert (try { decode_backup_name(payload.view_of())? }) is .Err(.InvalidEncoding)
+    let big = decode_backup_result(backup_failure(backup_too_large).view_of())?
+    let syntax = decode_backup_result(backup_failure(backup_invalid).view_of())?
+    assert !big.ok && !big.outcome_unknown && big.too_large && !big.invalid_argument
+    assert !syntax.ok && !syntax.outcome_unknown && syntax.invalid_argument && !syntax.too_large
+    assert (try { decode_backup_result(backup_failure(5u8).view_of())? }) is .Err(.InvalidResponse)
 }

@@ -410,21 +410,32 @@ pub fn RaftLog.set_applied_index(
     rl.commit_staged_hard_state(next)
 }
 
+/// Replicated data and its log position belong to one WAL frame. The
+/// in-memory hard state advances only after that whole frame is accepted.
+pub struct AppliedUpdate {
+    priv group_id: str,
+    pub next: HardState,
+}
+
+pub fn RaftLog.applied_update(rl: RaftLog, applied_idx: u64) -> AppliedUpdate {
+    let next = rl.hard_state
+    next.raft_applied_index = applied_idx
+    AppliedUpdate { group_id: rl.group_id.clone(), next }
+}
+
+pub fn AppliedUpdate.stage(update: AppliedUpdate, mut wb: zdb_core.storage.wal.WriteBatch) {
+    stage_hard_state(update.group_id, mut wb, update.next)
+    stage_applied_index_meta(update.group_id, mut wb, update.next.raft_applied_index)
+}
+
 pub fn RaftLog.stage_applied_index_update(
     rl: RaftLog,
     mut wb: zdb_core.storage.wal.WriteBatch,
     applied_idx: u64,
 ) -> HardState {
-    let next = HardState {
-        current_term: rl.hard_state.current_term,
-        voted_for: rl.hard_state.voted_for,
-        raft_applied_index: applied_idx,
-        snapshot_index: rl.hard_state.snapshot_index,
-        snapshot_term: rl.hard_state.snapshot_term,
-    }
-    rl.stage_hard_state(mut wb, next)
-    rl.stage_applied_index_meta(mut wb, applied_idx)
-    next
+    let update = rl.applied_update(applied_idx)
+    update.stage(mut wb)
+    update.next
 }
 
 pub fn RaftLog.commit_staged_hard_state(mut rl: RaftLog, next: HardState) {
@@ -436,7 +447,7 @@ pub fn RaftLog.persist_hard_state(
     next: HardState,
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
     let wb = zdb_core.storage.wal.WriteBatch.new()
-    rl.stage_hard_state(mut wb, next)
+    stage_hard_state(rl.group_id, mut wb, next)
     try {
         let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
     } catch {
@@ -640,8 +651,8 @@ pub fn RaftLog.stage_compact_up_to(
         snapshot_index: snap_index,
         snapshot_term: snap_term,
     }
-    rl.stage_hard_state(mut wb, next_hs)
-    rl.stage_applied_index_meta(mut wb, next_hs.raft_applied_index)
+    stage_hard_state(rl.group_id, mut wb, next_hs)
+    stage_applied_index_meta(rl.group_id, mut wb, next_hs.raft_applied_index)
 
     StagedCompaction {
         active: true,
@@ -697,25 +708,25 @@ pub fn RaftLog.first_index_of_term(rl: RaftLog, term: u64) -> u64 {
     rl.hard_state.snapshot_index + 1u64
 }
 
-priv fn RaftLog.stage_hard_state(
-    rl: RaftLog,
+priv fn stage_hard_state(
+    group_id: str,
     mut wb: zdb_core.storage.wal.WriteBatch,
     hs: HardState,
 ) {
-    let hs_key = zdb_core.codec.storage_codec.encode_meta_key(rl.group_id, hard_state_meta_key)
+    let hs_key = zdb_core.codec.storage_codec.encode_meta_key(group_id, hard_state_meta_key)
     let enc = hs.encode()
-    wb.put(hs_key.view_of(), enc)
+    wb.put_owned(move hs_key, enc.to_vec())
 }
 
-priv fn RaftLog.stage_applied_index_meta(
-    rl: RaftLog,
+priv fn stage_applied_index_meta(
+    group_id: str,
     mut wb: zdb_core.storage.wal.WriteBatch,
     applied_idx: u64,
 ) {
-    let key = zdb_core.codec.storage_codec.encode_meta_key(rl.group_id, applied_index_meta_key)
+    let key = zdb_core.codec.storage_codec.encode_meta_key(group_id, applied_index_meta_key)
     let buf: Vec<u8> = Vec.with_capacity(8u64)
     buf.push_u64_be(applied_idx)
-    wb.put(key.view_of(), buf.view_of())
+    wb.put_owned(move key, move buf)
 }
 
 pub fn encode_log_key(group_id: str, index: u64) -> Vec<u8> {
