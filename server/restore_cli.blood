@@ -673,7 +673,25 @@ pub fn run_restore_subcommand(
     zdb_core.io.storage_io.StorageIo,
     zdb_core.io.clock.Clock,
 } fails { RestoreCliError } {
-    let parsed = parse_restore_cli_args(args)?
+    run_parsed_restore(parse_restore_cli_args(args)?)?
+}
+
+pub fn run_parsed_restore(
+    move parsed: RestoreCliArgs,
+) -> i32 needs { std.os.Libc,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails { RestoreCliError } {
     if parsed.help {
         print_restore_usage()
         return 0i32

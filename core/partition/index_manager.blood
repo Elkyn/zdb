@@ -1069,6 +1069,12 @@ pub fn IndexManager.load_persisted_indexes(
                     IndexManager.decode_index_def(entry.value.view_of())?
                 } catch {
                     e => {
+                        let id: Option<u32> = if entry.value.len() >= 5u64 {
+                            .Some(std.bytes.load_u32_be(entry.value.view_of(), 1u64))
+                        } else { .None }
+                        zdb_core.io.storage_io.record_index_issue(
+                            if e == .InvalidIndexDef { .IndexLayout } else { .IndexEncoding }, id,
+                        )
                         iter.close()
                         fail e
                     }
@@ -1082,7 +1088,12 @@ pub fn IndexManager.load_persisted_indexes(
     let count = loaded.len()
     for d in move loaded {
         // decode_index_def already validated the stored layout.
-        replace_definition(im, d)?
+        try { replace_definition(im, d)? } catch {
+            e => {
+                zdb_core.io.storage_io.record_index_issue(.IndexConflict, .Some(d.id))
+                fail e
+            }
+        }
     }
     IndexManager.load_index_states(im, lsm, partition_id, snapshot_seq)?
     count
@@ -1966,6 +1977,8 @@ test "partition_index_manager_invalid_persisted_catalog_safety" {
             e => .Err(e)
         }
         assert failed is .Err(.CorruptIndexDef)
+        let issue = zdb_core.io.storage_io.StorageIo.recovery_issue().get()?
+        assert issue.reason == .IndexEncoding && issue.index_id == .Some(99u32)
         assert IndexManager.list_indexes(im).len() == 0u64
     }
 }

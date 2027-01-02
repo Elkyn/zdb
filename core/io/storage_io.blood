@@ -51,18 +51,32 @@ pub enum RecoveryReason {
     IncompletePrefix,
     AmbiguousTail,
     InvalidBatch,
+    IndexEncoding,
+    IndexLayout,
+    IndexConflict,
 }
 
 /// Coordinates only. No document keys or values are sent to the logger.
 @derive(Copy, Eq, Show)
 pub struct RecoveryIssue {
     reason: RecoveryReason,
+    index_id: Option<u32> = .None,
     segment_id: u64,
     byte_offset: u64,
     verified_seq: u64,
     required_seq: u64,
     required_known: bool = true,
     manifest_floor: Option<u64> = .None,
+}
+
+/// Counts completed file barriers, excluding directory syncs. Backends
+/// without OS barrier observations leave these metrics unavailable.
+@derive(Copy, Eq, Show)
+pub struct FileBarriers {
+    fullfsync: u64,
+    fdatasync: u64,
+    fallback: u64,
+    failed: u64,
 }
 
 /// Virtualized file/directory I/O interface enabling deterministic DST and real OS disk backends.
@@ -72,6 +86,7 @@ pub shareable service StorageIo {
     fn acquire_directory(_dir: str) -> Option<u64> fails { StorageError } { .None }
     fn set_recovery_issue(_issue: Option<RecoveryIssue>) {}
     fn recovery_issue() -> Option<RecoveryIssue> { .None }
+    fn file_barriers() -> Option<FileBarriers> { .None }
     /// CRC-32C continuation. A backend may accelerate this operation but
     /// must preserve the checksum of every byte, including short tails.
     fn crc32c_from(crc: u32, bytes: [u8]) -> u32 { std.hash.crc32c_from(crc, bytes) }
@@ -107,6 +122,13 @@ pub shareable service StorageIo {
         }
     }
     fn advise(_handle: u64, _offset: u64, _len: u64, _advice: FileAdvice) {}
+}
+
+pub fn record_index_issue(reason: RecoveryReason, index_id: Option<u32>) needs { StorageIo } {
+    StorageIo.set_recovery_issue(.Some(RecoveryIssue {
+        reason, index_id, segment_id: 0u64, byte_offset: 0u64, verified_seq: 0u64,
+        required_seq: 0u64, required_known: false,
+    }))
 }
 
 pub fn pread_all(handle: u64, mut buf: [u8], offset: u64) -> u64 needs { StorageIo } fails { StorageError } {

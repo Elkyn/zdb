@@ -986,6 +986,14 @@ pub fn PartitionEngine.clear_boundaries(pe: PartitionEngine) {
     }
 }
 
+pub fn PartitionEngine.replace_boundaries(pe: PartitionEngine, prepared: zdb_core.model.path.BoundaryRegistry) {
+    std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
+        rt.boundaries.rules = prepared.rules.clone()
+        let auto_only = rt.boundaries.auto_boundary && rt.boundaries.rules.is_empty()
+        std.sync.Shared.with(pe.auto_only_boundaries) { flag => flag.store(auto_only, .Release) }
+    }
+}
+
 pub fn PartitionEngine.reset_schemas(pe: PartitionEngine) {
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         rt.schemas.clear_rules()
@@ -1003,7 +1011,7 @@ pub enum BoundaryRegistration {
     Conflict,
 }
 
-priv fn check_registration(
+pub fn check_registration(
     reg: zdb_core.model.path.BoundaryRegistry, pat: str, source: str,
     literal: bool, bucket: Option<str>, count: u32,
 ) -> BoundaryRegistration {

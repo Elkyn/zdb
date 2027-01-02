@@ -532,19 +532,19 @@ pub fn PartitionMigrator.capture_partition_snapshot(
     if partition_id.len() == 0u64 {
         fail MigratorError.InvalidPartitionId
     }
+    let snap = pe.lsm.open_snapshot()
+    let snap_seq: Option<u64> = .Some(snap.seq)
+    defer pe.lsm.release_snapshot(snap)
     let meta = try {
-        zdb_core.partition.partition_engine.PartitionEngine.read_partition_meta(pe, partition_id, .None)?
+        zdb_core.partition.partition_engine.PartitionEngine.read_partition_meta(pe, partition_id, snap_seq)?
     } catch {
         _ => fail MigratorError.StorageFailure
     }
     let gc_floor = try {
-        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)?
+        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, snap_seq)?
     } catch {
         _ => fail MigratorError.StorageFailure
     }
-    let snap = pe.lsm.open_snapshot()
-    let snap_seq: Option<u64> = .Some(snap.seq)
-    defer pe.lsm.release_snapshot(snap)
 
     let entries: Vec<SnapshotKvEntry> = Vec.new()
     scan_partition_family(pe.lsm, .Record, partition_id, snap_seq, mut entries)?
@@ -559,15 +559,13 @@ pub fn PartitionMigrator.capture_partition_snapshot(
         if e.key.len() > 0u64 && e.key[0u64] == zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() {
             if decode_meta_name_from_key(e.key.view_of()) is .Some(mname) {
                 if parse_idx_state_meta_id(mname) is .Some(idx_id) {
-                    if e.value.len() >= 1u64 {
-                        if zdb_core.model.schema.IndexState.from_u8(e.value[0u64]) is .Some(st) {
-                            states.push(SnapshotIndexState {
-                                partition_id: partition_id.clone(),
-                                index_id: idx_id,
-                                state: st,
-                            })
-                        }
+                    if e.value.len() != 1u64 { fail MigratorError.CorruptSnapshot }
+                    let .Some(st) = zdb_core.model.schema.IndexState.from_u8(e.value[0]) else {
+                        fail MigratorError.CorruptSnapshot
                     }
+                    states.push(SnapshotIndexState {
+                        partition_id: partition_id.clone(), index_id: idx_id, state: st,
+                    })
                 }
             }
         }
@@ -586,6 +584,61 @@ pub fn PartitionMigrator.capture_partition_snapshot(
     }
 }
 
+// Source groups are quiescent while transferring a partition. Validate
+// the complete catalog against the destination before purging any keys.
+// A retry may reuse an identical definition, never an unrelated prefix.
+priv fn stage_migration_catalog(
+    dst: zdb_core.partition.partition_engine.PartitionEngine,
+    snap: PartitionSnapshot, mut wb: zdb_core.storage.wal.WriteBatch,
+) needs { zdb_core.io.storage_io.StorageIo } fails { MigratorError } {
+    let incoming = zdb_core.partition.index_manager.IndexManager.new()
+    defer incoming.close()
+    let installed = dst.index_mgr.list_indexes()
+    for def in snap.index_defs.view_of() {
+        try {
+            incoming.install_stored_index(def)?
+            zdb_core.partition.index_manager.IndexManager.stage_index_def(
+                mut wb, zdb_core.partition.security_catalog.catalog_partition_id, def,
+            )?
+        } catch { _ => fail MigratorError.CorruptSnapshot }
+        if def.state != .Dropping {
+            let retired = try { zdb_core.partition.index_manager.IndexManager.is_retired(dst.lsm, def.id)? }
+                catch { _ => fail MigratorError.StorageFailure }
+            if retired { fail MigratorError.DestinationConflict }
+        }
+        for old in installed.view_of() {
+            if old.id == def.id {
+                if old != def { fail MigratorError.DestinationConflict }
+            } else if old.name == def.name && old.state != .Dropping && def.state != .Dropping {
+                fail MigratorError.DestinationConflict
+            }
+        }
+    }
+    // State rows are optional. The captured definitions already contain
+    // the source's effective states. Reject ambiguous or foreign overrides.
+    let states: std.Map<u32, bool> = std.Map.new()
+    for st in snap.index_states.view_of() {
+        let .Some(def) = incoming.get_index(st.index_id) else { fail MigratorError.CorruptSnapshot }
+        if st.partition_id != snap.partition_id || st.state != def.state || states.contains(st.index_id) {
+            fail MigratorError.CorruptSnapshot
+        }
+        states.insert(st.index_id, true)
+    }
+}
+
+priv fn publish_migration_catalog(
+    dst: zdb_core.partition.partition_engine.PartitionEngine, snap: PartitionSnapshot,
+) fails { MigratorError } {
+    for def in snap.index_defs.view_of() {
+        if dst.index_mgr.get_index(def.id) is .Some(old) {
+            if old != def { fail MigratorError.DestinationConflict }
+            continue
+        }
+        try { dst.index_mgr.install_stored_index(def)? }
+        catch { _ => fail MigratorError.DestinationConflict }
+    }
+}
+
 pub fn PartitionMigrator.install_partition_snapshot(
     dst_pe: zdb_core.partition.partition_engine.PartitionEngine,
     snap: PartitionSnapshot,
@@ -594,11 +647,12 @@ pub fn PartitionMigrator.install_partition_snapshot(
         fail MigratorError.InvalidPartitionId
     }
 
+    let meta_wb = zdb_core.storage.wal.WriteBatch.new()
+    stage_migration_catalog(dst_pe, snap, mut meta_wb)?
     let _purged = purge_partition_preserving_raft(dst_pe, snap.partition_id)?
     apply_entries_in_batches(dst_pe.lsm, snap.entries.view_of())?
 
     // Ensure next_revision / next_tx_id / gc_floor are persisted even if source had defaults without meta rows
-    let meta_wb = zdb_core.storage.wal.WriteBatch.new()
     let rev_k = zdb_core.codec.storage_codec.encode_meta_key(
         snap.partition_id,
         zdb_core.partition.change_journal.meta_next_revision,
@@ -623,25 +677,6 @@ pub fn PartitionMigrator.install_partition_snapshot(
         )
     }
 
-    for def in snap.index_defs.view_of() {
-        let _staged: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-            zdb_core.partition.index_manager.IndexManager.stage_index_def(
-                mut meta_wb,
-                zdb_core.partition.security_catalog.catalog_partition_id,
-                def,
-            )?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        let _added: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-            dst_pe.index_mgr.add_index(def)?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-    }
-
     for st in snap.index_states.view_of() {
         let sk = zdb_core.codec.storage_codec.encode_meta_key(
             st.partition_id,
@@ -649,7 +684,6 @@ pub fn PartitionMigrator.install_partition_snapshot(
         )
         let sv: [u8; 1] = [st.state.to_u8()]
         meta_wb.put(sk.view_of(), sv)
-        let _ = dst_pe.index_mgr.set_index_state(st.index_id, st.state)
     }
 
     try {
@@ -658,6 +692,7 @@ pub fn PartitionMigrator.install_partition_snapshot(
         _ => fail MigratorError.StorageFailure
     }
 
+    publish_migration_catalog(dst_pe, snap)?
     if dst_pe.security_tracker is .Some(st) {
         if snap.security_version > st.current_version() {
             st.set_version(snap.security_version)
@@ -677,13 +712,16 @@ pub fn PartitionMigrator.capture_delta_tail(
     if partition_id.len() == 0u64 {
         fail MigratorError.InvalidPartitionId
     }
+    let snap = pe.lsm.open_snapshot()
+    let snap_seq: Option<u64> = .Some(snap.seq)
+    defer pe.lsm.release_snapshot(snap)
     let meta = try {
-        zdb_core.partition.partition_engine.PartitionEngine.read_partition_meta(pe, partition_id, .None)?
+        zdb_core.partition.partition_engine.PartitionEngine.read_partition_meta(pe, partition_id, snap_seq)?
     } catch {
         _ => fail MigratorError.StorageFailure
     }
     let gc_floor = try {
-        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)?
+        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, snap_seq)?
     } catch {
         _ => fail MigratorError.StorageFailure
     }
@@ -698,7 +736,7 @@ pub fn PartitionMigrator.capture_delta_tail(
         // Scan ChangeJournal entries strictly after from_revision_exclusive and gather changed keys + receipts + index + meta.
         let ch_range = partition_family_range(.ChangeJournal, partition_id)
         let it_ch = try {
-            pe.lsm.iterator(ch_range.start.view_of(), ch_range.end.view_of(), .None)?
+            pe.lsm.iterator(ch_range.start.view_of(), ch_range.end.view_of(), snap_seq)?
         } catch {
             _ => fail MigratorError.StorageFailure
         }
@@ -726,14 +764,15 @@ pub fn PartitionMigrator.capture_delta_tail(
                     } catch {
                         _ => .Err(MigratorError.CorruptSnapshot)
                     }
-                    if move ev_res is .Ok(ev) {
-                        if ev.revision > from_revision_exclusive {
-                            changed_paths.push(ev.record_path.bytes.clone())
-                            out_entries.push(SnapshotKvEntry {
-                                key: move entry.key,
-                                value: move entry.value,
-                            })
-                        }
+                    let .Ok(ev) = move ev_res else {
+                        it_ch.close()
+                        fail MigratorError.CorruptSnapshot
+                    }
+                    if ev.revision > from_revision_exclusive {
+                        changed_paths.push(ev.record_path.bytes.clone())
+                        out_entries.push(SnapshotKvEntry {
+                            key: move entry.key, value: move entry.value,
+                        })
                     }
                 }
             }
@@ -742,30 +781,19 @@ pub fn PartitionMigrator.capture_delta_tail(
 
         // Capture current Record state for every path touched in the delta window.
         for pstr in changed_paths.view_of() {
-            let p_res: Result<zdb_core.model.path.Path, MigratorError> = try {
-                .Ok(zdb_core.model.path.Path.parse(pstr)?)
-            } catch {
-                _ => .Err(MigratorError.CorruptSnapshot)
-            }
-            if move p_res is .Ok(rp) {
-                let rk = zdb_core.codec.storage_codec.encode_record_key(partition_id, rp)
-                let val_opt = try {
-                    pe.lsm.get(rk.view_of(), .None)?
-                } catch {
-                    _ => fail MigratorError.StorageFailure
-                }
-                if move val_opt is .Some(rv) {
-                    out_entries.push(SnapshotKvEntry {
-                        key: move rk,
-                        value: move rv,
-                    })
-                }
+            let rp = try { zdb_core.model.path.Path.parse(pstr)? }
+                catch { _ => fail MigratorError.CorruptSnapshot }
+            let rk = zdb_core.codec.storage_codec.encode_record_key(partition_id, rp)
+            let val_opt = try { pe.lsm.get(rk.view_of(), snap_seq)? }
+                catch { _ => fail MigratorError.StorageFailure }
+            if move val_opt is .Some(rv) {
+                out_entries.push(SnapshotKvEntry { key: move rk, value: move rv })
             }
         }
 
         // Capture receipts and index entries so replayed requests and secondary indexes stay consistent.
-        scan_partition_family(pe.lsm, .Receipt, partition_id, .None, mut out_entries)?
-        scan_partition_family(pe.lsm, .Index, partition_id, .None, mut out_entries)?
+        scan_partition_family(pe.lsm, .Receipt, partition_id, snap_seq, mut out_entries)?
+        scan_partition_family(pe.lsm, .Index, partition_id, snap_seq, mut out_entries)?
     }
 
     PartitionDeltaTail {
@@ -792,72 +820,29 @@ pub fn PartitionMigrator.apply_delta_tail(
     let idx_wb = zdb_core.storage.wal.WriteBatch.new()
     let has_idx_updates = false
     for e in tail.entries.view_of() {
-        if e.key.len() == 0u64 || e.key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
-            continue
-        }
-        if decode_record_path_from_key(e.key.view_of()) is .Some(pstr) {
-            let p_res: Result<zdb_core.model.path.Path, MigratorError> = try {
-                .Ok(zdb_core.model.path.Path.parse(pstr)?)
-            } catch {
-                _ => .Err(MigratorError.CorruptSnapshot)
-            }
-            if move p_res is .Ok(rec_path) {
-                let new_res: Result<zdb_core.model.record.RecordEnvelope, MigratorError> = try {
-                    .Ok(zdb_core.codec.storage_codec.decode_record_value(
-                        tail.partition_id,
-                        rec_path,
-                        e.value.view_of(),
-                    )?)
-                } catch {
-                    _ => .Err(MigratorError.CorruptSnapshot)
-                }
-                if move new_res is .Ok(new_env) {
-                    let old_raw = try {
-                        dst_pe.lsm.get(e.key.view_of(), .None)?
-                    } catch {
-                        _ => fail MigratorError.StorageFailure
-                    }
-                    let old_live: Option<zdb_core.model.value.Value> = match move old_raw {
-                        .None => .None,
-                        .Some(ob) => {
-                            let old_res: Result<zdb_core.model.record.RecordEnvelope, MigratorError> = try {
-                                .Ok(zdb_core.codec.storage_codec.decode_record_value(
-                                    tail.partition_id,
-                                    rec_path,
-                                    ob.view_of(),
-                                )?)
-                            } catch {
-                                _ => .Err(MigratorError.CorruptSnapshot)
-                            }
-                            match move old_res {
-                                .Ok(oe) => if !oe.deleted { .Some(move oe.payload) } else { .None },
-                                .Err(_) => .None,
-                            }
-                        }
-                    }
-                    let new_live: Option<zdb_core.model.value.Value> = if !new_env.deleted {
-                        .Some(move new_env.payload)
-                    } else {
-                        .None
-                    }
-                    let st_res: Result<(), MigratorError> = try {
-                        dst_pe.index_mgr.stage_record_index_updates(
-                            mut idx_wb,
-                            tail.partition_id,
-                            rec_path,
-                            old_live,
-                            new_live,
-                        )?
-                        .Ok(())
-                    } catch {
-                        _ => .Err(MigratorError.CorruptSnapshot)
-                    }
-                    if st_res is .Ok(()) {
-                        has_idx_updates = true
-                    }
-                }
+        if e.key.is_empty() { fail MigratorError.CorruptSnapshot }
+        if e.key[0] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() { continue }
+        let .Some(pstr) = decode_record_path_from_key(e.key.view_of()) else { fail MigratorError.CorruptSnapshot }
+        let path = try { zdb_core.model.path.Path.parse(pstr)? }
+            catch { _ => fail MigratorError.CorruptSnapshot }
+        let fresh = try {
+            zdb_core.codec.storage_codec.decode_record_value(tail.partition_id, path, e.value.view_of())?
+        } catch { _ => fail MigratorError.CorruptSnapshot }
+        let old_raw = try { dst_pe.lsm.get(e.key.view_of(), .None)? }
+            catch { _ => fail MigratorError.StorageFailure }
+        let old_live: Option<zdb_core.model.value.Value> = match move old_raw {
+            .None => .None,
+            .Some(raw) => {
+                let prior = try {
+                    zdb_core.codec.storage_codec.decode_record_value(tail.partition_id, path, raw.view_of())?
+                } catch { _ => fail MigratorError.CorruptSnapshot }
+                if prior.deleted { .None } else { .Some(move prior.payload) }
             }
         }
+        let new_live: Option<zdb_core.model.value.Value> = if fresh.deleted { .None } else { .Some(move fresh.payload) }
+        try { dst_pe.index_mgr.stage_record_index_updates(mut idx_wb, tail.partition_id, path, old_live, new_live)? }
+        catch { _ => fail MigratorError.CorruptSnapshot }
+        has_idx_updates = true
     }
     if has_idx_updates {
         try {
@@ -1216,6 +1201,9 @@ pub fn PartitionMigrator.split_partition(
         fail MigratorError.InvalidEpoch
     }
     validate_split_children(opts.children.view_of())?
+    if opts.target_child_index is .Some(only_idx) {
+        if only_idx >= opts.children.len() { fail MigratorError.InvalidSplitSpec }
+    }
 
     let base_snap = PartitionMigrator.capture_partition_snapshot(src_pe, opts.source_partition_id, opts.new_epoch)?
     let base_rev = if base_snap.next_revision > 0u64 { base_snap.next_revision - 1u64 } else { 0u64 }
@@ -1246,23 +1234,21 @@ pub fn PartitionMigrator.split_partition(
     let all_sources = [base_snap.entries.view_of(), tail.entries.view_of()]
     for src_slice in all_sources {
         for e in src_slice {
-            if e.key.len() == 0u64 {
-                continue
-            }
+            if e.key.is_empty() { fail MigratorError.CorruptSnapshot }
             let fam_b = e.key[0u64]
             if fam_b == zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
-                if decode_record_path_from_key(e.key.view_of()) is .Some(doc_path) {
-                    let kh = zdb_core.model.path.fnv1a64(doc_path)
-                    if find_split_child_index(opts.children.view_of(), kh) is .Some(idx) {
-                        let dst_pid = if opts.preserve_storage_partition_id {
-                            opts.source_partition_id
-                        } else {
-                            opts.children[idx].partition_id
-                        }
-                        let new_k = rewrite_key_partition(e.key.view_of(), old_prefix_len, dst_pid)
-                        child_batches[idx].put(new_k.view_of(), e.value.view_of())
-                        child_copied[idx] = child_copied[idx] + 1u64
+                let .Some(doc_path) = decode_record_path_from_key(e.key.view_of()) else { fail MigratorError.CorruptSnapshot }
+                if (try { zdb_core.model.path.Path.parse(doc_path)? }) is .Err(_) { fail MigratorError.CorruptSnapshot }
+                let kh = zdb_core.model.path.fnv1a64(doc_path)
+                if find_split_child_index(opts.children.view_of(), kh) is .Some(idx) {
+                    let dst_pid = if opts.preserve_storage_partition_id {
+                        opts.source_partition_id
+                    } else {
+                        opts.children[idx].partition_id
                     }
+                    let new_k = rewrite_key_partition(e.key.view_of(), old_prefix_len, dst_pid)
+                    child_batches[idx].put(new_k.view_of(), e.value.view_of())
+                    child_copied[idx] = child_copied[idx] + 1u64
                 }
             } else if fam_b == zdb_core.codec.storage_codec.KeyFamily.ChangeJournal.to_u8() {
                 let ev_res: Result<zdb_core.model.mutation.ChangeEvent, MigratorError> = try {
@@ -1276,18 +1262,17 @@ pub fn PartitionMigrator.split_partition(
                 } catch {
                     _ => .Err(MigratorError.CorruptSnapshot)
                 }
-                if move ev_res is .Ok(ev) {
-                    let kh = zdb_core.model.path.fnv1a64(ev.record_path.bytes)
-                    if find_split_child_index(opts.children.view_of(), kh) is .Some(idx) {
-                        let dst_pid = if opts.preserve_storage_partition_id {
-                            opts.source_partition_id
-                        } else {
-                            opts.children[idx].partition_id
-                        }
-                        let new_k = rewrite_key_partition(e.key.view_of(), old_prefix_len, dst_pid)
-                        child_batches[idx].put(new_k.view_of(), e.value.view_of())
-                        child_copied[idx] = child_copied[idx] + 1u64
+                let .Ok(ev) = move ev_res else { fail MigratorError.CorruptSnapshot }
+                let kh = zdb_core.model.path.fnv1a64(ev.record_path.bytes)
+                if find_split_child_index(opts.children.view_of(), kh) is .Some(idx) {
+                    let dst_pid = if opts.preserve_storage_partition_id {
+                        opts.source_partition_id
+                    } else {
+                        opts.children[idx].partition_id
                     }
+                    let new_k = rewrite_key_partition(e.key.view_of(), old_prefix_len, dst_pid)
+                    child_batches[idx].put(new_k.view_of(), e.value.view_of())
+                    child_copied[idx] = child_copied[idx] + 1u64
                 }
             } else if fam_b == zdb_core.codec.storage_codec.KeyFamily.Receipt.to_u8() ||
                       fam_b == zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8()
@@ -1308,36 +1293,8 @@ pub fn PartitionMigrator.split_partition(
         }
     }
 
-    // Install index definitions on dst_pe and write each child batch + meta floors + index backfill
-    for def in base_snap.index_defs.view_of() {
-        let idx_wb = zdb_core.storage.wal.WriteBatch.new()
-        let staged_res: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-            zdb_core.partition.index_manager.IndexManager.stage_index_def(
-                mut idx_wb,
-                zdb_core.partition.security_catalog.catalog_partition_id,
-                def,
-            )?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        if staged_res is .Ok(()) {
-            let _applied: Result<u64, zdb_core.storage.lsm.LsmError> = try {
-                .Ok(dst_pe.lsm.apply_write_batch(idx_wb, true)?)
-            } catch {
-                e => .Err(e)
-            }
-        }
-        let _added: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-            dst_pe.index_mgr.add_index(def)?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-    }
-    for st in base_snap.index_states.view_of() {
-        let _ = dst_pe.index_mgr.set_index_state(st.index_id, st.state)
-    }
+    let catalog_wb = zdb_core.storage.wal.WriteBatch.new()
+    stage_migration_catalog(dst_pe, base_snap, mut catalog_wb)?
 
     let outcomes: Vec<SplitChildResult> = Vec.with_capacity(n_children)
     let wi: u64 = 0u64
@@ -1394,25 +1351,14 @@ pub fn PartitionMigrator.split_partition(
 
         // Rebuild secondary index entries for this child from its migrated records
         for def in base_snap.index_defs.view_of() {
-            if def.kind != .Fulltext && def.kind != .Vector {
-                let bf_wb = zdb_core.storage.wal.WriteBatch.new()
-                let _bf_res: Result<u64, zdb_core.partition.partition_engine.PartitionError> = try {
-                    .Ok(zdb_core.partition.partition_engine.PartitionEngine.stage_backfill_index(
-                        dst_pe,
-                        dst_pid,
-                        def,
-                        mut bf_wb,
-                        .None,
-                    )?)
-                } catch {
-                    e => .Err(e)
-                }
-                try {
-                    let _ = dst_pe.lsm.apply_write_batch(bf_wb, true)?
-                } catch {
-                    _ => fail MigratorError.StorageFailure
-                }
-            }
+            if def.kind == .Fulltext || def.kind == .Vector || def.state == .Dropping { continue }
+            let bf_wb = zdb_core.storage.wal.WriteBatch.new()
+            try {
+                let _ = dst_pe.stage_backfill_index(dst_pid, def, mut bf_wb, .None)?
+            } catch { _ => fail MigratorError.StorageFailure }
+            try {
+                let _ = dst_pe.lsm.apply_write_batch(bf_wb, true)?
+            } catch { _ => fail MigratorError.StorageFailure }
         }
 
         invalidate_partition_runtime_meta(dst_pe, dst_pid)
@@ -1425,6 +1371,12 @@ pub fn PartitionMigrator.split_partition(
         wi = wi + 1u64
     }
 
+    if !base_snap.index_defs.is_empty() {
+        try { let _ = dst_pe.lsm.apply_write_batch(catalog_wb, true)? }
+        catch { _ => fail MigratorError.StorageFailure }
+        publish_migration_catalog(dst_pe, base_snap)?
+    }
+    dst_pe.reset_built_in_indexes()
     if opts.purge_source {
         let _ = PartitionMigrator.purge_partition(src_pe, opts.source_partition_id)?
     }
@@ -1579,10 +1531,27 @@ test "PartitionMigrator live migrate_partition and split_partition preserve gene
 
         let pa = zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?
         let pb = zdb_core.model.path.Path.parse("/orgs/acme/notes/n2")?
+        let geo = zdb_core.model.schema.IndexDef {
+            id: 34u32, name: "notes_geo", kind: .Geo, state: .Ready,
+            collection_pattern: r#"/orgs/$orgId/notes/$noteId"#,
+            fields: [zdb_core.model.schema.IndexField { name: "loc", direction: .Desc }].to_vec(),
+            geo_curve: .Hilbert64, geo_min_level: 5u8, geo_max_level: 23u8,
+        }
+        src_pe.index_mgr.install_stored_index(geo)?
+        let origin = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "lat", value: .Float64(0.0) },
+            zdb_core.model.value.Field { key: "lng", value: .Float64(0.0) },
+        ])?
+        let point = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "lat", value: .Float64(47.3769) },
+            zdb_core.model.value.Field { key: "lng", value: .Float64(8.5417) },
+        ])?
         let doc1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "loc", value: move origin },
             zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
         ])?
         let doc2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "loc", value: move point },
             zdb_core.model.value.Field { key: "v", value: .Int64(2i64) },
         ])?
 
@@ -1603,6 +1572,23 @@ test "PartitionMigrator live migrate_partition and split_partition preserve gene
         assert o1.revision == 1u64
         assert o2.generation == 2u64
         assert o3.revision == 4u64
+
+        let input = PartitionMigrator.capture_partition_snapshot(src_pe, "acme", 2u64)?
+        let before = dst_lsm.latest_seq()
+        let malformed = input.duplicate()
+        malformed.index_defs[0].id = 0u32
+        let invalid: Result<u64, MigratorError> = try { PartitionMigrator.install_partition_snapshot(dst_pe, malformed)? }
+        assert invalid is .Err(.CorruptSnapshot)
+        let orphan = input.duplicate()
+        orphan.index_states.push(SnapshotIndexState { index_id: 987u32, partition_id: "acme", state: .Ready })
+        let bad_state: Result<u64, MigratorError> = try { PartitionMigrator.install_partition_snapshot(dst_pe, orphan)? }
+        assert bad_state is .Err(.CorruptSnapshot)
+        let other = zdb_core.partition.index_manager.clone_index_def(geo)
+        other.name = "other_layout"
+        dst_pe.index_mgr.install_stored_index(other)?
+        let conflict: Result<u64, MigratorError> = try { PartitionMigrator.install_partition_snapshot(dst_pe, input)? }
+        assert conflict is .Err(.DestinationConflict)
+        assert dst_lsm.latest_seq() == before && dst_pe.index_mgr.remove_index(geo.id)
 
         // Migrate "acme" -> dst_pe
         let mig_out = PartitionMigrator.migrate_partition(src_pe, dst_pe, MigrationOptions {
@@ -1625,10 +1611,24 @@ test "PartitionMigrator live migrate_partition and split_partition preserve gene
         }, .None)?
         assert rep.replayed
         assert rep.generation == 2u64
+        assert dst_pe.index_mgr.get_index(geo.id) == .Some(geo.clone())
+        let prior = zdb_core.partition.index_manager.IndexManager.build_record_index_keys("acme", geo, pa, doc2)?
+        let updated = zdb_core.partition.index_manager.IndexManager.build_record_index_keys("acme", geo, pa, doc1)?
+        assert prior.len() == 1u64 && updated.len() == 1u64
+        assert dst_lsm.get(prior[0].view_of(), .None)? is .Some(_)
+        let _ = dst_pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m4", op: .Set, path: pa.clone(), payload: doc1.clone(),
+        }, .None)?
+        assert dst_lsm.get(prior[0].view_of(), .None)? is .None
+        assert dst_lsm.get(updated[0].view_of(), .None)? is .Some(_)
+        let restored = zdb_core.partition.index_manager.IndexManager.new()
+        defer restored.close()
+        assert restored.load_persisted_indexes(dst_lsm, zdb_core.partition.security_catalog.catalog_partition_id, .None)? == 1u64
+        assert restored.get_index(geo.id) == .Some(geo.clone())
 
         // Split "acme" into acme_left / acme_right inside src_pe -> dst_pe
         let mid: u64 = 0x8000_0000_0000_0000u64
-        let sp_out = PartitionMigrator.split_partition(src_pe, dst_pe, SplitOptions {
+        let split = SplitOptions {
             old_group_id: "g_acme_1",
             source_partition_id: "acme",
             new_epoch: 4u64,
@@ -1637,8 +1637,17 @@ test "PartitionMigrator live migrate_partition and split_partition preserve gene
                 SplitChildConfig { group_id: "g_r", partition_id: "acme_right", min_hash: mid, max_hash: std.u64.MAX },
             ].to_vec(),
             purge_source: true,
-        })?
+        }
+        assert dst_pe.index_mgr.remove_index(geo.id)
+        dst_pe.index_mgr.install_stored_index(other)?
+        let seq = dst_lsm.latest_seq()
+        let failed: Result<SplitOutcome, MigratorError> = try { PartitionMigrator.split_partition(src_pe, dst_pe, split)? }
+        assert failed is .Err(.DestinationConflict) && dst_lsm.latest_seq() == seq
+        assert src_pe.get_envelope_in_partition("acme", pa, .None)? is .Some(_)
+        assert dst_pe.index_mgr.remove_index(geo.id)
+        let sp_out = PartitionMigrator.split_partition(src_pe, dst_pe, split)?
         assert sp_out.children.len() == 2u64
+        assert dst_pe.index_mgr.get_index(geo.id) == .Some(geo.clone())
 
         // Check routed record + idempotent replay on matching split child partition
         let ha = zdb_core.model.path.fnv1a64(pa.bytes)
@@ -1648,6 +1657,8 @@ test "PartitionMigrator live migrate_partition and split_partition preserve gene
             .Some(e) => assert e.generation == 2u64,
             .None => assert false,
         }
+        let child_keys = zdb_core.partition.index_manager.IndexManager.build_record_index_keys(child_a, geo, pa, doc2)?
+        assert child_keys.len() == 1u64 && dst_lsm.get(child_keys[0].view_of(), .None)? is .Some(_)
         // Check receipt copied to child_a
         let rcpt = zdb_core.partition.receipts.Receipts.lookup(
             dst_lsm,

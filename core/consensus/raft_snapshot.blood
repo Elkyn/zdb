@@ -1381,7 +1381,8 @@ pub fn RaftSnapshot.decode(bytes: [u8]) -> RaftSnapshot fails { SnapshotError } 
             if pos >= body.len() {
                 fail SnapshotError.UnexpectedEof
             }
-            let is_lit = body[pos] != 0u8
+            if body[pos] > 1u8 { fail SnapshotError.CorruptSnapshot }
+            let is_lit = body[pos] == 1u8
             pos = pos + 1u64
             let bvar = read_opt_str_s(body, mut pos)?
             let bcnt = read_u32_le_s(body, mut pos)?
@@ -1566,7 +1567,9 @@ priv fn read_snapshot_tail(
         while bi < b_count {
             let pat = r.read_str_alloc()?
             let psrc = r.read_str_alloc()?
-            let is_lit = r.read_u8()? != 0u8
+            let literal = r.read_u8()?
+            if literal > 1u8 { fail SnapshotError.CorruptSnapshot }
+            let is_lit = literal == 1u8
             let bvar = r.read_opt_str_alloc()?
             let bcnt = r.read_u32_le()?
             boundaries.push(SnapshotBoundary {
@@ -2503,6 +2506,45 @@ pub fn reload_persisted_schemas_into_pe(
     }
 }
 
+priv struct PreparedCatalog {
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+}
+
+priv fn PreparedCatalog.new() -> PreparedCatalog {
+    PreparedCatalog {
+        rls: zdb_core.security.rls_compiler.RlsEngine.new(),
+        boundaries: zdb_core.model.path.BoundaryRegistry.init_auto(),
+    }
+}
+
+// Validate and compile the catalog before the first durable install batch.
+// The in-memory and streamed installers publish the same compiled rules.
+priv fn PreparedCatalog.prepare(
+    mut catalog: PreparedCatalog, policies: [SnapshotPolicy], indexes: [SnapshotIndex], boundaries: [SnapshotBoundary],
+) fails { SnapshotError } {
+    validate_snapshot_indexes(indexes)?
+    let patterns: std.Set<str> = std.Set.new()
+    for sp in policies {
+        if patterns.contains_str(sp.pattern) { fail SnapshotError.InvalidPolicy }
+        patterns.insert(sp.pattern.clone())
+        try { catalog.rls.register_policy(sp.as_raw_policy())? }
+        catch { _ => fail SnapshotError.InvalidPolicy }
+    }
+    for sb in boundaries {
+        match zdb_core.partition.partition_engine.check_registration(
+            catalog.boundaries, sb.pattern, sb.partition_source, sb.partition_is_literal, sb.bucket_var, sb.bucket_count,
+        ) {
+            .Identical => continue,
+            .Conflict => fail SnapshotError.InvalidBoundary,
+            .New => {},
+        }
+        try {
+            catalog.boundaries.add_rule(sb.pattern, sb.partition_source, sb.partition_is_literal, sb.bucket_var, sb.bucket_count)?
+        } catch { _ => fail SnapshotError.InvalidBoundary }
+    }
+}
+
 priv fn apply_catalog_metadata_from_parts(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     move rls_mut: Option<std.sync.Shared<std.sync.Mutex<zdb_core.security.rls_compiler.RlsEngine>>>,
@@ -2512,9 +2554,8 @@ priv fn apply_catalog_metadata_from_parts(
     database_epoch: u64,
     security_version: u64,
     members: [SnapshotMember],
-    policies: [SnapshotPolicy],
+    catalog: PreparedCatalog,
     indexes: [SnapshotIndex],
-    boundaries: [SnapshotBoundary],
 ) needs { zdb_core.io.storage_io.StorageIo } fails { SnapshotError } {
     defer {
         if move rls_mut is .Some(rm) { std.sync.Shared.release_mutex(move rm) }
@@ -2541,45 +2582,14 @@ priv fn apply_catalog_metadata_from_parts(
     }
 
     if rls_mut is .Some(rls_mtx) {
-        let reg_ok = std.sync.Shared.with_mutex(rls_mtx) { mut rls =>
-            rls.policies.clear()
-            for sp in policies {
-                let pol_res: Result<(), SnapshotError> = try {
-                    rls.register_policy(sp.as_raw_policy())?
-                    .Ok(())
-                } catch {
-                    _ => .Err(SnapshotError.InvalidPolicy)
-                }
-                if pol_res is .Err(_) {
-                    break false
-                }
-            } else {
-                true
-            }
-        }
-        if !reg_ok {
-            fail SnapshotError.InvalidPolicy
+        std.sync.Shared.with_mutex(rls_mtx) { mut rls =>
+            rls.policies = catalog.rls.policies.clone()
+            rls.local_cursor_version = 0u64
         }
     }
-
-    let pe_reg_ok = std.sync.Shared.with_mutex(pe.rls_shared) { mut pe_rls =>
-        pe_rls.policies.clear()
-        for sp in policies {
-            let pol_res: Result<(), SnapshotError> = try {
-                pe_rls.register_policy(sp.as_raw_policy())?
-                .Ok(())
-            } catch {
-                _ => .Err(SnapshotError.InvalidPolicy)
-            }
-            if pol_res is .Err(_) {
-                break false
-            }
-        } else {
-            true
-        }
-    }
-    if !pe_reg_ok {
-        fail SnapshotError.InvalidPolicy
+    std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
+        rls.policies = catalog.rls.policies.clone()
+        rls.local_cursor_version = 0u64
     }
 
     let existing_defs = pe.index_mgr.list_indexes()
@@ -2592,53 +2602,11 @@ priv fn apply_catalog_metadata_from_parts(
     }
 
     if boundaries_mut is .Some(bmtx) {
-        let b_ok = std.sync.Shared.with_mutex(bmtx) { mut breg =>
-            breg.rules.clear()
-            zdb_core.partition.partition_engine.PartitionEngine.clear_boundaries(pe)
-    for sb in boundaries {
-                let r_res: Result<(), zdb_core.model.path.BoundaryError> = try {
-                    breg.add_or_replace_rule(
-                        sb.pattern,
-                        sb.partition_source,
-                        sb.partition_is_literal,
-                        sb.bucket_var,
-                        sb.bucket_count,
-                    )?
-                    .Ok(())
-                } catch {
-                    e => .Err(e)
-                }
-                if r_res is .Err(_) {
-                    break false
-                }
-            } else {
-                true
-            }
-        }
-        if !b_ok {
-            fail SnapshotError.InvalidBoundary
+        std.sync.Shared.with_mutex(bmtx) { mut breg =>
+            breg.rules = catalog.boundaries.rules.clone()
         }
     }
-
-    zdb_core.partition.partition_engine.PartitionEngine.clear_boundaries(pe)
-    for sb in boundaries {
-        let pe_b_res: Result<(), SnapshotError> = try {
-            zdb_core.partition.partition_engine.PartitionEngine.add_boundary_rule(
-                pe,
-                sb.pattern,
-                sb.partition_source,
-                sb.partition_is_literal,
-                sb.bucket_var,
-                sb.bucket_count,
-            )?
-            .Ok(())
-        } catch {
-            _ => .Err(SnapshotError.InvalidBoundary)
-        }
-        if pe_b_res is .Err(e) {
-            fail e
-        }
-    }
+    pe.replace_boundaries(catalog.boundaries)
 
     reload_persisted_schemas_into_pe(pe)?
 
@@ -2751,8 +2719,10 @@ pub fn install_snapshot_scoped_atomic(
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SnapshotError } {
     let eff_count = if group_count == 0u32 { 1u32 } else { group_count }
     let is_catalog_group = eff_count <= 1u32 || group_index == 0u32
+    let catalog = PreparedCatalog.new()
     try {
         let (wb, marker_written) = stage_snapshot_kvs_to_batch(
+            mut catalog,
             pe,
             snap,
             "__raft__",
@@ -2796,9 +2766,8 @@ pub fn install_snapshot_scoped_atomic(
         snap.database_epoch,
         snap.security_version,
         snap.members.view_of(),
-        snap.policies.view_of(),
+        catalog,
         snap.indexes.view_of(),
-        snap.boundaries.view_of(),
     )?
 }
 
@@ -2816,9 +2785,11 @@ pub fn install_snapshot_scoped_atomic_with_log(
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SnapshotError } {
     let eff_count = if group_count == 0u32 { 1u32 } else { group_count }
     let is_catalog_group = eff_count <= 1u32 || group_index == 0u32
+    let catalog = PreparedCatalog.new()
     let marker_group_id = rlog.group_id.clone()
     try {
         let (wb, marker_written) = stage_snapshot_kvs_to_batch(
+            mut catalog,
             pe,
             snap,
             marker_group_id,
@@ -2865,9 +2836,8 @@ pub fn install_snapshot_scoped_atomic_with_log(
         snap.database_epoch,
         snap.security_version,
         snap.members.view_of(),
-        snap.policies.view_of(),
+        catalog,
         snap.indexes.view_of(),
-        snap.boundaries.view_of(),
     )?
 }
 
@@ -2889,6 +2859,7 @@ priv fn validate_snapshot_indexes(indexes: [SnapshotIndex]) fails { SnapshotErro
 }
 
 priv fn stage_snapshot_kvs_to_batch(
+    mut catalog: PreparedCatalog,
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     snap: RaftSnapshot,
     marker_group_id: str,
@@ -2896,7 +2867,9 @@ priv fn stage_snapshot_kvs_to_batch(
     group_index: u32,
     eff_count: u32,
 ) -> (zdb_core.storage.wal.WriteBatch, bool) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SnapshotError } {
-    if eff_count <= 1u32 || group_index == 0u32 { validate_snapshot_indexes(snap.indexes.view_of())? }
+    if eff_count <= 1u32 || group_index == 0u32 {
+        catalog.prepare(snap.policies.view_of(), snap.indexes.view_of(), snap.boundaries.view_of())?
+    }
     let incoming_keys: Vec<Vec<u8>> = Vec.new()
     for kv in snap.kvs.view_of() {
         if key_belongs_to_group(kv.key.view_of(), group_index, eff_count) {
@@ -3026,6 +2999,7 @@ priv fn StagingReader.skip_bytes(mut r: StagingReader) needs { zdb_core.io.stora
 
 priv fn stage_reader_kvs_to_batch(
     mut reader: StagingReader,
+    mut catalog: PreparedCatalog,
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     hdr: StreamSnapHeader,
     marker_group_id: str,
@@ -3040,7 +3014,9 @@ priv fn stage_reader_kvs_to_batch(
     }
     let tail_bytes = reader.remaining()
     let tail = read_snapshot_tail(mut reader, hdr.ver)?
-    if eff_count <= 1u32 || group_index == 0u32 { validate_snapshot_indexes(tail.indexes.view_of())? }
+    if eff_count <= 1u32 || group_index == 0u32 {
+        catalog.prepare(tail.policies.view_of(), tail.indexes.view_of(), tail.boundaries.view_of())?
+    }
     reader.file_pos = kv_start
     reader.buf_start = 0u64
     reader.buf_end = 0u64
@@ -3161,8 +3137,9 @@ priv fn install_snapshot_from_reader_scoped_atomic(
     }
     let eff_count = if group_count == 0u32 { 1u32 } else { group_count }
     let is_catalog_group = eff_count <= 1u32 || group_index == 0u32
+    let catalog = PreparedCatalog.new()
     let (wb, tail) = try {
-        let pair = stage_reader_kvs_to_batch(mut reader, pe, hdr, "__raft__", sync_wal, group_index, eff_count)?
+        let pair = stage_reader_kvs_to_batch(mut reader, mut catalog, pe, hdr, "__raft__", sync_wal, group_index, eff_count)?
         let mk = encode_snap_installing_marker_key("__raft__")
         pair.0.delete(mk.view_of())
         try {
@@ -3184,7 +3161,7 @@ priv fn install_snapshot_from_reader_scoped_atomic(
         apply_catalog_metadata_from_parts(
             pe, move rls_mut, move membership_store, move security_tracker, move boundaries_mut,
             hdr.database_epoch, hdr.security_version,
-            tail.members.view_of(), tail.policies.view_of(), tail.indexes.view_of(), tail.boundaries.view_of(),
+            tail.members.view_of(), catalog, tail.indexes.view_of(),
         )?
     } else {
         release_catalog_opts(move rls_mut, move membership_store, move security_tracker, move boundaries_mut)
@@ -3219,9 +3196,10 @@ priv fn install_snapshot_from_reader_scoped_atomic_with_log(
     }
     let eff_count = if group_count == 0u32 { 1u32 } else { group_count }
     let is_catalog_group = eff_count <= 1u32 || group_index == 0u32
+    let catalog = PreparedCatalog.new()
     let marker_group_id = rlog.group_id.clone()
     let tail = try {
-        let (wb, t) = stage_reader_kvs_to_batch(mut reader, pe, hdr, marker_group_id, sync_wal, group_index, eff_count)?
+        let (wb, t) = stage_reader_kvs_to_batch(mut reader, mut catalog, pe, hdr, marker_group_id, sync_wal, group_index, eff_count)?
         let staged_compact = rlog.stage_compact_up_to(mut wb, hdr.snapshot_index, hdr.snapshot_term)
         let mk = encode_snap_installing_marker_key(marker_group_id)
         wb.delete(mk.view_of())
@@ -3244,7 +3222,7 @@ priv fn install_snapshot_from_reader_scoped_atomic_with_log(
         apply_catalog_metadata_from_parts(
             pe, move rls_mut, move membership_store, move security_tracker, move boundaries_mut,
             hdr.database_epoch, hdr.security_version,
-            tail.members.view_of(), tail.policies.view_of(), tail.indexes.view_of(), tail.boundaries.view_of(),
+            tail.members.view_of(), catalog, tail.indexes.view_of(),
         )?
     } else {
         release_catalog_opts(move rls_mut, move membership_store, move security_tracker, move boundaries_mut)
@@ -3905,18 +3883,11 @@ test "RaftSnapshot install clears stale MembershipStore members, fulltext cache,
         assert pe.active_schema_version() == 0u64
         // 3. Cached fulltext entry reset so stale postings from pre-snapshot are cleared
         let ft_after = pe.fulltext_for("acme")
-        let rev_after = ft_after.indexed_revision()
-        let hits = try {
-            ft_after.search(.None, "staleword", .AnyTerm, 10u64)?
-        } catch {
-            e => {
-                ft_after.close()
-                fail e
-            }
-        }
-        ft_after.close()
-        assert rev_after == 0u64
-        assert hits.len() == 0u64
+        defer ft_after.close()
+        assert ft_after.indexed_revision() == 0u64
+        assert (try { ft_after.search(.None, "staleword", .AnyTerm, 10u64)? }) is .Err(.IndexNotFound)
+        ft_after.ensure_indexed_initial(0u64, .None)?
+        assert ft_after.search(.None, "staleword", .AnyTerm, 10u64)?.is_empty()
         // 4. PartitionEngine boundaries cleared
         assert pe.boundaries_snapshot().rules.len() == 0u64
     }
@@ -4006,33 +3977,85 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
             let rlog_dst = zdb_core.consensus.raft_log.RaftLog.open(lsm_dst, "__raft__", true)?
             defer rlog_dst.close()
 
+            let old_key = [0x01u8, 0x7au8]
+            let old_wb = zdb_core.storage.wal.WriteBatch.new()
+            old_wb.put(old_key, "preserved")
+            let _ = lsm_dst.apply_write_batch(old_wb, true)?
             let before = lsm_dst.latest_seq()
-            let invalid = dec.duplicate()
-            invalid.indexes[1].id = invalid.indexes[0].id
-            let memory: Result<(), SnapshotError> = try { install_snapshot(pe_dst, .None, .None, invalid, true)? }
-            assert memory is .Err(.InvalidIndexDef)
-            assert lsm_dst.latest_seq() == before
-            let bad = SnapshotChunkSender.init_from_owned_slice(990u64, invalid.encode(), 1024u64)
-            defer bad.close()
-            let staging = SnapshotStagingReceiver.init(
-                15u64, 3u64, 990u64, bad.total_bytes, bad.total_chunks,
-                0u64, clk.now_ns(), true, .Some("snap_v3_dst"), "__raft__",
-            )?
-            try {
-                let ci = 0u32
-                while ci < bad.total_chunks {
-                    let _ = staging.append_chunk(bad.read_chunk_at_index(ci)?, clk.now_ns())?
-                    ci = ci + 1u32
+            let epoch = pe_dst.database_epoch()
+            let prev_snapshot = rlog_dst.snapshot_index()
+            let prev_last = rlog_dst.last_index()
+            let old_rules = pe_dst.boundaries_snapshot()
+            for case_id in 0u64..6u64 {
+                let invalid = dec.duplicate()
+                invalid.database_epoch = epoch + 1u64
+                let expected = if case_id == 0u64 {
+                    invalid.indexes[1].id = invalid.indexes[0].id
+                    SnapshotError.InvalidIndexDef
+                } else if case_id == 1u64 {
+                    invalid.policies.push(SnapshotPolicy { pattern: r#"/reports/$id"#, can_get: .Some("(") })
+                    SnapshotError.InvalidPolicy
+                } else if case_id == 2u64 {
+                    invalid.policies.push(SnapshotPolicy { pattern: r#"/reports/$id"#, can_get: .Some("false") })
+                    invalid.policies.push(SnapshotPolicy { pattern: r#"/reports/$id"#, can_get: .Some("true") })
+                    SnapshotError.InvalidPolicy
+                } else {
+                    invalid.boundaries.push(SnapshotBoundary {
+                        pattern: if case_id == 3u64 { "bad" } else { r#"/reports/$id"# },
+                        partition_source: "reports", partition_is_literal: true,
+                    })
+                    if case_id == 4u64 {
+                        invalid.boundaries.push(SnapshotBoundary {
+                            pattern: r#"/reports/$id"#, partition_source: "different", partition_is_literal: true,
+                        })
+                    }
+                    if case_id == 5u64 { SnapshotError.CorruptSnapshot } else { SnapshotError.InvalidBoundary }
                 }
-            } catch { e => { staging.close(); fail e } }
-            let rejected: Result<StreamInstallSummary, SnapshotError> = try {
-                staging.finish_install_scoped_atomic_and_cleanup(
-                    pe_dst, .None, .None, .None, .None, true, 0u32, 1u32,
+                let encoded = invalid.encode()
+                if case_id == 5u64 {
+                    // Recompute the checksum so both readers exercise the boolean decoder.
+                    encoded.truncate(encoded.len() - 4u64)
+                    let flag = encoded.len() - 6u64
+                    encoded[flag] = 2u8
+                    let crc = std.hash.crc32c(encoded.view_of())
+                    zdb_core.codec.wire_codec.write_u32_le(mut encoded, crc)
+                    let result: Result<RaftSnapshot, SnapshotError> = try { RaftSnapshot.decode(encoded.view_of())? }
+                    assert result is .Err(.CorruptSnapshot)
+                } else {
+                    let memory: Result<(), SnapshotError> = try {
+                        install_snapshot_scoped_atomic_with_log(
+                            pe_dst, .None, .None, .None, .None, mut rlog_dst, invalid, true, 0u32, 1u32,
+                        )?
+                    }
+                    match memory { .Err(e) => assert e == expected, .Ok(_) => assert false }
+                }
+                assert lsm_dst.latest_seq() == before
+                assert rlog_dst.snapshot_index() == prev_snapshot && rlog_dst.last_index() == prev_last
+                let bad = SnapshotChunkSender.init_from_owned_slice(990u64, move encoded, 128u64)
+                defer bad.close()
+                let staging = SnapshotStagingReceiver.init(
+                    15u64, 3u64, 990u64, bad.total_bytes, bad.total_chunks,
+                    0u64, clk.now_ns(), true, .Some("snap_v3_dst"), "__raft__",
                 )?
+                try {
+                    let ci = 0u32
+                    while ci < bad.total_chunks {
+                        let _ = staging.append_chunk(bad.read_chunk_at_index(ci)?, clk.now_ns())?
+                        ci = ci + 1u32
+                    }
+                } catch { e => { staging.close(); fail e } }
+                let rejected: Result<StreamInstallSummary, SnapshotError> = try {
+                    staging.finish_install_scoped_atomic_with_log_and_cleanup(
+                        pe_dst, .None, .None, .None, .None, mut rlog_dst, true, 0u32, 1u32,
+                    )?
+                }
+                match rejected { .Err(e) => assert e == expected, .Ok(_) => assert false }
+                assert lsm_dst.latest_seq() == before
+                assert rlog_dst.snapshot_index() == prev_snapshot && rlog_dst.last_index() == prev_last
+                assert pe_dst.database_epoch() == epoch && pe_dst.boundaries_snapshot().rules.len() == old_rules.rules.len()
+                assert lsm_dst.get(old_key, .None)? is .Some(_)
+                assert !has_incomplete_snapshot_install(lsm_dst, "__raft__")?
             }
-            assert rejected is .Err(.InvalidIndexDef)
-            assert lsm_dst.latest_seq() == before
-            assert !has_incomplete_snapshot_install(lsm_dst, "__raft__")?
 
             let sender = SnapshotChunkSender.init_from_owned_slice(991u64, move enc, 1024u64)
             defer sender.close()

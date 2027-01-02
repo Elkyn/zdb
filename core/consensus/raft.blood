@@ -4619,12 +4619,19 @@ priv fn RaftNode.reload_durable_state_machine_meta(
                     match add_res {
                         .Ok(()) |
                         .Err(zdb_core.partition.index_manager.IndexManagerError.DuplicateIndexId) => {}
-                        .Err(_) => {
+                        .Err(e) => {
+                            zdb_core.io.storage_io.record_index_issue(
+                                if e == .DuplicateIndexName { .IndexConflict } else { .IndexLayout }, .Some(def.id),
+                            )
                             it_idx.close()
                             fail RaftError.StorageFailure
                         }
                     }
                 } else {
+                    let id: Option<u32> = if kv.value.len() >= 4u64 {
+                        .Some(std.bytes.load_u32_le(kv.value.view_of(), 0u64))
+                    } else { .None }
+                    zdb_core.io.storage_io.record_index_issue(.IndexEncoding, id)
                     it_idx.close()
                     fail RaftError.StorageFailure
                 }

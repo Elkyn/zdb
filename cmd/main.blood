@@ -214,6 +214,9 @@ priv fn recovery_name(reason: zdb_core.io.storage_io.RecoveryReason) -> str {
         .IncompletePrefix => "IncompletePrefix",
         .AmbiguousTail => "AmbiguousTail",
         .InvalidBatch => "InvalidBatch",
+        .IndexEncoding => "IndexEncoding",
+        .IndexLayout => "IndexLayout",
+        .IndexConflict => "IndexConflict",
     }
 }
 
@@ -255,7 +258,16 @@ priv fn log_recovery_issue(log: zdb_server.logger.Logger) needs {
     zdb_core.io.storage_io.StorageIo, std.sys.Stdio, std.sys.Clock,
 } {
     if zdb_core.io.storage_io.StorageIo.recovery_issue() is .Some(issue) {
-        log.err("storage", "WAL recovery refused", recovery_fields(issue))
+        match issue.reason {
+            .IndexEncoding | .IndexLayout | .IndexConflict => {
+                log.err("storage", "index catalog recovery refused", [
+                    zdb_server.logger.Field.str("reason", recovery_name(issue.reason)),
+                    if issue.index_id is .Some(id) { zdb_server.logger.Field.uint("index_id", id.to_u64()) }
+                    else { zdb_server.logger.Field.str("index_id", "unknown") },
+                ])
+            },
+            _ => log.err("storage", "WAL recovery refused", recovery_fields(issue)),
+        }
     }
 }
 
@@ -970,10 +982,17 @@ pub fn run() -> u8 needs {
         }
         if first == "restore" {
             let rest = args.view_of()[1u64..args.len()]
-            let parsed_dir = match try { zdb_server.restore_cli.parse_restore_cli_args(rest)? } {
-                .Ok(p) => if p.target_data_dir.len() > 0u64 { p.target_data_dir.clone() } else { "." },
-                .Err(_) => ".",
+            let parsed = match try { zdb_server.restore_cli.parse_restore_cli_args(rest)? } {
+                .Ok(args) => move args,
+                .Err(e) => {
+                    let log = zdb_server.logger.Logger.default()
+                    defer log.close()
+                    let problem = zdb_server.restore_cli.diagnostic(e, ".")
+                    log.err("restore", problem.message, [zdb_server.logger.Field.str("code", problem.code)])
+                    return 1u8
+                }
             }
+            let parsed_dir = if parsed.target_data_dir.len() > 0u64 { parsed.target_data_dir.clone() } else { "." }
             let posix = zdb_core_posix.posix_io.PosixStorageIo.new(parsed_dir)
             defer posix.close()
             provide {
@@ -981,7 +1000,7 @@ pub fn run() -> u8 needs {
                 zdb_core_posix.checksum.NativeChecksums,
                 zdb_core_posix.real_clock.RealClock,
             } {
-                match try { zdb_server.restore_cli.run_restore_subcommand(rest)? } {
+                match try { zdb_server.restore_cli.run_parsed_restore(move parsed)? } {
                     .Ok(code) => return code.to_u8(),
                     .Err(e) => {
                         let log = zdb_server.logger.Logger.default()
