@@ -69,6 +69,28 @@ Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `no
 - Checkpoint capture times the entire call, including work outside the write gate. Each of six trials starts in a fresh directory. Eight successive captures each follow a durable batch of 1,024 records with 1 KiB values. The compaction trigger is four files. Background maintenance stays off so the backlog is reproducible. The engine reopens and verifies all 8,192 records. This measures capture without contention or upload. Concurrent maintenance can increase writer wait time.
 - Archive polling measures one active WAL segment, a local object directory and 21 durable writes per run. The scheduler clock advances one second per write. The elapsed timer measures the actual poll call. Four trials alternate which setting runs first for each payload. The verifier reconstructs each publication from the frame length and the ten-second deadline. Transfer counts include segment bodies only. The largest unpublished count is measured immediately after a poll. Network latency and remote storage charges are outside this measurement.
 
+The [48 checkpoint captures and 336 archive polls](../bench/results/storage-maintenance.json) ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each checkpoint row summarizes six calls.
+
+| L0 files at start | Capture median (ms) | Slowest capture (ms) |
+| ---: | ---: | ---: |
+| 0 | 14.646 | 16.358 |
+| 1 | 15.628 | 16.876 |
+| 2 | 16.255 | 19.394 |
+| 3 | 16.729 | 17.882 |
+| 4 | 17.854 | 19.823 |
+| 5 | 17.618 | 18.838 |
+| 6 | 18.067 | 19.545 |
+| 7 | 17.553 | 21.518 |
+
+Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. The elapsed column is the median total time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.
+
+| Value | Upload threshold | Uploads | New bytes | Segment bytes sent | Max lag (writes) | Elapsed (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 368.082 |
+| 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 70.006 |
+| 64 KiB | Every change | 21 | 1,377,028 | 15,147,468 | 0 | 419.413 |
+| 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 131.304 |
+
 ### Continuous archiving
 
 Send `POST /admin/backup` with an empty body or `{}` to request a generated ID. To supply a name, send `{"backup_id":"nightly-01"}`. Use up to 128 ASCII letters, digits, periods, underscores or hyphens. A single or double period is invalid. An invalid body returns HTTP 400 before checkpoint capture. A file or snapshot outside the transfer budget returns HTTP 413 with `backup_too_large`.
@@ -194,14 +216,14 @@ The [range measurements](../bench/results/range-coverage.json) time one in-memor
 
 | Ranges | Shape | Engine ns | Direct scan ns |
 | ---: | --- | ---: | ---: |
-| 8 | Disjoint | 26.4 | 25.3 |
-| 8 | Overlapping | 27.2 | 24.8 |
-| 128 | Disjoint | 54.9 | 334.5 |
-| 128 | Overlapping | 153.4 | 368.5 |
-| 2,048 | Disjoint | 114.8 | 5596.3 |
-| 2,048 | Overlapping | 1067.1 | 6678.5 |
-| 8,192 | Disjoint | 164.9 | 21651.0 |
-| 8,192 | Overlapping | 2483.8 | 25385.2 |
+| 8 | Disjoint | 25.5 | 22.5 |
+| 8 | Overlapping | 27.3 | 24.5 |
+| 128 | Disjoint | 52.9 | 328.9 |
+| 128 | Overlapping | 155.3 | 364.0 |
+| 2,048 | Disjoint | 115.8 | 5379.4 |
+| 2,048 | Overlapping | 1058.5 | 6258.2 |
+| 8,192 | Disjoint | 163.4 | 20678.6 |
+| 8,192 | Overlapping | 2489.2 | 23737.5 |
 
 Each range has a different start key and sequence. Disjoint ranges cover every other key. Overlapping ranges each cover half the key space. One third of probes use an earlier snapshot. The timed loop includes generating the key, selecting the snapshot and accumulating a checksum. Insertion, disk I/O and document lookup are excluded. The report records one construction time per fixture. The checker recomputes the sums independently.
 
@@ -263,10 +285,10 @@ The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 (ms) | Rotating p50 / p95 / p99 (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 64 KiB | 16 KiB | Inline | 616 | 204 | 4.05 / 4.24 / 4.79 | 20.18 / 23.25 / 25.10 |
-| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.98 / 8.12 / 10.00 | 25.01 / 26.91 / 30.98 |
-| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 4.01 / 4.22 / 4.85 | 28.97 / 30.97 / 31.17 |
-| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.99 / 8.11 / 9.01 | 33.13 / 35.19 / 36.23 |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.81 / 4.23 / 4.43 | 19.77 / 21.21 / 24.11 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 6.97 / 8.04 / 8.46 | 22.98 / 26.14 / 28.85 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.85 / 4.24 / 4.45 | 27.98 / 30.95 / 32.85 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.08 / 8.07 / 8.22 | 32.00 / 34.15 / 35.84 |
 
 Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
 
