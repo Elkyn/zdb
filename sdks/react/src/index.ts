@@ -110,3 +110,14 @@ export function useZdbMutation() {
   );
   return { set, patch, remove };
 }
+
+export {
+  ZdbProvider as HemefoxProvider,
+  type ZdbProviderProps as HemefoxProviderProps,
+  ZdbReactiveStore as HemefoxReactiveStore,
+  useZdbStore as useHemefoxStore,
+  useZdbConnectionState as useHemefoxConnectionState,
+  useZdbQuery as useHemefoxQuery,
+  useZdbDoc as useHemefoxDoc,
+  useZdbMutation as useHemefoxMutation,
+};

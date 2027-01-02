@@ -1,115 +1,56 @@
-# `@zdb/cli`
+# Hemefox CLI
 
-Zero-dependency developer and operations CLI for [ZDB](https://github.com/Elkyn/zdb).
+Use `hemefoxctl` to preview a schema, apply indexes and policies, run queries and operate a Hemefox server. The CLI runs on Node.js 22 or newer. From the repository root, call `node cli/hemefoxctl.mjs`. The local `@hemefox/cli` package installs the same command as `hemefoxctl`.
 
-Manage local development servers, mint dev HS256 JWTs, preview and apply declarative schemas/indexes/RLS policies, inspect health, trigger Raft compaction, and run Point-In-Time Recovery (PITR) restores.
+## Run locally
 
-## Requirements
+Build the server with Blood 0.0.28. Start a development instance with a fresh directory.
 
-- **Node.js `>= 22.0.0`**
-- **`zdb-server`** binary in `PATH`, `./zig-out/bin/zdb-server`, or passed via `--server-bin` / `ZDB_SERVER_BIN` (required only for `zdb dev` and `zdb restore`).
-
-## Installation
-
-```bash
-# Run directly from a source checkout
-node cli/zdb.mjs --help
-
-# Or install globally / via npx once published
-npm install -g @zdb/cli
-zdb --help
+```sh
+scripts/build.sh server
+node cli/hemefoxctl.mjs dev --data-dir ./hemefox_data
 ```
 
-## Quickstart
+The development server permits anonymous access and administration on loopback. Keep it private. To use another executable, set `HEMEFOX_SERVER_BIN` or pass `--server-bin`. The CLI also looks in `build/bin/` and on `PATH`.
 
-```bash
-# 1. Start a local dev server (loopback only, anonymous dev mode, Studio UI at http://127.0.0.1:7654/studio)
-zdb dev
+Open a second terminal at the same repository root.
 
-# 2. When targeting an authenticated server (`zdb-server --jwt-hs256-secret ...` or `deploy/docker-compose.yml`),
-#    mint a matching HS256 admin JWT (`--secret` / `ZDB_JWT_HS256_SECRET` must match the server's secret;
-#    the built-in fallback secret matches `deploy/docker-compose.yml`, not a plain `zdb-server --dev`):
-export ZDB_TOKEN=$(zdb dev-token --sub alice --role admin --admin)
-
-# 3. Dry-run declarative changes (zero mutations)
-zdb plan -f docs/snippets/rls_example.json --url http://127.0.0.1:7654
-
-# 4. Apply boundaries, secondary indexes, RLS policies, and org memberships
-zdb apply -f docs/snippets/rls_example.json --url http://127.0.0.1:7654
+```sh
+node cli/hemefoxctl.mjs health
+node cli/hemefoxctl.mjs plan -f docs/snippets/rls_example.json --json
+node cli/hemefoxctl.mjs apply -f docs/snippets/rls_example.json
+node cli/hemefoxctl.mjs index list --json
+node cli/hemefoxctl.mjs schema
 ```
 
-## Commands
+[The example configuration](../docs/snippets/rls_example.json) defines a partition boundary, an index on status and score, a policy and a membership. `plan` compares the file with the server schema without writing. `apply` sends boundaries, indexes, policies and memberships in that order. A failure can leave earlier operations committed. Inspect the schema and plan again before retrying. The default file is `hemefox.json`.
 
-| Command | Description |
-| :--- | :--- |
-| `zdb dev` | Start a local `zdb-server --dev` instance (`--listen`, `--data-dir`, `--server-bin`) |
-| `zdb dev-token` | Generate a local HS256 JWT (`--sub`, `--role`, `--admin`, `--iss`, `--aud`, `--ttl`, `--secret`, `--claims`, `--json`) |
-| `zdb plan -f zdb.json` | Diff declarative config against `/admin/schema` with zero mutations (`--json` for CI) |
-| `zdb apply -f zdb.json` | Apply boundaries, secondary indexes, RLS policies, and memberships |
-| `zdb index create <col> <fields...>` | Create a `scalar`, `composite`, `array_contains`, `fulltext`, or `vector` index (`--dims`, `--metric`, `--m`, `--ef-construction`, `--online`, `--sync`, `--wait`) |
-| `zdb index list` | List registered secondary indexes (`--json`) |
-| `zdb index drop <id>` | Drop a secondary index by numeric ID |
-| `zdb schema` | Print current live schema, boundaries, indexes, and collections as JSON |
-| `zdb query <col>` | Run an admin query (`--order field:desc`, `--limit 50`, `--vector-field`, `--vector`, `--metric`, `--ef-search`, `--max-distance`) |
-| `zdb health` | Query `/healthz` and `/readyz` and print combined status |
-| `zdb compact` | Trigger Raft log compaction via `POST /admin/raft/compact` |
-| `zdb restore <backup>` | Restore a backup snapshot with optional PITR (`--target-time`, `--target-seq`, `--replay-wal`) |
+## Query a collection
 
-## Common Examples
+The query below selects up to 20 open posts once the composite index is ready. A fresh collection returns an empty page.
 
-```bash
-# Create a composite secondary index (single-quote $params in your shell)
-zdb index create '/orgs/$orgId/posts/$postId' status score:desc \
-  --kind composite --name posts_status_score --wait
-
-# Create a vector index (cosine | l2 | dot)
-zdb index create '/orgs/$orgId/docs/$id' embedding \
-  --kind vector --dims 384 --metric cosine --m 16 --ef-construction 100 --wait
-
-# List indexes as JSON
-zdb index list --json
-
-# Query a collection sorted by score descending
-zdb query /orgs/acme/posts --order score:desc --limit 20
-
-# Run a vector similarity query (returns matching documents with `distance`)
-zdb query /orgs/acme/docs \
-  --vector-field embedding \
-  --vector '[0.12, -0.34, 0.56]' \
-  --metric cosine \
-  --ef-search 64 \
-  --max-distance 0.4 \
-  --limit 10
-
-# Point-in-time recovery from a backup archive
-zdb restore auto-1-1735300000-1 \
-  --data-dir ./zdb_data \
-  --archive-endpoint http://127.0.0.1:9000 \
-  --target-time 2026-12-27T18:00:00Z
+```sh
+node cli/hemefoxctl.mjs query /orgs/acme/posts \
+  --where 'status == open' --order score:desc --limit 20
 ```
 
-## Authentication & Environment Variables
+Quote patterns that contain `$` so the shell passes the capture name unchanged. To create a separate scalar index and wait for the build, run the following command.
 
-Avoid passing tokens on the command line (visible in process lists and shell history). Prefer:
-
-- `ZDB_TOKEN=<jwt>` — Bearer token read from environment (recommended)
-- `--token-file <path>` — Read bearer token from a restricted file
-- `--token-stdin` — Read bearer token from stdin
-
-Other supported environment variables:
-
-- `ZDB_URL` — Default target server URL (default: `http://127.0.0.1:7654`)
-- `ZDB_SERVER_BIN` — Path to `zdb-server` binary for `dev` and `restore`
-- `ZDB_JWT_ISSUER`, `ZDB_JWT_AUDIENCE`, `ZDB_JWT_HS256_SECRET` — Defaults for `zdb dev-token`
-
-## Testing
-
-```bash
-npm test
-# or from repo root:
-node --test cli/zdb.test.mjs
+```sh
+node cli/hemefoxctl.mjs index create '/orgs/$orgId/posts' published \
+  --kind scalar --name posts_published --online --wait
 ```
 
-## License
+Use `index list` to inspect state and numeric IDs. `index drop <id>` removes an index. `compact` requests storage compaction. `restore` starts the server's restore command. Read the [backup and recovery guide](../docs/DEPLOY_TOPOLOGIES.md) before choosing a destination.
 
-Apache-2.0 — see [LICENSE](./LICENSE).
+## Connect to a protected server
+
+Use `--url` or `HEMEFOX_URL` for the server's HTTP base URL. The default is `http://127.0.0.1:7654`. Use HTTPS through your trusted proxy for remote access.
+
+```sh
+node cli/hemefoxctl.mjs schema --url https://db.example.org --token-file /run/secrets/ops-jwt
+```
+
+The CLI reads a token from `--token-file`, `--token-stdin` or `HEMEFOX_TOKEN` in that order. Avoid putting credentials in command arguments. Use `dev-token` only for local HS256 tests. Its default role is `admin` and its fallback secret is public. Supply a private test key in `HEMEFOX_JWT_HS256_SECRET`, specify the role explicitly, and match `HEMEFOX_JWT_ISSUER` and `HEMEFOX_JWT_AUDIENCE` to the server. See [authentication](../docs/AUTH_PROVIDERS.md) for an example.
+
+Run `node cli/hemefoxctl.mjs --help` for the full command list. Run `npm test --prefix cli` to execute the CLI tests.

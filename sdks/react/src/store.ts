@@ -147,8 +147,8 @@ interface DocSubEntry {
 }
 
 /**
- * Framework-agnostic reactive store powering `@zdb/react` (`useSyncExternalStore`).
- * Combines live ZDB WebSocket subscriptions with 0ms optimistic local mutations and automatic rollback.
+ * Framework-agnostic reactive store powering `@hemefox/react` (`useSyncExternalStore`).
+ * Applies optimistic changes locally and rolls them back when the server rejects the write.
  */
 export class ZdbReactiveStore {
   readonly transport: ZdbTransport;
@@ -1270,7 +1270,7 @@ function matchesWhereClauses(
       if (isPresent !== c.value) return false;
       continue;
     }
-    // ZDB SPEC §3.1 / executor.zig matchesAllFilters: any non-exists comparison involving an absent (undefined) field evaluates to false.
+    // Only an existence test can match an absent field.
     if (v === undefined || v === ABSENT) return false;
     switch (op) {
       case "==":
@@ -1321,3 +1321,5 @@ function matchesWhereClauses(
   }
   return true;
 }
+
+export { ZdbReactiveStore as HemefoxReactiveStore };

@@ -1,7 +1,7 @@
 {
-  "name": "@zdb/sdk",
+  "name": "@hemefox/sdk",
   "version": "0.1.0",
-  "description": "ZDB TypeScript SDK (Binary WebSocket + Offline Sync Engine + Node N-API Embedded Client)",
+  "description": "Hemefox WebSocket client, offline store and embedded Node.js bindings",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -13,7 +13,8 @@
     "url": "https://github.com/Elkyn/zdb/issues"
   },
   "keywords": [
-    "zdb",
+    "hemefox",
+    "blood",
     "database",
     "realtime",
     "local-first",

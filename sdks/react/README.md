@@ -1,30 +1,33 @@
-# `@zdb/react`
+# Hemefox for React
 
-React 18/19 hooks and optimistic reactive store for [ZDB](https://elkyn.github.io/zdb/). Built on `useSyncExternalStore` with 0 ms optimistic writes, automatic rollback on rejection, live WebSocket synchronization, and seamless support for both online (`ZdbClient`) and offline-first (`OfflineZdbClient`) transports.
+Use the hooks with React 18 or 19. The provider accepts a connected WebSocket client or an offline client. Each query shares its subscription with components using the same query and options.
 
-- **Documentation**: https://elkyn.github.io/zdb/
-- **Repository**: https://github.com/Elkyn/zdb
-- **Peer Dependencies**: `@zdb/sdk ^0.1.0`, `react >= 18.0.0`
+## Install from the checkout
 
-## Install
+Build and pack the [TypeScript client](../typescript/README.md) and the hooks from the repository root. Install the resulting local tarballs in your application with React as a peer dependency.
 
-```bash
-npm install @zdb/react @zdb/sdk react
+```sh
+npm install --prefix sdks/typescript --no-package-lock
+npm install --prefix sdks/react --no-package-lock --legacy-peer-deps
+npm run prepublishOnly --prefix sdks/typescript
+npm run prepublishOnly --prefix sdks/react
+npm pack ./sdks/typescript
+npm pack ./sdks/react
 ```
 
 ## Quickstart
 
-Wrap your component tree with `<ZdbProvider client={db}>` and read live collections or documents with `useZdbQuery`, `useZdbDoc`, `useZdbMutation`, and `useZdbConnectionState`.
+Wrap your component tree with `<HemefoxProvider client={db}>` and read live collections or documents with `useHemefoxQuery`, `useHemefoxDoc`, `useHemefoxMutation`, and `useHemefoxConnectionState`.
 
 ```tsx
-import { ZdbClient } from "@zdb/sdk";
+import { HemefoxClient } from "@hemefox/sdk";
 import {
-  ZdbProvider,
-  useZdbConnectionState,
-  useZdbDoc,
-  useZdbMutation,
-  useZdbQuery,
-} from "@zdb/react";
+  HemefoxProvider,
+  useHemefoxConnectionState,
+  useHemefoxDoc,
+  useHemefoxMutation,
+  useHemefoxQuery,
+} from "@hemefox/react";
 
 interface Task {
   title: string;
@@ -32,25 +35,25 @@ interface Task {
   priority: number;
 }
 
-const client = new ZdbClient({ url: "ws://127.0.0.1:7654/ws" });
+const client = new HemefoxClient({ url: "ws://127.0.0.1:7654/ws" });
 void client.connect();
 
 export function App() {
   return (
-    <ZdbProvider client={client}>
+    <HemefoxProvider client={client}>
       <TaskList />
-    </ZdbProvider>
+    </HemefoxProvider>
   );
 }
 
 function TaskList() {
-  const connectionState = useZdbConnectionState();
-  const { items, loading, error, subError, pendingCount } = useZdbQuery<Task>("/tasks", {
+  const connectionState = useHemefoxConnectionState();
+  const { items, loading, error, subError, pendingCount } = useHemefoxQuery<Task>("/tasks", {
     where: [{ field: "status", op: "==", value: "todo" }],
     orderBy: [{ field: "priority", direction: "asc" }],
     limit: 50,
   });
-  const { set, patch, remove } = useZdbMutation();
+  const { set, patch, remove } = useHemefoxMutation();
 
   if (loading) return <p>Loading...</p>;
   if (error) return <p>Query error: {error.message}</p>;
@@ -88,58 +91,47 @@ function TaskList() {
 }
 
 function TaskDetail({ id }: { id: string }) {
-  const { data, loading, pending } = useZdbDoc<Task>(`/tasks/${id}`);
+  const { data, loading, pending } = useHemefoxDoc<Task>(`/tasks/${id}`);
   if (loading) return <p>Loading...</p>;
   if (!data) return <p>Not found</p>;
   return <h2>{data.title} {pending ? "(syncing...)" : ""}</h2>;
 }
 ```
 
-## Offline-First Usage
+## Offline writes
 
-Pass an `OfflineZdbClient` from `@zdb/sdk/offline` directly to `<ZdbProvider>` — all hooks work identically with local persistence and background outbox replay:
+Pass an `OfflineHemefoxClient` from `@hemefox/sdk/offline` directly to `<HemefoxProvider>`. Initialize the client before mounting the provider. Local persistence and pending writes belong to the offline client.
 
 ```tsx
-import { OfflineZdbClient } from "@zdb/sdk/offline";
-import { ZdbProvider } from "@zdb/react";
+import { OfflineHemefoxClient } from "@hemefox/sdk/offline";
+import { HemefoxProvider } from "@hemefox/react";
 
-const offline = new OfflineZdbClient({ url: "ws://127.0.0.1:7654/ws" });
-void offline.init();
+const offline = new OfflineHemefoxClient({ url: "ws://127.0.0.1:7654/ws" });
+await offline.init();
 
 export function OfflineApp({ children }: { children: React.ReactNode }) {
-  return <ZdbProvider client={offline}>{children}</ZdbProvider>;
+  return <HemefoxProvider client={offline}>{children}</HemefoxProvider>;
 }
 ```
 
-## Direct Store Access (`@zdb/react/store`)
+## Direct store access (`@hemefox/react/store`)
 
-`ZdbReactiveStore` is framework-agnostic and can also be used directly in unit tests or non-React state containers:
+`HemefoxReactiveStore` exposes the same subscriptions outside React. Call the returned function to unsubscribe.
 
 ```ts
-import { ZdbReactiveStore } from "@zdb/react/store";
+import { HemefoxReactiveStore } from "@hemefox/react/store";
 
-const store = new ZdbReactiveStore(client);
+const store = new HemefoxReactiveStore(client);
 const unsub = store.subscribeQuery("/tasks", { limit: 20 }, () => {
   const snap = store.getQuerySnapshot("/tasks", { limit: 20 });
   console.log(snap.items);
 });
 ```
 
-## Build & Test
+## Test from the repository root
 
-From the repository root (after `zig build server`):
-
-```bash
-# Build standalone ESM + declarations into dist/ (rewrites @zdb/sdk imports)
+```sh
+scripts/build.sh server
 npm --prefix sdks/react run build
-
-# Run the React SDK test suite
 node --test sdks/react/test/*.test.ts
-
-# Or inside sdks/react/
-cd sdks/react && npm test
 ```
-
-## License
-
-Apache-2.0 — see [LICENSE](./LICENSE).

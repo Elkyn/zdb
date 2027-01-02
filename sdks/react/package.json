@@ -1,7 +1,7 @@
 {
-  "name": "@zdb/react",
+  "name": "@hemefox/react",
   "version": "0.1.0",
-  "description": "React 18/19 hooks & optimistic reactive store for ZDB",
+  "description": "React hooks and an optimistic store for Hemefox",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -13,7 +13,8 @@
     "url": "https://github.com/Elkyn/zdb/issues"
   },
   "keywords": [
-    "zdb",
+    "hemefox",
+    "blood",
     "react",
     "hooks",
     "realtime",
@@ -47,7 +48,7 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "@zdb/sdk": "^0.1.0",
+    "@hemefox/sdk": "^0.1.0",
     "react": ">=18.0.0"
   },
   "devDependencies": {

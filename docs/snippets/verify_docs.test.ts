@@ -341,10 +341,10 @@ test("Docs TS SDK: doc().set(), fresh collection() per query, include(), zdbRef(
   assert.equal(authorRef.path, "/orgs/acme/users/u1");
 
   await transport.doc<PostDoc>("/orgs/acme/posts/p1").set({
-    title: "Zig LSM Internals",
+    title: "Document storage",
     status: "open",
     score: 95,
-    tags: ["zig", "lsm"],
+    tags: ["blood", "lsm"],
     authorRef,
   });
   await transport.doc<PostDoc>("/orgs/acme/posts/p2").set({
@@ -355,10 +355,10 @@ test("Docs TS SDK: doc().set(), fresh collection() per query, include(), zdbRef(
     authorRef,
   });
   await transport.doc<PostDoc>("/orgs/acme/posts/p3").set({
-    title: "Zig Offline Sync",
+    title: "Offline edits",
     status: "pending",
     score: 70,
-    tags: ["zig", "offline"],
+    tags: ["blood", "offline"],
     authorRef,
   });
 
@@ -413,7 +413,7 @@ test("Docs TS SDK: doc().set(), fresh collection() per query, include(), zdbRef(
   // .fulltext() on fresh collection
   const ftRes = await transport
     .collection<PostDoc>("/orgs/acme/posts")
-    .fulltext("title", "zig lsm")
+    .fulltext("title", "document storage")
     .list();
   assert.equal(ftRes.data.length, 1);
   assert.equal(ftRes.data[0].path, "/orgs/acme/posts/p1");
@@ -516,7 +516,7 @@ test("Docs Offline SDK: OfflineZdbClient init(), offline set(), getSync() pendin
     onConflict: (ctx: ConflictContext) => {
       conflictSeen = true;
       assert.equal(ctx.code, ErrorCode.CAS_CONFLICT);
-      assert.deepEqual(ctx.localValue, { title: "Ship ZDB docs", done: true });
+      assert.deepEqual(ctx.localValue, { title: "Ship Hemefox docs", done: true });
       return ctx.retryWith(ctx.localValue);
     },
   });
@@ -525,7 +525,7 @@ test("Docs Offline SDK: OfflineZdbClient init(), offline set(), getSync() pendin
 
   // Offline write via .collection("/tasks").doc("t3").set(...)
   await offlineRetry.collection("/tasks").doc("t3").set({
-    title: "Ship ZDB docs",
+    title: "Ship Hemefox docs",
     done: true,
   });
 
@@ -533,7 +533,7 @@ test("Docs Offline SDK: OfflineZdbClient init(), offline set(), getSync() pendin
   const syncBefore = offlineRetry.collection("/tasks").doc("t3").getSync();
   assert.equal(syncBefore.source, "cache");
   assert.equal(syncBefore.pendingWrites, true);
-  assert.deepEqual(syncBefore.data, { title: "Ship ZDB docs", done: true });
+  assert.deepEqual(syncBefore.data, { title: "Ship Hemefox docs", done: true });
 
   // Reconnect triggers outbox drain -> conflict -> ctx.retryWith(ctx.localValue) -> commit!
   await offlineRetry.reconnect();
@@ -542,7 +542,7 @@ test("Docs Offline SDK: OfflineZdbClient init(), offline set(), getSync() pendin
   const syncAfter = offlineRetry.collection("/tasks").doc("t3").getSync();
   assert.equal(syncAfter.pendingWrites, false);
   assert.deepEqual(transportRetry.records.get("/tasks/t3")?.payload, {
-    title: "Ship ZDB docs",
+    title: "Ship Hemefox docs",
     done: true,
   });
   await offlineRetry.close();
@@ -737,7 +737,7 @@ type RlsExprKind =
   | "binary";
 
 /**
- * Mirrors `core/security/rls_parser.zig` V1 strict recursive-descent grammar in pure TS/JS
+ * Mirrors `core/security/rls_parser.blood` V1 strict recursive-descent grammar in pure TS/JS
  * so malformed or unsupported expressions are rejected even without a compiled binary.
  */
 function validateRlsV1Expression(src: string): void {
@@ -1051,7 +1051,7 @@ async function waitForReady(port: number): Promise<void> {
     }
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error("zdb-server did not become ready in time");
+  throw new Error("hemefox did not become ready in time");
 }
 
 test("Docs RLS Validator: rejects invalid/malformed V1 RLS expressions", () => {
@@ -1086,7 +1086,7 @@ test("Docs RLS Validator: rejects invalid/malformed V1 RLS expressions", () => {
   }
 });
 
-test("Docs RLS Example: valid 4-section zdb.json schema + V1 compiler-valid RLS expressions", async () => {
+test("Docs RLS Example: valid 4-section hemefox.json schema + V1 compiler-valid RLS expressions", async () => {
   const cfg = JSON.parse(fs.readFileSync(RLS_EXAMPLE_PATH, "utf8")) as {
     boundaries: Array<{ pattern: string; partition_source: string; partition_is_literal: boolean }>;
     indexes: Array<{
@@ -1140,18 +1140,18 @@ test("Docs RLS Example: valid 4-section zdb.json schema + V1 compiler-valid RLS 
     );
   }
 
-  // Verify live zdb-server binary; NEVER silently skip in CI!
-  const serverBin = path.join(REPO_ROOT, "zig-out", "bin", "zdb-server");
+  // Verify live hemefox binary; NEVER silently skip in CI!
+  const serverBin = path.join(REPO_ROOT, "build", "bin", "hemefox");
   if (!fs.existsSync(serverBin)) {
     if (process.env.CI === "true") {
       assert.fail(
-        `zdb-server binary missing at ${serverBin} in CI — build it with 'zig build server' before running verify_docs.test.ts`,
+        `hemefox binary missing at ${serverBin} in CI — build it with 'scripts/build.sh server' before running verify_docs.test.ts`,
       );
     }
     return;
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-docs-rls-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hemefox-docs-rls-"));
   const port = 18400 + Math.floor(Math.random() * 800);
   const proc = spawn(serverBin, [
     "--mode=single-node",
@@ -1163,9 +1163,9 @@ test("Docs RLS Example: valid 4-section zdb.json schema + V1 compiler-valid RLS 
   try {
     await waitForReady(port);
     const base = `http://127.0.0.1:${port}`;
-    const cliPath = path.join(REPO_ROOT, "cli", "zdb.mjs");
+    const cliPath = path.join(REPO_ROOT, "cli", "hemefoxctl.mjs");
 
-    // End-to-end declarative apply via CLI: boundaries + binary /v1/rpc indexes + Zig RLS compiler + memberships
+    // End-to-end declarative apply via CLI: boundaries + binary /v1/rpc indexes + Hemefox policy compiler + memberships
     const applyRes = await execFileAsync(process.execPath, [
       cliPath,
       "apply",
@@ -1210,7 +1210,7 @@ test("Docs RLS Example: valid 4-section zdb.json schema + V1 compiler-valid RLS 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(pol),
       });
-      assert.equal(r.status, 200, `Zig RLS compiler rejected policy: ${await r.text()}`);
+      assert.equal(r.status, 200, `Hemefox policy compiler rejected policy: ${await r.text()}`);
     }
 
     const badRls = await fetch(`${base}/admin/rls`, {
@@ -1221,7 +1221,7 @@ test("Docs RLS Example: valid 4-section zdb.json schema + V1 compiler-valid RLS 
         can_get: "record[k] == auth.uid",
       }),
     });
-    assert.equal(badRls.status, 400, `Expected Zig RLS compiler to reject record[k], got ${badRls.status}`);
+    assert.equal(badRls.status, 400, `Expected Hemefox policy compiler to reject record[k], got ${badRls.status}`);
 
     for (const m of cfg.memberships) {
       const r = await fetch(`${base}/admin/memberships`, {

@@ -337,3 +337,5 @@ export class ZdbEmbeddedClient implements ZdbTransport {
 export * from "./types.ts";
 export * from "./wire.ts";
 export * from "./builder.ts";
+
+export { ZdbEmbeddedClient as HemefoxEmbeddedClient };

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency ESM build script for @zdb/sdk and sibling TypeScript packages (e.g. @zdb/react).
+ * Zero-dependency ESM build script for @hemefox/sdk and sibling TypeScript packages (e.g. @hemefox/react).
  *
  * Behavior:
  * - Cleans `dist/` in the target package directory (default: current working directory).
@@ -9,7 +9,7 @@
  *   emission fails — preventing broken or missing `.d.ts` publishes.
  * - Flattens nested `dist/<pkg>/src/` layouts caused by cross-package monorepo imports when
  *   `--rewrite-sdk-imports` is enabled, and rewrites relative `../../typescript/src/...`
- *   specifiers to `@zdb/sdk` / `@zdb/sdk/*` in BOTH emitted `.js` and `.d.ts` files.
+ *   specifiers to `@hemefox/sdk` / `@hemefox/sdk/*` in BOTH emitted `.js` and `.d.ts` files.
  * - Falls back to Node 22+'s built-in `module.stripTypeScriptTypes` to emit runnable ESM `.js`
  *   when `tsc` is unavailable (unless `--require-dts` is passed).
  */
@@ -43,12 +43,12 @@ if (!fs.existsSync(srcDir)) {
 }
 
 const SDK_SUBPATH_BY_FILE = new Map([
-  ["client", "@zdb/sdk"],
-  ["types", "@zdb/sdk/types"],
-  ["wire", "@zdb/sdk/wire"],
-  ["builder", "@zdb/sdk/builder"],
-  ["node_napi", "@zdb/sdk/node-napi"],
-  ["offline/index", "@zdb/sdk/offline"],
+  ["client", "@hemefox/sdk"],
+  ["types", "@hemefox/sdk/types"],
+  ["wire", "@hemefox/sdk/wire"],
+  ["builder", "@hemefox/sdk/builder"],
+  ["node_napi", "@hemefox/sdk/node-napi"],
+  ["offline/index", "@hemefox/sdk/offline"],
 ]);
 
 function mapSdkSpecifier(spec) {

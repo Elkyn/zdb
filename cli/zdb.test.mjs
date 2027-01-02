@@ -10,15 +10,15 @@ import { fileURLToPath } from "node:url";
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const CLI_PATH = path.join(__dirname, "zdb.mjs");
+const CLI_PATH = path.join(__dirname, "hemefoxctl.mjs");
 const REPO_ROOT = path.resolve(__dirname, "..");
 const RLS_EXAMPLE_PATH = path.join(REPO_ROOT, "docs", "snippets", "rls_example.json");
-const DEFAULT_DEV_SECRET = "zdb-local-dev-jwt-secret-change-in-prod-32b";
+const DEFAULT_DEV_SECRET = "hemefox-local-dev-jwt-secret-change-in-prod-32b";
 
 function runCli(args, envOverrides = {}) {
   const env = { ...process.env, ...envOverrides };
-  // Ensure ambient ZDB_JWT_* vars don't leak into default tests unless explicitly provided
-  for (const k of ["ZDB_JWT_ISSUER", "ZDB_JWT_AUDIENCE", "ZDB_JWT_HS256_SECRET", "ZDB_TOKEN", "ZDB_URL"]) {
+  // Ensure ambient HEMEFOX_JWT_* vars don't leak into default tests unless explicitly provided
+  for (const k of ["HEMEFOX_JWT_ISSUER", "HEMEFOX_JWT_AUDIENCE", "HEMEFOX_JWT_HS256_SECRET", "HEMEFOX_TOKEN", "HEMEFOX_URL"]) {
     if (!(k in envOverrides)) delete env[k];
   }
   return execFileAsync(process.execPath, [CLI_PATH, ...args], { env });
@@ -43,7 +43,9 @@ test("--help exits 0 and lists dev-token and plan", async () => {
   assert.equal(stderr, "");
   assert.match(stdout, /\bdev-token\b/);
   assert.match(stdout, /\bplan\b/);
-  assert.match(stdout, /'\/orgs\/\$orgId\/posts\/\$postId'/);
+  assert.match(stdout, /'\/orgs\/\$orgId\/posts'/);
+  assert.match(stdout, /hemefoxctl restore/);
+  assert.match(stdout, /--signing-key-file/);
 });
 
 test("unknown subcommand exits 1 with stderr message", async () => {
@@ -68,8 +70,8 @@ test("dev-token generates a valid default RFC 7519 HS256 JWT", async () => {
   assert.deepEqual(header, { alg: "HS256", typ: "JWT" });
   assert.equal(payload.sub, "alice");
   assert.equal(payload.role, "admin");
-  assert.equal(payload.iss, "https://auth.zdb.local/");
-  assert.equal(payload.aud, "zdb-api");
+  assert.equal(payload.iss, "https://auth.hemefox.local/");
+  assert.equal(payload.aud, "hemefox-api");
   assert.equal(payload.admin, undefined);
   assert.ok(payload.iat >= before && payload.iat <= after, "iat should be within current second");
   assert.equal(payload.exp - payload.iat, 3600);
@@ -881,4 +883,17 @@ test("query supports aggregations, hybrid RRF, geo, and collection-group modes",
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("dev-token picks up Hemefox issuer, audience and signing configuration", async () => {
+  const env = {
+    HEMEFOX_JWT_HS256_SECRET: "cli-unit-test-key-with-at-least-32-bytes",
+    HEMEFOX_JWT_ISSUER: "https://issuer.example",
+    HEMEFOX_JWT_AUDIENCE: "tasks",
+  };
+  const { stdout } = await runCli(["dev-token", "--role", "member"], env);
+  const { payload } = verifyHs256Jwt(stdout, env.HEMEFOX_JWT_HS256_SECRET);
+  assert.equal(payload.iss, env.HEMEFOX_JWT_ISSUER);
+  assert.equal(payload.aud, env.HEMEFOX_JWT_AUDIENCE);
+  assert.equal(payload.role, "member");
 });

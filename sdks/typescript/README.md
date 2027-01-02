@@ -1,6 +1,6 @@
 # Hemefox for TypeScript
 
-Use `HemefoxClient` to read and write records over WebSocket. `OfflineZdbClient` adds a cache and a queue of pending mutations. On Node.js, `ZdbEmbeddedClient` can open a local data directory in the same process.
+Use `HemefoxClient` to read and write records over WebSocket. `OfflineHemefoxClient` adds a cache and a queue of pending mutations. On Node.js, `HemefoxEmbeddedClient` can open a local data directory in the same process.
 
 ## Build from source
 
@@ -58,9 +58,9 @@ await stop();
 ## Resume offline work
 
 ```js
-import { OfflineZdbClient } from "./dist/offline/index.js";
+import { OfflineHemefoxClient } from "./dist/offline/index.js";
 
-const client = new OfflineZdbClient({
+const client = new OfflineHemefoxClient({
   url: process.env.HEMEFOX_URL ?? "ws://127.0.0.1:7654/ws",
   token: process.env.HEMEFOX_TOKEN,
   maxSyncPullPages: 100,
@@ -97,9 +97,9 @@ A custom `StorageBackend` must replace each key atomically, preserve acknowledge
 ## Open a local database
 
 ```js
-import { ZdbEmbeddedClient } from "./dist/node_napi.js";
+import { HemefoxEmbeddedClient } from "./dist/node_napi.js";
 
-const db = ZdbEmbeddedClient.open("./tasks-data");
+const db = HemefoxEmbeddedClient.open("./tasks-data");
 try {
   await db.at("/tasks/t1").set({ title: "Check the backup", done: false });
   console.log(db.getDirect("/tasks/t1"));

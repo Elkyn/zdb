@@ -6,3 +6,5 @@ export * from "./overlay.ts";
 export * from "./wasm_bridge.ts";
 export * from "./worker.ts";
 export * from "./sync.ts";
+
+export { OfflineZdbClient as OfflineHemefoxClient, type OfflineZdbClientOptions as OfflineHemefoxClientOptions } from "./sync.ts";

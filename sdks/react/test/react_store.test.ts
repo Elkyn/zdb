@@ -11,7 +11,7 @@ import { ZdbReactiveStore } from "../src/store.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
-const serverBin = path.join(repoRoot, "zig-out/bin/zdb-server");
+const serverBin = process.env.HEMEFOX_SERVER_BIN ?? path.join(repoRoot, "build/bin/hemefox");
 
 async function waitForReady(port: number): Promise<void> {
   for (let i = 0; i < 60; i++) {
@@ -21,7 +21,7 @@ async function waitForReady(port: number): Promise<void> {
     } catch {}
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error("zdb-server did not become ready");
+  throw new Error("Hemefox did not become ready");
 }
 
 test("ZdbReactiveStore: 0ms optimistic mutations + live multi-client WebSocket sync", async () => {
