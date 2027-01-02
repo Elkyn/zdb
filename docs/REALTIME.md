@@ -45,6 +45,8 @@ A durable write enters the change stream after its WAL sync completes. A failed 
 | Pending outbound payloads, `--ws-max-pending-bytes` | 1 MiB |
 | Idle timeout, `--ws-idle-timeout-sec` | 3,600 s |
 
+For `In` and `ArrayContainsAny`, every value must support an equality lookup before routing can use that filter. A mixed list can require checking another filter or every subscriber to the collection. That increases the number of candidates per write. Each candidate still has to pass the query and authorization checks.
+
 Only inbound traffic resets the idle timer. A client that only listens should send a WebSocket ping well before the timeout. Ping frames do not extend a token's lifetime or the authentication deadline.
 
 Each WebSocket uses a reader and a writer. The Blood runtime sets a thread budget that varies by host. For a budget of `C` carriers, the server reserves `max(1, min(64, floor(C/3)))` for requests and `min(48, floor(C/4))` for other work. A core reserves two more for each of its `max(1, min(32, floor(C/8)))` possible RPC peers. A gateway with `N` configured endpoints reserves `N + min(8, 3N)` readers, counting at least one endpoint. Half the remaining carriers, rounded down, can serve WebSockets, up to 128 and subject to configured quotas.

@@ -446,42 +446,62 @@ pub fn ChangeJournal.scan_from_bounded_after(
     )?
 }
 
+// A continuation is meaningful only in the first page's image. Keep a
+// private pin for implicit snapshots and borrow an explicit caller pin.
+priv linear struct JournalPages {
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    pin: Option<zdb_core.storage.mvcc.Snapshot>,
+    seq: u64,
+    revision: u64,
+    ordinal: u32 = 0u32,
+    more: bool = true,
+}
+
+priv fn JournalPages.open(
+    lsm: zdb_core.storage.lsm.LsmEngine, revision: u64, seq: Option<u64>,
+) -> JournalPages {
+    if seq is .Some(s) {
+        return JournalPages { lsm: lsm.share(), pin: .None, seq: s, revision }
+    }
+    let pin = lsm.open_snapshot()
+    JournalPages { lsm: lsm.share(), pin: .Some(pin), seq: pin.seq, revision }
+}
+
+priv fn JournalPages.close(move pages: JournalPages) needs { zdb_core.io.storage_io.StorageIo } {
+    let JournalPages { lsm, pin, .. } = move pages
+    if pin is .Some(snap) { lsm.release_snapshot(snap) }
+    lsm.close()
+}
+
+priv fn JournalPages.next(mut pages: JournalPages, pid: str, budget: ScanBudget)
+    -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.storage_io.StorageIo } fails { JournalError }
+{
+    if !pages.more { return Vec.new() }
+    let page = ChangeJournal.scan_from_bounded_cursor(
+        pages.lsm, pid, pages.revision, pages.ordinal, .Some(pages.seq), budget,
+    )?
+    if page.has_more && (page.next_revision < pages.revision ||
+       (page.next_revision == pages.revision && page.next_ordinal <= pages.ordinal)) {
+        fail JournalError.InvalidCursor
+    }
+    pages.revision = page.next_revision
+    pages.ordinal = page.next_ordinal
+    pages.more = page.has_more
+    move page.events
+}
+
 pub fn ChangeJournal.scan_from(
     lsm: zdb_core.storage.lsm.LsmEngine,
     partition_id: str,
     since_revision: u64,
     snapshot_seq: Option<u64>,
 ) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
-    // A continuation cursor is valid only in the first page's image.
-    if snapshot_seq is .None {
-        let snap = lsm.open_snapshot()
-        defer lsm.release_snapshot(snap)
-        return ChangeJournal.scan_from(lsm, partition_id, since_revision, .Some(snap.seq))?
-    }
+    let pages = JournalPages.open(lsm, since_revision, snapshot_seq)
+    defer pages.close()
     let all: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
-    let cur_rev = since_revision
-    let cur_ord = 0u32
-    let budget = ScanBudget.default_()
-    while true {
-        let page = ChangeJournal.scan_from_bounded_cursor(
-            lsm,
-            partition_id,
-            cur_rev,
-            cur_ord,
-            snapshot_seq,
-            budget,
-        )?
-        for ev in move page.events {
-            all.push(move ev)
-        }
-        if !page.has_more {
-            break
-        }
-        if page.next_revision == cur_rev && page.next_ordinal == cur_ord {
-            break
-        }
-        cur_rev = page.next_revision
-        cur_ord = page.next_ordinal
+    while pages.more {
+        let events = pages.next(partition_id, ScanBudget.default_())?
+        for ev in move events { all.push(move ev) }
     }
     all
 }
@@ -910,11 +930,22 @@ test "partition_change_journal_append_scan_retention_and_stream" {
         let r1 = ChangeJournal.scan_range(lsm, pid, 1u64, 1u64, .None)?
         assert r1.len() == 2u64
 
-        // Write GC floor = 2 and verify retention check rejects since_revision = 1
+        // Change retention between two pages of the same commit. The
+        // existing scan continues while a fresh scan sees the new floor.
+        let pages = JournalPages.open(lsm, 1u64, .None)
+        defer pages.close()
+        let first = pages.next(pid, b1)?
+        assert first.len() == 1u64 && first[0].ordinal == 0u32 && pages.more
+
         let gc_batch = zdb_core.storage.wal.WriteBatch.new()
         ChangeJournal.write_gc_floor_to_batch(mut gc_batch, pid, 2u64)
         let _ = lsm.apply_write_batch(gc_batch, true)?
         assert ChangeJournal.read_gc_floor(lsm, pid, .None)? == 2u64
+        let second = pages.next(pid, b1)?
+        assert second.len() == 1u64 && second[0].revision == 1u64 && second[0].ordinal == 1u32
+        let third = pages.next(pid, b1)?
+        assert third.len() == 1u64 && third[0].revision == 2u64 && !pages.more
+        assert (try { ChangeJournal.scan_from(lsm, pid, 1u64, .None)? }) is .Err(.JournalRetentionExpired)
 
         let expired: Result<u64, JournalError> = try {
             .Ok(ChangeJournal.check_retention(lsm, pid, 1u64, .None)?)
