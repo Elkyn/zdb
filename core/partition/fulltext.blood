@@ -728,7 +728,9 @@ priv fn validate_search_scope(
         let .Some(d) = mgr.get_index(iid) else { fail FulltextError.IndexNotFound }
         if d.state != .Ready { fail FulltextError.IndexNotFound }
         if d.kind != .Fulltext { fail FulltextError.NotFulltextIndex }
-        if st.per_index.contains(iid) && !st.definitions.contains(d) { fail FulltextError.IndexNotFound }
+        if !st.initialized || !st.definitions.contains(d) { fail FulltextError.IndexNotFound }
+    } else if !st.initialized && st.indexed_revision > 0u64 {
+        fail FulltextError.IndexNotFound
     }
 }
 
@@ -740,9 +742,6 @@ pub fn FulltextSearchHandle.search(
     limit: u64,
 ) -> Vec<zdb_core.model.path.Path> fails { FulltextError } {
     let terms = tokenize_query_unique(query_text)?
-    if terms.len() == 0u64 {
-        return Vec.new()
-    }
     h.admission.yield_to_writers()
     let hits = std.sync.Shared.with_mutex(h.inner) { mut st =>
         validate_search_scope(st, h.index_mgr, index_id_opt)?
@@ -1031,18 +1030,34 @@ pub fn FulltextBuild.apply(
     apply_doc_to_state(mut build.image, build.defs.view_of(), path, value, 0u64)
 }
 
-/// The caller owns the partition write gate through the final journal page.
-/// A preexisting index may lag. Do not advance its shared revision here.
-pub fn FulltextIndex.install_build(ft: FulltextIndex, move build: FulltextBuild, revision: u64) {
+// One revision covers all scopes. Only a pristine image may adopt a
+// first build without catching up existing or invalidated siblings.
+priv fn ready_for_install(st: FulltextState, revision: u64, omitted_global: bool) -> bool {
+    if st.initialized { return st.indexed_revision == revision }
+    st.indexed_revision == 0u64 && st.definitions.is_empty() && !omitted_global
+}
+
+/// Caller holds the partition write gate from the last journal page.
+/// Align siblings against that snapshot, then recheck under the image lock.
+pub fn FulltextIndex.install_build(
+    ft: FulltextIndex, move build: FulltextBuild, revision: u64, snapshot_seq: Option<u64>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
     let FulltextBuild { image, defs } = move build
     let id = defs[0].id
+    let aligned = std.sync.Shared.with_mutex(ft.inner) { st =>
+        ready_for_install(st, revision, image.omit_global)
+    }
+    if !aligned {
+        let _ = ft.catch_up_to_revision(revision, snapshot_seq)?
+    }
     std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
         ft.admission.lock_exclusive()
         defer ft.admission.unlock_exclusive()
         std.sync.Shared.with_mutex(ft.inner) { mut st =>
+            if !ready_for_install(st, revision, image.omit_global) { fail FulltextError.IndexNotFound }
             let pin = match ft.index_mgr.pin_build(defs[0]) {
                 .Some(pin) => move pin,
-                .None => return,
+                .None => fail FulltextError.IndexNotFound,
             }
             defer pin.close()
             let _ = st.per_index.remove(id)
@@ -1145,7 +1160,8 @@ priv fn rebuild_locked(
         }
         defer pin.close()
         if st.indexed_revision > current_revision {
-            if !st.initialized || st.checked_catalog != .Some(generation) {
+            // A repair must actually replace the image it checked.
+            if !reuse_at_revision || !st.initialized || st.checked_catalog != .Some(generation) {
                 fail FulltextError.IndexNotFound
             }
             return
@@ -1402,6 +1418,7 @@ priv fn prepare_revision(
         if revision <= st.indexed_revision || revision > st.indexed_revision.saturating_add(1u64) { return false }
         if !st.definitions.matches(defs) {
             st.initialized = false
+            st.checked_catalog = .None
             return false
         }
     } else {
@@ -1492,9 +1509,6 @@ pub fn FulltextIndex.search_bm25(
     include_saturated: bool = false,
 ) -> Vec<Bm25Hit> fails { FulltextError } {
     let terms = tokenize_query_unique(query_text)?
-    if terms.len() == 0u64 {
-        return Vec.new()
-    }
 
     ft.admission.yield_to_writers()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
@@ -1683,7 +1697,10 @@ test "partition_fulltext_update_delete_and_drop_index" {
         assert FulltextIndex.search(ft, .Some(2u32), "bananas", .AllTerms, 10u64)?.len() == 0u64
 
         FulltextIndex.on_drop_index(ft, 2u32)
-        assert FulltextIndex.search(ft, .Some(2u32), "bananas", .AllTerms, 10u64)?.len() == 0u64
+        assert (try { ft.search(.Some(2u32), "bananas", .AllTerms, 10u64)? }) is .Err(.IndexNotFound)
+        let handle = ft.search_handle()
+        defer handle.close()
+        assert (try { handle.search(.Some(2u32), "", .AllTerms, 10u64)? }) is .Err(.IndexNotFound)
     }
 }
 
@@ -2134,10 +2151,18 @@ test "Fulltext keeps per-index definitions through first commit, sibling build a
                     sibling.fields[0].name = "later"
                     im.upsert_index(sibling)?
                 }
-                idx.install_build(move build, 1u64)
+                let installed: Result<(), FulltextError> = try { idx.install_build(move build, 1u64, .None)? }
+                if mode == 4u64 { assert installed is .Err(.IndexNotFound) }
+                else { assert installed is .Ok(()) }
                 assert im.set_index_state(2u32, .Ready)
+                if mode == 4u64 {
+                    assert (try { idx.search(.Some(2u32), "note", .AllTerms, 4u64)? }) is .Err(.IndexNotFound)
+                }
                 if mode != 1u64 {
                     let _ = idx.catch_up_to_revision(1u64, .None)?
+                    if mode == 4u64 {
+                        assert idx.search(.Some(2u32), "note", .AllTerms, 4u64)?.is_empty()
+                    }
                     assert idx.search_bm25(.Some(1u32), "note", .AllTerms, default_bm25_k1, default_bm25_b, 4u64, .Some(1u64))?.len() == 1u64
                     if mode == 4u64 {
                         assert idx.search_bm25(.Some(2u32), "note", .AllTerms, default_bm25_k1, default_bm25_b, 4u64, .Some(1u64))?.is_empty()

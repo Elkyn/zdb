@@ -115,7 +115,16 @@ pub fn IndexManager.validate_def(
     def: zdb_core.model.schema.IndexDef,
 ) fails { IndexManagerError } {
     if def.id == 0u32 || def.name.len() == 0u64 { fail IndexManagerError.InvalidIndexDef }
-    validate_layout(def)?
+    validate_layout(def, true)?
+}
+
+/// Recovery and lifecycle changes must accept every layout already
+/// committed by the storage and Raft formats. Never admit a create here.
+pub fn IndexManager.validate_stored_def(
+    def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
+    if def.id == 0u32 || def.name.len() == 0u64 { fail IndexManagerError.InvalidIndexDef }
+    validate_layout(def, false)?
 }
 
 /// An auto-numbered create may omit the name and ID. Validate its
@@ -126,10 +135,10 @@ pub fn IndexManager.validate_create(
     if def.state == .Dropping || (def.id != 0u32 && def.name.len() == 0u64) {
         fail IndexManagerError.InvalidIndexDef
     }
-    validate_layout(def)?
+    validate_layout(def, true)?
 }
 
-priv fn validate_layout(def: zdb_core.model.schema.IndexDef) fails { IndexManagerError } {
+priv fn validate_layout(def: zdb_core.model.schema.IndexDef, creating: bool) fails { IndexManagerError } {
     if def.collection_pattern.len() == 0u64 { fail IndexManagerError.InvalidIndexDef }
     if def.collection_group {
         if def.kind == .Vector || def.kind == .Fulltext {
@@ -182,8 +191,11 @@ priv fn validate_layout(def: zdb_core.model.schema.IndexDef) fails { IndexManage
             }
         }
         .Geo => {
-            if flen == 0u64 || flen > 9u64 || def.fields[flen - 1u64].direction != .Asc ||
-               def.geo_min_level < 1u8 || def.geo_max_level > 30u8 || def.geo_min_level > def.geo_max_level {
+            if flen == 0u64 || flen > max_composite_fields || def.geo_min_level > def.geo_max_level {
+                fail IndexManagerError.InvalidIndexDef
+            }
+            if creating && (flen > 9u64 || def.fields[flen - 1u64].direction != .Asc ||
+               def.geo_min_level < 1u8 || def.geo_max_level > 30u8) {
                 fail IndexManagerError.InvalidIndexDef
             }
         }
@@ -195,6 +207,19 @@ pub fn IndexManager.add_index(
     def: zdb_core.model.schema.IndexDef,
 ) fails { IndexManagerError } {
     IndexManager.validate_def(def)?
+    insert_definition(im, def)?
+}
+
+pub fn IndexManager.install_stored_index(
+    im: IndexManager, def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
+    IndexManager.validate_stored_def(def)?
+    insert_definition(im, def)?
+}
+
+priv fn insert_definition(
+    im: IndexManager, def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
     im.catalog.lock_exclusive()
     defer im.catalog.unlock_exclusive()
     std.sync.Shared.with_mutex(im.inner) { mut st =>
@@ -217,6 +242,12 @@ pub fn IndexManager.upsert_index(
     def: zdb_core.model.schema.IndexDef,
 ) fails { IndexManagerError } {
     IndexManager.validate_def(def)?
+    replace_definition(im, def)?
+}
+
+priv fn replace_definition(
+    im: IndexManager, def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
     im.catalog.lock_exclusive()
     defer im.catalog.unlock_exclusive()
     std.sync.Shared.with_mutex(im.inner) { mut st =>
@@ -353,6 +384,10 @@ pub struct SearchDefinitions {
 
 pub fn SearchDefinitions.new() -> SearchDefinitions {
     SearchDefinitions {}
+}
+
+pub fn SearchDefinitions.is_empty(image: SearchDefinitions) -> bool {
+    image.defs.is_empty()
 }
 
 pub fn SearchDefinitions.contains(image: SearchDefinitions, def: zdb_core.model.schema.IndexDef) -> bool {
@@ -866,7 +901,7 @@ pub fn IndexManager.decode_index_def(data: [u8]) -> zdb_core.model.schema.IndexD
         geo_max_level: g_max,
         collection_group: coll_group,
     }
-    IndexManager.validate_def(def)?
+    IndexManager.validate_stored_def(def)?
     def
 }
 
@@ -875,7 +910,7 @@ pub fn IndexManager.stage_index_def(
     partition_id: str,
     def: zdb_core.model.schema.IndexDef,
 ) fails { IndexManagerError } {
-    IndexManager.validate_def(def)?
+    IndexManager.validate_stored_def(def)?
     let key = index_def_meta_key(partition_id, def.id)
     let val = IndexManager.encode_index_def(def)
     batch.put_owned(move key, move val)
@@ -1046,7 +1081,8 @@ pub fn IndexManager.load_persisted_indexes(
 
     let count = loaded.len()
     for d in move loaded {
-        IndexManager.upsert_index(im, d)?
+        // decode_index_def already validated the stored layout.
+        replace_definition(im, d)?
     }
     IndexManager.load_index_states(im, lsm, partition_id, snapshot_seq)?
     count
@@ -1855,6 +1891,27 @@ test "partition_index_manager_persistence_and_state" {
         defer im2.close()
         let count = IndexManager.load_persisted_indexes(im2, lsm, "p0", .None)?
         assert count == 1u64
+        let geo = make_scalar_def(42u32, "sites", "/sites", "location", .Desc)
+        geo.kind = .Geo
+        assert (try { im2.add_index(geo)? }) is .Err(.InvalidIndexDef)
+        let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+        let old = IndexManager.encode_index_def(geo)
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        batch.put_owned(index_def_meta_key(catalog, geo.id), move old)
+        let _ = lsm.apply_write_batch(batch, true)?
+        let restored = IndexManager.new()
+        defer restored.close()
+        assert restored.load_persisted_indexes(lsm, catalog, .None)? == 1u64
+        assert restored.get_index(geo.id) == .Some(geo.clone())
+        let drop = zdb_core.storage.wal.WriteBatch.new()
+        IndexManager.stage_drop(lsm, mut drop, geo)?
+        let _ = lsm.apply_write_batch(drop, true)?
+        let reopened = IndexManager.new()
+        defer reopened.close()
+        assert reopened.load_persisted_indexes(lsm, catalog, .None)? == 1u64
+        geo.state = .Dropping
+        assert reopened.get_index(geo.id) == .Some(geo.clone())
+        assert IndexManager.is_retired(lsm, geo.id)?
         match IndexManager.get_index(im2, 5u32) {
             .Some(loaded) => {
                 assert loaded.name == "items_k"
@@ -2047,6 +2104,13 @@ test "catalog, automatic ID and explicit index creation share field and geo boun
             for _ in 1u64..17u64 { bad.fields.push(d.fields[0].clone()) }
         }
         assert (try { IndexManager.validate_def(bad)? }) is .Err(.InvalidIndexDef)
+        if mode == 3u64 || mode == 5u64 {
+            assert (try { IndexManager.validate_stored_def(bad)? }) is .Err(.InvalidIndexDef)
+        } else {
+            IndexManager.validate_stored_def(bad)?
+            let bytes = IndexManager.encode_index_def(bad)
+            assert IndexManager.decode_index_def(bytes.view_of())? == bad
+        }
         bad.id = 0u32
         bad.name = ""
         assert (try { IndexManager.validate_create(bad)? }) is .Err(.InvalidIndexDef)

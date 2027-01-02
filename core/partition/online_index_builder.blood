@@ -346,7 +346,11 @@ priv fn start_partition(
     let def = zdb_core.partition.index_manager.clone_index_def(def_in)
     def.state = .Building
     try {
-        zdb_core.partition.index_manager.IndexManager.validate_def(def)?
+        if install {
+            zdb_core.partition.index_manager.IndexManager.validate_def(def)?
+        } else {
+            zdb_core.partition.index_manager.IndexManager.validate_stored_def(def)?
+        }
     } catch {
         _ => fail OnlineBuildError.InvalidIndexDef
     }
@@ -908,22 +912,29 @@ priv fn restart_search(
 priv fn complete_job(
     b: OnlineIndexBuilder, p: JobProgress, move image: SearchImage, revision: u64,
 ) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
-    let batch = zdb_core.storage.wal.WriteBatch.new()
-    stage_delete_checkpoint(mut batch, p.partition_id, p.index_id)
-    try { let _ = b.pe.lsm.apply_write_batch(batch, true)? } catch { _ => fail OnlineBuildError.StorageFailure }
     match move image {
         .Terms(t) => {
             let ft = b.pe.fulltext_for(p.partition_id)
-            ft.install_build(move t, revision)
-            ft.close()
+            defer ft.close()
+            let snap = b.pe.lsm.open_snapshot()
+            defer b.pe.lsm.release_snapshot(snap)
+            try { ft.install_build(move t, revision, .Some(snap.seq))? }
+            catch { _ => fail OnlineBuildError.StorageFailure }
         },
         .Vectors(v) => {
             let vi = b.pe.vector_for(p.partition_id)
-            vi.install_build(move v, revision)
-            vi.close()
+            defer vi.close()
+            let snap = b.pe.lsm.open_snapshot()
+            defer b.pe.lsm.release_snapshot(snap)
+            try { vi.install_build(move v, revision, .Some(snap.seq))? }
+            catch { _ => fail OnlineBuildError.StorageFailure }
         },
         .Empty => {},
     }
+    // Leave the checkpoint intact until all siblings and the build agree.
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    stage_delete_checkpoint(mut batch, p.partition_id, p.index_id)
+    try { let _ = b.pe.lsm.apply_write_batch(batch, true)? } catch { _ => fail OnlineBuildError.StorageFailure }
     std.sync.Shared.with_mutex(b.inner) { mut st =>
         if job_position(st, p.partition_id, p.index_id) is .Some(i) {
             st.jobs[i].phase = .Ready
@@ -1967,7 +1978,7 @@ priv fn search_value(title: str, x: f64) -> zdb_core.model.value.Value fails { z
 
 test "online search images page records and changes, restart from a fresh snapshot and publish once" {
     for vector in [false, true] {
-        for mode in 0..3u64 {
+        for mode in 0..5u64 {
             let sim = zdb_core.io.sim_io.SimStorageIo.new(901u64, zdb_core.io.sim_io.StorageFaultConfig {})
             defer sim.close()
             let clk = zdb_core.io.clock.SimClock.new(1000i64)
@@ -2009,11 +2020,32 @@ test "online search images page records and changes, restart from a fresh snapsh
                 defer ft.close()
                 let vi = pe.vector_for("items")
                 defer vi.close()
+                let older = lsm.open_snapshot()
+                let sibling = def.clone()
+                sibling.id = 80u32
+                sibling.name = "sibling"
+                sibling.state = .Ready
+                if mode >= 3u64 {
+                    pe.index_mgr.add_index(sibling)?
+                    if vector { let _ = vi.catch_up_to_revision(7u64, .Some(older.seq))? }
+                    else { let _ = ft.catch_up_to_revision(7u64, .Some(older.seq))? }
+                    pe.set_defer_fulltext_catchup(true)
+                    pe.set_defer_vector_catchup(true)
+                }
                 let first = OnlineIndexBuilder.new(pe, cfg)
                 defer first.close()
                 first.start_build("items", def)?
                 assert first.step()? is .Progressed
                 assert first.job_progress(def.id).get()?.scanned_records == 2u64
+                if mode == 4u64 {
+                    // Leave invalidated scopes in memory as after an interrupted
+                    // rebuild. The online job must not relabel their old data.
+                    let extra = sibling.clone()
+                    extra.id = 79u32
+                    extra.name = "additional"
+                    pe.index_mgr.add_index(extra)?
+                    if vector { vi.on_commit([], 8u64) } else { ft.on_commit([], 8u64) }
+                }
                 let target = zdb_core.model.path.Path.parse("/items/i0")?
                 let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
                     client_id: "edit", mutation_id: "changed", op: .Set,
@@ -2037,7 +2069,7 @@ test "online search images page records and changes, restart from a fresh snapsh
                     assert vi.stats(def.id) is .None
                     assert (try { vi.search(def.id, q, 1u64, .None)? }) is .Err(.IndexNotFound)
                 } else {
-                    assert !ft.has_live_definition()
+                    assert ft.has_live_definition() == (mode >= 3u64)
                     assert (try { ft.search(.Some(def.id), "changed", .AllTerms, 10u64)? }) is .Err(.IndexNotFound)
                 }
 
@@ -2067,13 +2099,38 @@ test "online search images page records and changes, restart from a fresh snapsh
                 }
                 assert done && worker.ready_for_publication(def.id)?
                 assert pe.index_mgr.get_index(def.id).get()?.state == .Building
+                if mode >= 3u64 {
+                    assert worker.publish_local_if_complete(def.id)?
+                    // The newly built scope includes the edit at revision 8.
+                    // No revision-7 reader may access that data.
+                    if vector {
+                        let _ = vi.catch_up_to_revision(7u64, .Some(older.seq))?
+                        assert (try { vi.search(def.id, q, 1u64, .None, .Some(7u64))? }) is .Err(.IndexNotFound)
+                        let _ = vi.catch_up_to_revision(10u64, .None)?
+                        for id in [sibling.id, def.id] {
+                            let visible = vi.search(id, q, 8u64, .Some(32u64), .Some(10u64))?
+                            assert visible.len() == 7u64 && visible[0].path == target
+                        }
+                    } else {
+                        let _ = ft.catch_up_to_revision(7u64, .Some(older.seq))?
+                        assert (try { ft.search_bm25(.Some(def.id), "changed", .AllTerms, 1.2, 0.75, 8u64, .Some(7u64))? }) is .Err(.IndexNotFound)
+                        let _ = ft.catch_up_to_revision(10u64, .None)?
+                        for id in [sibling.id, def.id] {
+                            let visible = ft.search_bm25(.Some(id), "changed", .AllTerms, 1.2, 0.75, 8u64, .Some(10u64))?
+                            assert visible.len() == 1u64 && visible[0].path == target
+                        }
+                    }
+                    pe.set_defer_fulltext_catchup(false)
+                    pe.set_defer_vector_catchup(false)
+                }
+                lsm.release_snapshot(older)
                 // After local completion, a mutation must reach this image
                 // even if catalog publication is delayed by other partitions.
                 let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
                     client_id: "edit", mutation_id: "last", op: .Set,
                     path: zdb_core.model.path.Path.parse("/items/i8")?, payload: search_value("late entry", 8.0)?,
                 }, .None)?
-                assert worker.publish_local_if_complete(def.id)?
+                if mode < 3u64 { assert worker.publish_local_if_complete(def.id)? }
                 if vector {
                     assert vi.indexed_revision() == 11u64
                     assert vi.stats(def.id).get()?.active_nodes == 8u64

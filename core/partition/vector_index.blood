@@ -1079,18 +1079,34 @@ pub fn VectorBuild.apply(
     apply_vec_doc_to_state(mut build.image, build.defs.view_of(), path, value)
 }
 
-/// The caller owns the partition write gate through the final journal page.
-/// A preexisting index may lag. Do not advance its shared revision here.
-pub fn VectorIndex.install_build(vi: VectorIndex, move build: VectorBuild, revision: u64) {
+// One revision covers all scopes. Only a pristine image may adopt a
+// first build without catching up existing or invalidated siblings.
+priv fn ready_for_install(st: VectorState, revision: u64) -> bool {
+    if st.initialized { return st.indexed_revision == revision }
+    st.indexed_revision == 0u64 && st.definitions.is_empty()
+}
+
+/// Caller holds the partition write gate from the last journal page.
+/// Align siblings against that snapshot, then recheck under the image lock.
+pub fn VectorIndex.install_build(
+    vi: VectorIndex, move build: VectorBuild, revision: u64, snapshot_seq: Option<u64>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
     let VectorBuild { image, defs } = move build
     let id = defs[0].id
+    let aligned = std.sync.Shared.with_mutex(vi.inner) { st =>
+        ready_for_install(st, revision)
+    }
+    if !aligned {
+        let _ = vi.catch_up_to_revision(revision, snapshot_seq)?
+    }
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
         vi.admission.lock_exclusive()
         defer vi.admission.unlock_exclusive()
         std.sync.Shared.with_mutex(vi.inner) { mut st =>
+            if !ready_for_install(st, revision) { fail VectorError.IndexNotFound }
             let pin = match vi.index_mgr.pin_build(defs[0]) {
                 .Some(pin) => move pin,
-                .None => return,
+                .None => fail VectorError.IndexNotFound,
             }
             defer pin.close()
             let _ = st.graphs.remove(id)
@@ -1193,7 +1209,8 @@ priv fn rebuild_locked(
         }
         defer pin.close()
         if st.indexed_revision > current_revision {
-            if !st.initialized || st.checked_catalog != .Some(generation) {
+            // A repair must actually replace the image it checked.
+            if !reuse_at_revision || !st.initialized || st.checked_catalog != .Some(generation) {
                 fail VectorError.IndexNotFound
             }
             return
@@ -1415,6 +1432,7 @@ priv fn prepare_revision(
         if revision <= st.indexed_revision || revision > st.indexed_revision.saturating_add(1u64) { return false }
         if !st.definitions.matches(defs) {
             st.initialized = false
+            st.checked_catalog = .None
             return false
         }
     } else {
@@ -1553,13 +1571,18 @@ pub fn VectorIndex.search_window(
                 fail VectorError.IndexNotFound
             }
         }
+        // A missing graph is a verified empty result only if the
+        // installed definition covers this index, even for direct calls.
+        if !st.initialized || !st.definitions.contains(def) {
+            let _ = prepare_vector(def.vector_metric, def.vector_dims, query)?
+            fail VectorError.IndexNotFound
+        }
         let slot = try { st.graphs.index_of(index_id)? } catch {
             std.NotFound => {
                 let _ = prepare_vector(def.vector_metric, def.vector_dims, query)?
                 return SearchWindow { hits: Vec.new(), exact: true }
             }
         }
-        if !st.definitions.contains(def) { fail VectorError.IndexNotFound }
         let outcome: Result<Vec<VectorHit>, VectorError> = .Err(.IndexNotFound)
         let exact = false
         st.graphs.with_value_mut(slot) { mut graph =>
@@ -2107,10 +2130,18 @@ test "Vector keeps per-index definitions through first commit, sibling build and
                     sibling.fields[0].name = "later"
                     im.upsert_index(sibling)?
                 }
-                idx.install_build(move build, 1u64)
+                let installed: Result<(), VectorError> = try { idx.install_build(move build, 1u64, .None)? }
+                if mode == 4u64 { assert installed is .Err(.IndexNotFound) }
+                else { assert installed is .Ok(()) }
                 assert im.set_index_state(2u32, .Ready)
+                if mode == 4u64 {
+                    assert (try { idx.search(2u32, [1.0f32, 0.0f32], 4u64, .None)? }) is .Err(.IndexNotFound)
+                }
                 if mode != 1u64 {
                     let _ = idx.catch_up_to_revision(1u64, .None)?
+                    if mode == 4u64 {
+                        assert idx.search(2u32, [1.0f32, 0.0f32], 4u64, .None)?.is_empty()
+                    }
                     assert idx.search(1u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.len() == 1u64
                     if mode == 4u64 {
                         assert idx.search(2u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.is_empty()
