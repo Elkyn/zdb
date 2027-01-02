@@ -137,11 +137,16 @@ Each process first runs 128 queries at revision 128, then the two queries that n
 
 ### Recorded results
 
-The [recorded trials](../bench/results/index-catchup.json) used commit `9e3ae47`, Blood 0.0.28, an Apple M5 Max with 48 GiB of RAM and an internal APFS SSD on Darwin 25.4.0 arm64. All 1,044 file barriers used `F_FULLFSYNC` without a fallback or failure.
+The [recorded trials](../bench/results/index-catchup.json) used commit `df59b2e`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 2,088 file barriers used `F_FULLFSYNC` without a fallback or failure.
 
-| Index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |
+| Direct index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|
-| Full-text | 14.70 | 1.08 | 2.48 | 0.96 | 405.62 | 24.01 |
-| Vector | 140.98 | 41.60 | 1046.53 | 28.86 | 1525.29 | 18.33 |
+| Full-text | 16.52 | 1.27 | 3.29 | 0.83 | 403.71 | 24.80 |
+| Vector | 141.95 | 44.67 | 1159.17 | 28.74 | 1588.46 | 18.94 |
 
-The smallest samples during catch-up contained 6,548 full-text searches and 249 vector searches. The vector reader does fewer searches during catch-up because insertions hold the graph lock while adding each batch.
+The smallest samples during catch-up contained 6,587 full-text searches and 242 vector searches.
+
+| Authenticated query | p99 before µs | Shorter during ms | Longer during ms | Longest during ms | p99 after µs |
+|---|---:|---:|---:|---:|---:|
+| Full-text | 58.05 | 17.07 | 17.07 | 17.78 | 103.94 |
+| Vector | 41.86 | 137.65 | 137.65 | 140.48 | 136.70 |
