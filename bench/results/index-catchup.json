@@ -1,27 +1,27 @@
 {
-  "started": "2027-01-02T07:57:45.751Z",
+  "started": "2027-01-02T08:17:27.118Z",
   "source": {
-    "commit": "7e7d5ae6cf275262c9a5e07d464a11d0e40f63d0",
+    "commit": "20de5fd20d334bd77e2086be1483d7277a2b73af",
     "dirty": false,
-    "inputs_sha256": "5078bd3641b4ecac9ea24f26f1d0e667faa75ba5f60d90f1997882d7f310c73e"
+    "inputs_sha256": "b9473cae53bcb02223ed26ba76515359a33f9b0abe60c4a21a58d68a55e4bc60"
   },
-  "binary_sha256": "6e96f5c12ad137619c366446985a47225b2e1d025001aab106acdb94723a1cb5",
+  "binary_sha256": "06ed1a153def2eb88323e80afaa0259e75d51ba568a0cb88f3ad23002cab50ae",
   "build": {
     "format": 2,
     "source": {
-      "commit": "7e7d5ae6cf275262c9a5e07d464a11d0e40f63d0",
+      "commit": "20de5fd20d334bd77e2086be1483d7277a2b73af",
       "dirty": false,
-      "inputs_sha256": "5078bd3641b4ecac9ea24f26f1d0e667faa75ba5f60d90f1997882d7f310c73e"
+      "inputs_sha256": "b9473cae53bcb02223ed26ba76515359a33f9b0abe60c4a21a58d68a55e4bc60"
     },
-    "tree": "a2d98dc4b119a6200991c728cc6c3d2c320b03a3",
-    "archive_sha256": "7e3db97c3cfd839c7042074446d63a14dfc924064b62df5379695d5c846a7b90",
+    "tree": "2cafab39d043f6d14a69da23e885e2bc3c1622c8",
+    "archive_sha256": "94e1f085b44c971cfa6e41d03b0ad5e04526ab8678a10142ae89fb7ff37fea3a",
     "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
     "platform": "darwin",
     "arch": "arm64",
     "command": "bash scripts/build.sh tools",
     "blood_cpu": null,
-    "started": "2027-01-02T07:57:18.430Z",
-    "completed": "2027-01-02T07:57:28.230Z",
+    "started": "2027-01-02T08:16:59.419Z",
+    "completed": "2027-01-02T08:17:09.775Z",
     "log": [
       "Building for Darwin arm64, CPU default, CRC provider arm_crc",
       "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
@@ -32,15 +32,15 @@
       "CRC-32C, WAL and SST format verification passed"
     ],
     "binaries": {
-      "hemefox": "40b0a8f22a1d925ef59000f8ccd378f585fc17665d1bdbb867c4c57217b062a1",
-      "hemefox-bench": "6e96f5c12ad137619c366446985a47225b2e1d025001aab106acdb94723a1cb5"
+      "hemefox": "8301f4689539fcbbce3ca403871136b43affcd1e6e8c512554d04c2cded8aa59",
+      "hemefox-bench": "06ed1a153def2eb88323e80afaa0259e75d51ba568a0cb88f3ad23002cab50ae"
     },
     "checks": {
       "hemefox": {
         "args": [
           "--verify-crc"
         ],
-        "sha256": "40b0a8f22a1d925ef59000f8ccd378f585fc17665d1bdbb867c4c57217b062a1",
+        "sha256": "8301f4689539fcbbce3ca403871136b43affcd1e6e8c512554d04c2cded8aa59",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -49,7 +49,7 @@
         "args": [
           "--verify-crc"
         ],
-        "sha256": "6e96f5c12ad137619c366446985a47225b2e1d025001aab106acdb94723a1cb5",
+        "sha256": "06ed1a153def2eb88323e80afaa0259e75d51ba568a0cb88f3ad23002cab50ae",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -57,7 +57,7 @@
     }
   },
   "storage": {
-    "observed_at": "2027-01-02T07:57:45.797Z",
+    "observed_at": "2027-01-02T08:17:27.164Z",
     "filesystem": "APFS",
     "medium": "SSD",
     "location": "Internal",
@@ -72,40 +72,40 @@
   "summary": [
     {
       "kind": "fulltext",
-      "median_catchup_ns": 16937895.5,
+      "median_catchup_ns": 17210187,
       "median_p99_ns": {
-        "before": 1332,
-        "during": 1292,
-        "after": 896
+        "before": 1272,
+        "during": 1188,
+        "after": 834
       },
-      "longest_overlapping_search_ns": 626041,
-      "min_overlapping_samples": 15094,
-      "median_peak_rss_bytes": 28278784,
+      "longest_overlapping_search_ns": 649291,
+      "min_overlapping_samples": 15542,
+      "median_peak_rss_bytes": 28672000,
       "executor": {
-        "median_before_p99_ns": 47488,
-        "median_shorter_ns": 17436271,
-        "median_longer_ns": 17436375.5,
-        "longest_ns": 18130833,
-        "median_after_p99_ns": 96000
+        "median_before_p99_ns": 41728,
+        "median_shorter_ns": 18399041.5,
+        "median_longer_ns": 18400271,
+        "longest_ns": 19316500,
+        "median_after_p99_ns": 83712
       }
     },
     {
       "kind": "vector",
-      "median_catchup_ns": 133748625,
+      "median_catchup_ns": 134193958.5,
       "median_p99_ns": {
-        "before": 49920,
-        "during": 31872,
-        "after": 28736
+        "before": 49024,
+        "during": 32000,
+        "after": 28992
       },
-      "longest_overlapping_search_ns": 213833,
-      "min_overlapping_samples": 6137,
-      "median_peak_rss_bytes": 20889600,
+      "longest_overlapping_search_ns": 344334,
+      "min_overlapping_samples": 6126,
+      "median_peak_rss_bytes": 21061632,
       "executor": {
-        "median_before_p99_ns": 42240,
-        "median_shorter_ns": 139760812,
-        "median_longer_ns": 139760916.5,
-        "longest_ns": 141402958,
-        "median_after_p99_ns": 142336
+        "median_before_p99_ns": 41984,
+        "median_shorter_ns": 137656854.5,
+        "median_longer_ns": 137662250,
+        "longest_ns": 142385625,
+        "median_after_p99_ns": 140800
       }
     }
   ],
@@ -123,31 +123,31 @@
       "events": 4096,
       "events_per_revision": 8,
       "final_revision": 640,
-      "catchup_ns": 12012292,
+      "catchup_ns": 10033083,
       "before": {
         "samples": 512,
-        "p50_ns": 710,
-        "p95_ns": 874,
-        "p99_ns": 874,
-        "max_ns": 66625
+        "p50_ns": 542,
+        "p95_ns": 666,
+        "p99_ns": 710,
+        "max_ns": 68291
       },
       "during": {
-        "samples": 16861,
-        "p50_ns": 666,
-        "p95_ns": 710,
-        "p99_ns": 874,
-        "max_ns": 357375
+        "samples": 16759,
+        "p50_ns": 542,
+        "p95_ns": 586,
+        "p99_ns": 666,
+        "max_ns": 331584
       },
       "after": {
         "samples": 512,
-        "p50_ns": 626,
-        "p95_ns": 626,
-        "p99_ns": 790,
-        "max_ns": 2458
+        "p50_ns": 542,
+        "p95_ns": 542,
+        "p99_ns": 586,
+        "max_ns": 1791
       },
-      "rss_before": 16646144,
-      "rss_after": 27459584,
-      "peak_rss": 27459584,
+      "rss_before": 16941056,
+      "rss_after": 27820032,
+      "peak_rss": 27820032,
       "trial": 0
     },
     {
@@ -163,71 +163,71 @@
       "events": 4096,
       "events_per_revision": 8,
       "final_revision": 640,
-      "catchup_ns": 133706709,
+      "catchup_ns": 133993792,
       "before": {
         "samples": 512,
-        "p50_ns": 32064,
-        "p95_ns": 45440,
-        "p99_ns": 50048,
-        "max_ns": 87917
+        "p50_ns": 30912,
+        "p95_ns": 44160,
+        "p99_ns": 47488,
+        "max_ns": 101542
       },
       "during": {
-        "samples": 6148,
+        "samples": 6181,
+        "p50_ns": 20544,
+        "p95_ns": 27840,
+        "p99_ns": 31936,
+        "max_ns": 202500
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23744,
+        "p95_ns": 27328,
+        "p99_ns": 28992,
+        "max_ns": 32084
+      },
+      "rss_before": 15564800,
+      "rss_after": 20938752,
+      "peak_rss": 20955136,
+      "trial": 0
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 132970584,
+      "before": {
+        "samples": 512,
+        "p50_ns": 30528,
+        "p95_ns": 37504,
+        "p99_ns": 42112,
+        "max_ns": 92667
+      },
+      "during": {
+        "samples": 6133,
         "p50_ns": 20672,
-        "p95_ns": 27712,
-        "p99_ns": 31808,
-        "max_ns": 181375
+        "p95_ns": 27328,
+        "p99_ns": 32192,
+        "max_ns": 344334
       },
       "after": {
         "samples": 512,
         "p50_ns": 23744,
         "p95_ns": 27200,
-        "p99_ns": 28736,
-        "max_ns": 30250
+        "p99_ns": 28992,
+        "max_ns": 32958
       },
-      "rss_before": 15482880,
-      "rss_after": 20774912,
-      "peak_rss": 20791296,
-      "trial": 0
-    },
-    {
-      "kind": "vector",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "catchup_ns": 130584041,
-      "before": {
-        "samples": 512,
-        "p50_ns": 33408,
-        "p95_ns": 44928,
-        "p99_ns": 49792,
-        "max_ns": 82250
-      },
-      "during": {
-        "samples": 6137,
-        "p50_ns": 20800,
-        "p95_ns": 23104,
-        "p99_ns": 26688,
-        "max_ns": 169959
-      },
-      "after": {
-        "samples": 512,
-        "p50_ns": 23872,
-        "p95_ns": 27200,
-        "p99_ns": 28736,
-        "max_ns": 31583
-      },
-      "rss_before": 15564800,
-      "rss_after": 20856832,
-      "peak_rss": 20873216,
+      "rss_before": 15646720,
+      "rss_after": 21168128,
+      "peak_rss": 21168128,
       "trial": 1
     },
     {
@@ -243,32 +243,192 @@
       "events": 4096,
       "events_per_revision": 8,
       "final_revision": 640,
-      "catchup_ns": 15986875,
+      "catchup_ns": 17889750,
+      "before": {
+        "samples": 512,
+        "p50_ns": 1252,
+        "p95_ns": 1292,
+        "p99_ns": 1372,
+        "max_ns": 31375
+      },
+      "during": {
+        "samples": 16321,
+        "p50_ns": 1002,
+        "p95_ns": 1252,
+        "p99_ns": 1292,
+        "max_ns": 649291
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 794,
+        "p95_ns": 794,
+        "p99_ns": 834,
+        "max_ns": 4333
+      },
+      "rss_before": 16809984,
+      "rss_after": 28688384,
+      "peak_rss": 28688384,
+      "trial": 1
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 17082333,
       "before": {
         "samples": 512,
         "p50_ns": 1044,
         "p95_ns": 1084,
-        "p99_ns": 1084,
-        "max_ns": 29333
+        "p99_ns": 1252,
+        "max_ns": 24917
       },
       "during": {
-        "samples": 15174,
-        "p50_ns": 958,
-        "p95_ns": 1252,
-        "p99_ns": 1292,
-        "max_ns": 572708
+        "samples": 16159,
+        "p50_ns": 1044,
+        "p95_ns": 1084,
+        "p99_ns": 1084,
+        "max_ns": 553542
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 794,
+        "p95_ns": 834,
+        "p99_ns": 874,
+        "max_ns": 4750
+      },
+      "rss_before": 16809984,
+      "rss_after": 28672000,
+      "peak_rss": 28672000,
+      "trial": 2
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 134446000,
+      "before": {
+        "samples": 512,
+        "p50_ns": 32064,
+        "p95_ns": 45952,
+        "p99_ns": 52608,
+        "max_ns": 116792
+      },
+      "during": {
+        "samples": 6181,
+        "p50_ns": 20544,
+        "p95_ns": 28224,
+        "p99_ns": 32896,
+        "max_ns": 228625
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23616,
+        "p95_ns": 27200,
+        "p99_ns": 29376,
+        "max_ns": 34125
+      },
+      "rss_before": 15630336,
+      "rss_after": 21250048,
+      "peak_rss": 21266432,
+      "trial": 2
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 134394125,
+      "before": {
+        "samples": 512,
+        "p50_ns": 34432,
+        "p95_ns": 45952,
+        "p99_ns": 53376,
+        "max_ns": 100416
+      },
+      "during": {
+        "samples": 6162,
+        "p50_ns": 20672,
+        "p95_ns": 28096,
+        "p99_ns": 31808,
+        "max_ns": 194916
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23744,
+        "p95_ns": 26944,
+        "p99_ns": 28992,
+        "max_ns": 32750
+      },
+      "rss_before": 15646720,
+      "rss_after": 21266432,
+      "peak_rss": 21282816,
+      "trial": 3
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 16685416,
+      "before": {
+        "samples": 512,
+        "p50_ns": 1002,
+        "p95_ns": 1044,
+        "p99_ns": 1084,
+        "max_ns": 30625
+      },
+      "during": {
+        "samples": 16167,
+        "p50_ns": 1002,
+        "p95_ns": 1044,
+        "p99_ns": 1084,
+        "max_ns": 535250
       },
       "after": {
         "samples": 512,
         "p50_ns": 794,
         "p95_ns": 834,
         "p99_ns": 834,
-        "max_ns": 2791
+        "max_ns": 4458
       },
-      "rss_before": 16695296,
-      "rss_after": 28278784,
-      "peak_rss": 28278784,
-      "trial": 1
+      "rss_before": 16924672,
+      "rss_after": 28803072,
+      "peak_rss": 28803072,
+      "trial": 3
     },
     {
       "kind": "fulltext",
@@ -283,32 +443,32 @@
       "events": 4096,
       "events_per_revision": 8,
       "final_revision": 640,
-      "catchup_ns": 17510833,
+      "catchup_ns": 17636500,
       "before": {
         "samples": 512,
         "p50_ns": 1252,
         "p95_ns": 1292,
         "p99_ns": 1332,
-        "max_ns": 28959
+        "max_ns": 29333
       },
       "during": {
-        "samples": 15779,
+        "samples": 15542,
         "p50_ns": 1002,
-        "p95_ns": 1252,
+        "p95_ns": 1292,
         "p99_ns": 1292,
-        "max_ns": 612042
+        "max_ns": 620916
       },
       "after": {
         "samples": 512,
         "p50_ns": 918,
         "p95_ns": 958,
         "p99_ns": 958,
-        "max_ns": 3000
+        "max_ns": 2959
       },
-      "rss_before": 16695296,
-      "rss_after": 28278784,
-      "peak_rss": 28278784,
-      "trial": 2
+      "rss_before": 16809984,
+      "rss_after": 28672000,
+      "peak_rss": 28672000,
+      "trial": 4
     },
     {
       "kind": "vector",
@@ -323,32 +483,32 @@
       "events": 4096,
       "events_per_revision": 8,
       "final_revision": 640,
-      "catchup_ns": 133832875,
+      "catchup_ns": 134571541,
       "before": {
         "samples": 512,
-        "p50_ns": 34176,
+        "p50_ns": 33920,
         "p95_ns": 45184,
-        "p99_ns": 50816,
-        "max_ns": 103750
+        "p99_ns": 50560,
+        "max_ns": 101458
       },
       "during": {
-        "samples": 6150,
+        "samples": 6156,
         "p50_ns": 20672,
         "p95_ns": 27840,
-        "p99_ns": 31680,
-        "max_ns": 168084
+        "p99_ns": 32064,
+        "max_ns": 198792
       },
       "after": {
         "samples": 512,
-        "p50_ns": 23872,
-        "p95_ns": 27328,
+        "p50_ns": 23744,
+        "p95_ns": 27200,
         "p99_ns": 28736,
-        "max_ns": 43458
+        "max_ns": 33333
       },
-      "rss_before": 15564800,
-      "rss_after": 20873216,
-      "peak_rss": 20889600,
-      "trial": 2
+      "rss_before": 15646720,
+      "rss_after": 20856832,
+      "peak_rss": 20856832,
+      "trial": 4
     },
     {
       "kind": "vector",
@@ -363,191 +523,31 @@
       "events": 4096,
       "events_per_revision": 8,
       "final_revision": 640,
-      "catchup_ns": 133631583,
+      "catchup_ns": 129306333,
       "before": {
         "samples": 512,
-        "p50_ns": 30784,
-        "p95_ns": 37504,
+        "p50_ns": 28992,
+        "p95_ns": 36736,
         "p99_ns": 41088,
-        "max_ns": 83375
+        "max_ns": 71208
       },
       "during": {
-        "samples": 6144,
-        "p50_ns": 20672,
-        "p95_ns": 27584,
-        "p99_ns": 32064,
-        "max_ns": 187000
+        "samples": 6126,
+        "p50_ns": 20800,
+        "p95_ns": 22848,
+        "p99_ns": 24256,
+        "max_ns": 128625
       },
       "after": {
         "samples": 512,
-        "p50_ns": 23744,
-        "p95_ns": 27200,
-        "p99_ns": 29120,
-        "max_ns": 30333
+        "p50_ns": 24384,
+        "p95_ns": 28480,
+        "p99_ns": 33152,
+        "max_ns": 51334
       },
-      "rss_before": 15564800,
-      "rss_after": 20873216,
-      "peak_rss": 20889600,
-      "trial": 3
-    },
-    {
-      "kind": "fulltext",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "catchup_ns": 18498084,
-      "before": {
-        "samples": 512,
-        "p50_ns": 1252,
-        "p95_ns": 1332,
-        "p99_ns": 1540,
-        "max_ns": 27875
-      },
-      "during": {
-        "samples": 15768,
-        "p50_ns": 1044,
-        "p95_ns": 1292,
-        "p99_ns": 1292,
-        "max_ns": 626041
-      },
-      "after": {
-        "samples": 512,
-        "p50_ns": 918,
-        "p95_ns": 958,
-        "p99_ns": 1084,
-        "max_ns": 3916
-      },
-      "rss_before": 16695296,
-      "rss_after": 28278784,
-      "peak_rss": 28278784,
-      "trial": 3
-    },
-    {
-      "kind": "fulltext",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "catchup_ns": 16706000,
-      "before": {
-        "samples": 512,
-        "p50_ns": 1252,
-        "p95_ns": 1292,
-        "p99_ns": 1540,
-        "max_ns": 25083
-      },
-      "during": {
-        "samples": 15493,
-        "p50_ns": 918,
-        "p95_ns": 1292,
-        "p99_ns": 1332,
-        "max_ns": 616542
-      },
-      "after": {
-        "samples": 512,
-        "p50_ns": 794,
-        "p95_ns": 834,
-        "p99_ns": 834,
-        "max_ns": 2625
-      },
-      "rss_before": 16695296,
-      "rss_after": 28278784,
-      "peak_rss": 28278784,
-      "trial": 4
-    },
-    {
-      "kind": "vector",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "catchup_ns": 133790541,
-      "before": {
-        "samples": 512,
-        "p50_ns": 32896,
-        "p95_ns": 38272,
-        "p99_ns": 42880,
-        "max_ns": 104958
-      },
-      "during": {
-        "samples": 6142,
-        "p50_ns": 20672,
-        "p95_ns": 27840,
-        "p99_ns": 31936,
-        "max_ns": 186583
-      },
-      "after": {
-        "samples": 512,
-        "p50_ns": 23744,
-        "p95_ns": 27456,
-        "p99_ns": 28864,
-        "max_ns": 33542
-      },
-      "rss_before": 15564800,
-      "rss_after": 20873216,
-      "peak_rss": 20889600,
-      "trial": 4
-    },
-    {
-      "kind": "vector",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "catchup_ns": 135389292,
-      "before": {
-        "samples": 512,
-        "p50_ns": 40320,
-        "p95_ns": 55168,
-        "p99_ns": 61312,
-        "max_ns": 111792
-      },
-      "during": {
-        "samples": 6177,
-        "p50_ns": 20672,
-        "p95_ns": 28608,
-        "p99_ns": 32064,
-        "max_ns": 213833
-      },
-      "after": {
-        "samples": 512,
-        "p50_ns": 23872,
-        "p95_ns": 27200,
-        "p99_ns": 28736,
-        "max_ns": 30542
-      },
-      "rss_before": 15564800,
-      "rss_after": 20873216,
-      "peak_rss": 20889600,
+      "rss_before": 15646720,
+      "rss_after": 20529152,
+      "peak_rss": 20529152,
       "trial": 5
     },
     {
@@ -563,31 +563,31 @@
       "events": 4096,
       "events_per_revision": 8,
       "final_revision": 640,
-      "catchup_ns": 17169791,
+      "catchup_ns": 17338041,
       "before": {
         "samples": 512,
-        "p50_ns": 1252,
-        "p95_ns": 1292,
-        "p99_ns": 1332,
-        "max_ns": 26708
+        "p50_ns": 1212,
+        "p95_ns": 1252,
+        "p99_ns": 1292,
+        "max_ns": 25958
       },
       "during": {
-        "samples": 15094,
-        "p50_ns": 958,
-        "p95_ns": 1332,
-        "p99_ns": 1332,
-        "max_ns": 578625
+        "samples": 15828,
+        "p50_ns": 1002,
+        "p95_ns": 1252,
+        "p99_ns": 1292,
+        "max_ns": 558541
       },
       "after": {
         "samples": 512,
-        "p50_ns": 918,
-        "p95_ns": 958,
-        "p99_ns": 958,
-        "max_ns": 5209
+        "p50_ns": 794,
+        "p95_ns": 794,
+        "p99_ns": 834,
+        "max_ns": 2667
       },
-      "rss_before": 16695296,
-      "rss_after": 28278784,
-      "peak_rss": 28278784,
+      "rss_before": 16809984,
+      "rss_after": 28672000,
+      "peak_rss": 28672000,
       "trial": 5
     }
   ],
@@ -607,276 +607,240 @@
       "final_revision": 640,
       "rls": "owner",
       "verified_results": 2580,
-      "pair_ns": 17701750,
+      "pair_ns": 18833583,
       "before": {
-        "samples": 128,
-        "p50_ns": 48000,
-        "p95_ns": 50560,
-        "p99_ns": 162304,
-        "max_ns": 271667
-      },
-      "during_ns": [
-        17446750,
-        17446750
-      ],
-      "after": {
-        "samples": 128,
-        "p50_ns": 50816,
-        "p95_ns": 53376,
-        "p99_ns": 114432,
-        "max_ns": 170542
-      },
-      "trial": 0
-    },
-    {
-      "kind": "vector",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "rls": "owner",
-      "verified_results": 2580,
-      "pair_ns": 141098250,
-      "before": {
-        "samples": 128,
-        "p50_ns": 32896,
-        "p95_ns": 36480,
-        "p99_ns": 41600,
-        "max_ns": 107166
-      },
-      "during_ns": [
-        140928875,
-        140928917
-      ],
-      "after": {
-        "samples": 128,
-        "p50_ns": 49280,
-        "p95_ns": 120576,
-        "p99_ns": 142848,
-        "max_ns": 147916
-      },
-      "trial": 0
-    },
-    {
-      "kind": "vector",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "rls": "owner",
-      "verified_results": 2580,
-      "pair_ns": 136984625,
-      "before": {
-        "samples": 128,
-        "p50_ns": 32896,
-        "p95_ns": 36480,
-        "p99_ns": 44928,
-        "max_ns": 95209
-      },
-      "during_ns": [
-        136818834,
-        136818917
-      ],
-      "after": {
-        "samples": 128,
-        "p50_ns": 49024,
-        "p95_ns": 122112,
-        "p99_ns": 143872,
-        "max_ns": 149334
-      },
-      "trial": 1
-    },
-    {
-      "kind": "fulltext",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "rls": "owner",
-      "verified_results": 2580,
-      "pair_ns": 17082000,
-      "before": {
-        "samples": 128,
-        "p50_ns": 30528,
-        "p95_ns": 31296,
-        "p99_ns": 37504,
-        "max_ns": 103917
-      },
-      "during_ns": [
-        16950625,
-        16951250
-      ],
-      "after": {
         "samples": 128,
         "p50_ns": 34432,
-        "p95_ns": 48000,
-        "p99_ns": 62848,
-        "max_ns": 92208
-      },
-      "trial": 1
-    },
-    {
-      "kind": "fulltext",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "rls": "owner",
-      "verified_results": 2580,
-      "pair_ns": 17623750,
-      "before": {
-        "samples": 128,
-        "p50_ns": 55424,
-        "p95_ns": 68864,
-        "p99_ns": 79104,
-        "max_ns": 218541
+        "p95_ns": 35200,
+        "p99_ns": 42368,
+        "max_ns": 293083
       },
       "during_ns": [
-        17427375,
-        17427459
-      ],
-      "after": {
-        "samples": 128,
-        "p50_ns": 50816,
-        "p95_ns": 54144,
-        "p99_ns": 97024,
-        "max_ns": 170708
-      },
-      "trial": 2
-    },
-    {
-      "kind": "vector",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "rls": "owner",
-      "verified_results": 2580,
-      "pair_ns": 140006208,
-      "before": {
-        "samples": 128,
-        "p50_ns": 32896,
-        "p95_ns": 36224,
-        "p99_ns": 41344,
-        "max_ns": 94542
-      },
-      "during_ns": [
-        139823041,
-        139823208
-      ],
-      "after": {
-        "samples": 128,
-        "p50_ns": 49536,
-        "p95_ns": 130304,
-        "p99_ns": 148992,
-        "max_ns": 157667
-      },
-      "trial": 2
-    },
-    {
-      "kind": "vector",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "rls": "owner",
-      "verified_results": 2580,
-      "pair_ns": 136931583,
-      "before": {
-        "samples": 128,
-        "p50_ns": 32896,
-        "p95_ns": 36992,
-        "p99_ns": 41344,
-        "max_ns": 84083
-      },
-      "during_ns": [
-        136777750,
-        136779542
-      ],
-      "after": {
-        "samples": 128,
-        "p50_ns": 49792,
-        "p95_ns": 120064,
-        "p99_ns": 141824,
-        "max_ns": 172375
-      },
-      "trial": 3
-    },
-    {
-      "kind": "fulltext",
-      "crc": "arm_crc32c",
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "syncs": 87,
-      "sync_failures": 0,
-      "sync_fallbacks": 0,
-      "durable_meta": true,
-      "verified_rows": 5120,
-      "initial_rows": 1024,
-      "events": 4096,
-      "events_per_revision": 8,
-      "final_revision": 640,
-      "rls": "owner",
-      "verified_results": 2580,
-      "pair_ns": 18310209,
-      "before": {
-        "samples": 128,
-        "p50_ns": 30912,
-        "p95_ns": 32448,
-        "p99_ns": 37504,
-        "max_ns": 103833
-      },
-      "during_ns": [
-        18130333,
-        18130833
+        18639834,
+        18640000
       ],
       "after": {
         "samples": 128,
         "p50_ns": 47232,
-        "p95_ns": 54144,
-        "p99_ns": 116992,
-        "max_ns": 131500
+        "p95_ns": 54656,
+        "p99_ns": 70912,
+        "max_ns": 163333
+      },
+      "trial": 0
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "rls": "owner",
+      "verified_results": 2580,
+      "pair_ns": 136731875,
+      "before": {
+        "samples": 128,
+        "p50_ns": 33152,
+        "p95_ns": 36736,
+        "p99_ns": 42112,
+        "max_ns": 111291
+      },
+      "during_ns": [
+        136563250,
+        136565875
+      ],
+      "after": {
+        "samples": 128,
+        "p50_ns": 49024,
+        "p95_ns": 123136,
+        "p99_ns": 135680,
+        "max_ns": 147625
+      },
+      "trial": 0
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "rls": "owner",
+      "verified_results": 2580,
+      "pair_ns": 142553542,
+      "before": {
+        "samples": 128,
+        "p50_ns": 32896,
+        "p95_ns": 36224,
+        "p99_ns": 43136,
+        "max_ns": 102292
+      },
+      "during_ns": [
+        142382625,
+        142385625
+      ],
+      "after": {
+        "samples": 128,
+        "p50_ns": 49792,
+        "p95_ns": 127744,
+        "p99_ns": 141824,
+        "max_ns": 147500
+      },
+      "trial": 1
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "rls": "owner",
+      "verified_results": 2580,
+      "pair_ns": 19514958,
+      "before": {
+        "samples": 128,
+        "p50_ns": 30912,
+        "p95_ns": 32064,
+        "p99_ns": 37504,
+        "max_ns": 121458
+      },
+      "during_ns": [
+        19316334,
+        19316500
+      ],
+      "after": {
+        "samples": 128,
+        "p50_ns": 47232,
+        "p95_ns": 54656,
+        "p99_ns": 58240,
+        "max_ns": 74875
+      },
+      "trial": 1
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "rls": "owner",
+      "verified_results": 2580,
+      "pair_ns": 17436667,
+      "before": {
+        "samples": 128,
+        "p50_ns": 63616,
+        "p95_ns": 69376,
+        "p99_ns": 90880,
+        "max_ns": 303292
+      },
+      "during_ns": [
+        17274875,
+        17275333
+      ],
+      "after": {
+        "samples": 128,
+        "p50_ns": 47232,
+        "p95_ns": 53888,
+        "p99_ns": 94464,
+        "max_ns": 181833
+      },
+      "trial": 2
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "rls": "owner",
+      "verified_results": 2580,
+      "pair_ns": 138909250,
+      "before": {
+        "samples": 128,
+        "p50_ns": 32704,
+        "p95_ns": 36480,
+        "p99_ns": 41600,
+        "max_ns": 121375
+      },
+      "during_ns": [
+        138750459,
+        138758625
+      ],
+      "after": {
+        "samples": 128,
+        "p50_ns": 49024,
+        "p95_ns": 120576,
+        "p99_ns": 139776,
+        "max_ns": 152458
+      },
+      "trial": 2
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "rls": "owner",
+      "verified_results": 2580,
+      "pair_ns": 131004667,
+      "before": {
+        "samples": 128,
+        "p50_ns": 32896,
+        "p95_ns": 36224,
+        "p99_ns": 41088,
+        "max_ns": 87875
+      },
+      "during_ns": [
+        130874042,
+        130905000
+      ],
+      "after": {
+        "samples": 128,
+        "p50_ns": 49024,
+        "p95_ns": 126720,
+        "p99_ns": 139776,
+        "max_ns": 148292
       },
       "trial": 3
     },
@@ -895,24 +859,60 @@
       "final_revision": 640,
       "rls": "owner",
       "verified_results": 2580,
-      "pair_ns": 13264625,
+      "pair_ns": 18629500,
       "before": {
         "samples": 128,
-        "p50_ns": 47744,
-        "p95_ns": 50560,
-        "p99_ns": 57472,
-        "max_ns": 173042
+        "p50_ns": 30656,
+        "p95_ns": 33152,
+        "p99_ns": 41088,
+        "max_ns": 121875
       },
       "during_ns": [
-        13116584,
-        13116833
+        18438125,
+        18439625
       ],
       "after": {
         "samples": 128,
-        "p50_ns": 38272,
-        "p95_ns": 39296,
-        "p99_ns": 41600,
-        "max_ns": 51625
+        "p50_ns": 51072,
+        "p95_ns": 53632,
+        "p99_ns": 83712,
+        "max_ns": 112917
+      },
+      "trial": 3
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "rls": "owner",
+      "verified_results": 2580,
+      "pair_ns": 18314917,
+      "before": {
+        "samples": 128,
+        "p50_ns": 54912,
+        "p95_ns": 58240,
+        "p99_ns": 79104,
+        "max_ns": 228917
+      },
+      "during_ns": [
+        18095834,
+        18096000
+      ],
+      "after": {
+        "samples": 128,
+        "p50_ns": 51328,
+        "p95_ns": 58752,
+        "p99_ns": 97024,
+        "max_ns": 169833
       },
       "trial": 4
     },
@@ -931,24 +931,24 @@
       "final_revision": 640,
       "rls": "owner",
       "verified_results": 2580,
-      "pair_ns": 139859375,
+      "pair_ns": 139547125,
       "before": {
         "samples": 128,
         "p50_ns": 32896,
-        "p95_ns": 36992,
-        "p99_ns": 43136,
-        "max_ns": 88458
+        "p95_ns": 36480,
+        "p99_ns": 41856,
+        "max_ns": 97209
       },
       "during_ns": [
-        139698583,
-        139698625
+        139373375,
+        139375083
       ],
       "after": {
         "samples": 128,
-        "p50_ns": 49280,
-        "p95_ns": 122624,
-        "p99_ns": 134656,
-        "max_ns": 148625
+        "p50_ns": 49024,
+        "p95_ns": 125184,
+        "p99_ns": 141824,
+        "max_ns": 148792
       },
       "trial": 4
     },
@@ -967,24 +967,24 @@
       "final_revision": 640,
       "rls": "owner",
       "verified_results": 2580,
-      "pair_ns": 141598750,
+      "pair_ns": 133064625,
       "before": {
         "samples": 128,
         "p50_ns": 32896,
-        "p95_ns": 36736,
-        "p99_ns": 42880,
-        "max_ns": 87208
+        "p95_ns": 37248,
+        "p99_ns": 45440,
+        "max_ns": 108500
       },
       "during_ns": [
-        141402292,
-        141402958
+        132938083,
+        132940292
       ],
       "after": {
         "samples": 128,
-        "p50_ns": 49280,
-        "p95_ns": 121088,
-        "p99_ns": 138752,
-        "max_ns": 165958
+        "p50_ns": 50304,
+        "p95_ns": 125696,
+        "p99_ns": 152064,
+        "max_ns": 169166
       },
       "trial": 5
     },
@@ -1003,24 +1003,24 @@
       "final_revision": 640,
       "rls": "owner",
       "verified_results": 2580,
-      "pair_ns": 17639167,
+      "pair_ns": 18568834,
       "before": {
         "samples": 128,
-        "p50_ns": 30656,
-        "p95_ns": 32896,
-        "p99_ns": 37504,
-        "max_ns": 106375
+        "p50_ns": 30784,
+        "p95_ns": 32192,
+        "p99_ns": 37760,
+        "max_ns": 123667
       },
       "during_ns": [
-        17445167,
-        17445292
+        18359958,
+        18360917
       ],
       "after": {
         "samples": 128,
-        "p50_ns": 50816,
-        "p95_ns": 55424,
-        "p99_ns": 94976,
-        "max_ns": 170333
+        "p50_ns": 47744,
+        "p95_ns": 53888,
+        "p99_ns": 83712,
+        "max_ns": 142458
       },
       "trial": 5
     }

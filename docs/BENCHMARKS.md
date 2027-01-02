@@ -156,16 +156,16 @@ node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.j
 
 ### Single-voter results
 
-The [raw samples](../bench/results/raft-apply.json) use commit `7e7d5ae`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.
+The [raw samples](../bench/results/raft-apply.json) use commit `20de5fd`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.
 
 | Watermark | Records/group | File syncs/group | Proposal p50 ms | Apply p50 ms | Total p50 ms | Total p95 ms | Records/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| inline | 1 | 2 | 3.18 | 3.30 | 6.98 | 7.98 | 147 |
-| inline | 8 | 2 | 3.24 | 3.88 | 7.07 | 8.90 | 1,098 |
-| inline | 64 | 2 | 4.04 | 4.87 | 8.97 | 9.07 | 7,298 |
-| sidecar | 1 | 4 | 6.92 | 6.97 | 13.06 | 15.10 | 74 |
-| sidecar | 8 | 4 | 6.97 | 7.02 | 14.00 | 15.97 | 571 |
-| sidecar | 64 | 4 | 6.95 | 8.04 | 15.04 | 17.05 | 4,154 |
+| inline | 1 | 2 | 3.69 | 3.16 | 6.97 | 8.04 | 148 |
+| inline | 8 | 2 | 3.79 | 3.91 | 7.93 | 8.07 | 1,070 |
+| inline | 64 | 2 | 3.84 | 4.91 | 8.98 | 9.05 | 7,275 |
+| sidecar | 1 | 4 | 6.92 | 6.96 | 13.06 | 16.19 | 76 |
+| sidecar | 8 | 4 | 6.96 | 7.00 | 13.96 | 15.95 | 575 |
+| sidecar | 64 | 4 | 6.93 | 8.02 | 15.00 | 16.97 | 4,235 |
 
 All 3,816 file syncs used `F_FULLFSYNC` with no fallback or failure. The timed groups accounted for 3,456 of them. Every group synced the Raft log once and the applied changes once. The sidecar mode also synced a watermark file at each step.
 
@@ -207,16 +207,16 @@ Each process first runs 128 queries at revision 128, then the two queries that n
 
 ### Recorded results
 
-The [recorded trials](../bench/results/index-catchup.json) used commit `7e7d5ae`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 2,088 file barriers used `F_FULLFSYNC` without a fallback or failure.
+The [recorded trials](../bench/results/index-catchup.json) used commit `20de5fd`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 2,088 file barriers used `F_FULLFSYNC` without a fallback or failure.
 
 | Direct index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|
-| Full-text | 16.94 | 1.33 | 1.29 | 0.90 | 626.04 | 26.97 |
-| Vector | 133.75 | 49.92 | 31.87 | 28.74 | 213.83 | 19.92 |
+| Full-text | 17.21 | 1.27 | 1.19 | 0.83 | 649.29 | 27.34 |
+| Vector | 134.19 | 49.02 | 32.00 | 28.99 | 344.33 | 20.09 |
 
-The smallest samples during catch-up contained 15,094 full-text searches and 6,137 vector searches.
+The smallest samples during catch-up contained 15,542 full-text searches and 6,126 vector searches.
 
 | Authenticated query | p99 before µs | Shorter during ms | Longer during ms | Longest during ms | p99 after µs |
 |---|---:|---:|---:|---:|---:|
-| Full-text | 47.49 | 17.44 | 17.44 | 18.13 | 96.00 |
-| Vector | 42.24 | 139.76 | 139.76 | 141.40 | 142.34 |
+| Full-text | 41.73 | 18.40 | 18.40 | 19.32 | 83.71 |
+| Vector | 41.98 | 137.66 | 137.66 | 142.39 | 140.80 |
