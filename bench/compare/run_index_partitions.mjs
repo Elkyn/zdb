@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { summarize } from "./check_gateway_load.mjs";
-import { sourceId, binaryInfo, verifyBuild } from "./source_id.mjs";
+import { sourceId, binaryInfo, verifyBuild, verifySource } from "./source_id.mjs";
 import { storageInfo } from "./host_info.mjs";
 import { HemefoxClient } from "../../sdks/typescript/src/client.ts";
 
@@ -175,11 +175,14 @@ function verify(report, smoke) {
 }
 
 if (process.argv[2] === "--verify") {
+  const historical = process.argv[4] === "--historical";
+  assert.equal(process.argv.length, historical ? 5 : 4, "usage: run_index_partitions.mjs --verify file.json [--historical]");
   const report = JSON.parse(await readFile(process.argv[3], "utf8"));
   assert.equal(report.source.dirty, false);
   assert.match(report.source.commit, /^[0-9a-f]{40}$/);
   assert.match(report.binary_sha256, /^[0-9a-f]{64}$/);
   verifyBuild(report, "hemefox");
+  verifySource(report, { historical });
   verify(report, false);
   console.log("Verified", report.runs.length * report.rounds, "measured writes");
 } else {

@@ -5,16 +5,22 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { resolve } from "node:path";
 import { storageInfo } from "./host_info.mjs";
-import { binaryInfo, sourceId, verifyBuild } from "./source_id.mjs";
+import { binaryInfo, sourceId, verifyBuild, verifySource } from "./source_id.mjs";
 
 const args = process.argv.slice(2);
-assert(!args.length || (args.length === 2 && args[0] === "--verify"), "usage: run_storage_maintenance.mjs [--verify file.json]");
+const historical = args.at(-1) === "--historical";
+if (historical) {
+  args.pop();
+  assert(args[0] === "--verify", "Use --historical with a recorded build and --verify");
+}
+assert(!args.length || (args.length === 2 && args[0] === "--verify"), "usage: run_storage_maintenance.mjs [--verify file.json [--historical]]");
 const saved = args.length ? JSON.parse(readFileSync(args[1], "utf8")) : null;
 const executable = resolve(process.env.HEMEFOX_BENCH_BIN ?? "build/bin/hemefox-bench");
 const started = saved?.started ?? new Date().toISOString();
 const source = saved?.source ?? sourceId();
 const binary = saved ? null : binaryInfo(executable, "hemefox-bench", source);
 verifyBuild(saved ?? { started, source, ...binary }, "hemefox-bench");
+if (saved) verifySource(saved, { historical });
 if (!saved) mkdirSync(".hemefox-bench", { recursive: true });
 const storage = saved ? saved.storage : storageInfo(".hemefox-bench");
 assert(storage && Number.isFinite(Date.parse(storage.observed_at)));

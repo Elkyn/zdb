@@ -27,7 +27,7 @@ Choose `--workload=5` to isolate one embedded workload or `--e2e` to run only th
 
 ## Verify a build
 
-Install the [TypeScript SDK](../sdks/typescript/README.md) development dependencies. From a clean checkout, run `node bench/compare/build_release.mjs` and `node bench/compare/verify_release.mjs`. The latter writes `build/evidence/verification.json`. It records command arguments, exit status, output and timestamps, with local paths replaced by `$ROOT` and `$TMPDIR`. Check the [saved output](../bench/results/verification.json) with `node bench/compare/verify_release.mjs --verify bench/results/verification.json`.
+Install the [TypeScript SDK](../sdks/typescript/README.md) development dependencies. From a clean checkout, run `node bench/compare/build_release.mjs` and `node bench/compare/verify_release.mjs`. The latter writes `build/evidence/verification.json`. It records command arguments, exit status, output and timestamps, with local paths replaced by `$ROOT` and `$TMPDIR`. Check the [saved output](../bench/results/verification.json) with `node bench/compare/verify_release.mjs --verify bench/results/verification.json --historical`.
 
 The verifier checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.
 
@@ -80,11 +80,13 @@ Report median throughput from repeated runs alongside latency percentiles and op
 
 From a clean checkout, run `node bench/compare/build_release.mjs`. It archives the current commit, builds both release executables in a fresh directory and puts them in `build/bin`. Keep `measured-build.json` beside them. Build output goes under `build/`, which Git ignores. Redirect new measurements there too.
 
-The record contains the commit and tree IDs, SHA-256 digests of the archive, inputs and executables, Blood version, CPU setting, build command, times and checksum test output. The input digest includes the workspace manifest and lock file, build script, Blood sources, TypeScript client sources and comparison drivers. The WAL, gateway and partition verifiers check the recorded build against the report, including the executable hash and timing order. This checks internal consistency. Independent reproduction still requires the source commit and compiler. A locally supplied executable with no matching build record is suitable for diagnosis only.
+The record contains the commit and tree IDs, SHA-256 digests of the archive, inputs and executables, Blood version, CPU setting, build command, times and checksum test output. The input digest includes the workspace manifest and lock file, build script, Blood sources, TypeScript client sources and comparison drivers. Verifiers check the executable digest and timing order, then recompute the input digest from the recorded Git tree. Add `--historical` as the last argument to check results from another revision. Release checks also require a match to the current checkout. Independent reproduction still requires the source commit and compiler. A locally supplied executable with no matching build record is suitable for diagnosis only.
 
 ## Indexed writes as partition count grows
 
-The [raw results](../bench/results/index-partitions.json) measure one authenticated Node.js v26.13.0 client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share an Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64 and an internal 2 TB APFS SSD. Each write waits for the WAL barrier using the default macOS mode.
+Measured at `6cd21eb30f70` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. The server used `F_FULLFSYNC` with an inline watermark.
+
+The [raw results](../bench/results/index-partitions.json) measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.
 
 | Index coverage | Partitions | Writes | Partition visits | p50 ms | p95 ms | p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -103,7 +105,10 @@ The first four rows use indexes scoped to `/p0000`. The next four use `/$bucket/
 node bench/compare/build_release.mjs
 node bench/compare/run_index_partitions.mjs > build/partitions.json
 node bench/compare/run_index_partitions.mjs --verify build/partitions.json
+node bench/compare/verify_deployments.mjs --historical
 ```
+
+The last command checks the published partition and [gateway](REALTIME.md#measuring-subscription-latency) tables against the samples from one build. To publish new results, collect all five files on the same machine with that build, replace the corresponding files in `bench/results/` and run `node bench/compare/verify_deployments.mjs --update-tables`. Run the verifier with no arguments for the release check.
 
 ## Idle reconnects
 

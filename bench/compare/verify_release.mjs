@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { binaryInfo, sha256, sourceId, verifyBuild } from "./source_id.mjs";
+import { binaryInfo, sha256, sourceId, verifyBuild, verifySource } from "./source_id.mjs";
 import { checkWorkloadLog } from "./check_workloads.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url)).replace(/\/$/, "");
@@ -149,8 +149,15 @@ function capture() {
 }
 
 const args = process.argv.slice(2);
+const historical = args.at(-1) === "--historical";
+if (historical) {
+  args.pop();
+  assert(args[0] === "--verify", "Use --historical with a recorded build and --verify");
+}
 if (args.length === 0) capture();
 else {
-  assert(args.length === 2 && args[0] === "--verify", "usage: verify_release.mjs [--verify verification.json]");
-  verify(JSON.parse(readFileSync(args[1], "utf8")));
+  assert(args.length === 2 && args[0] === "--verify", "usage: verify_release.mjs [--verify verification.json [--historical]]");
+  const report = JSON.parse(readFileSync(args[1], "utf8"));
+  verifySource(report, { historical });
+  verify(report);
 }

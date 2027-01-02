@@ -6,11 +6,16 @@ import { readFileSync } from "node:fs";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { resolve } from "node:path";
 import { storageInfo } from "./host_info.mjs";
-import { sourceId, binaryInfo, verifyBuild } from "./source_id.mjs";
+import { sourceId, binaryInfo, verifyBuild, verifySource } from "./source_id.mjs";
 
 const allowDirty = process.argv.includes("--allow-dirty");
 const args = process.argv.slice(2).filter(arg => arg !== "--allow-dirty");
-assert(args.length === 0 || (args.length === 2 && args[0] === "--verify"), "usage: run_wal_rollover.mjs [--verify file.json] [--allow-dirty]");
+const historical = args.at(-1) === "--historical";
+if (historical) {
+  args.pop();
+  assert(args[0] === "--verify" && !allowDirty, "Use --historical with a recorded build and --verify");
+}
+assert(args.length === 0 || (args.length === 2 && args[0] === "--verify"), "usage: run_wal_rollover.mjs [--verify file.json [--historical]] [--allow-dirty]");
 const saved = args.length ? JSON.parse(readFileSync(args[1], "utf8")) : null;
 const executable = resolve(process.env.HEMEFOX_BENCH_BIN ?? "build/bin/hemefox-bench");
 const storage = saved?.storage ?? storageInfo();
@@ -19,6 +24,7 @@ const source = saved?.source ?? sourceId();
 if (!allowDirty) assert.equal(source.dirty, false, "Published results require a clean source checkout");
 const binary = saved ? null : binaryInfo(executable, "hemefox-bench", source);
 if (!allowDirty) verifyBuild(saved ?? { started, source, ...binary }, "hemefox-bench");
+if (saved && !allowDirty) verifySource(saved, { historical });
 const runs = saved?.runs ?? execFileSync(executable, ["--wal-rollover"], { encoding: "utf8" })
   .trim().split("\n").map(row => JSON.parse(row));
 const order = ["inline", "sidecar", "sidecar", "inline", "inline", "sidecar", "sidecar", "inline"];

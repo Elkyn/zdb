@@ -143,14 +143,16 @@ The load driver starts two gateways and a standalone core or three Raft replicas
 node bench/compare/build_release.mjs
 node bench/compare/run_gateway_load.mjs --check-resync
 export CLIENTS_PER_GATEWAY=24 ROUNDS=100 WARMUP=10 SEED_RECORDS=512
-node bench/compare/run_gateway_load.mjs
-CLIENTS_PER_GATEWAY=48 ROUNDS=300 WARMUP=20 node bench/compare/run_gateway_load.mjs
-node bench/compare/run_gateway_load.mjs --raft --prebuilt
-node bench/compare/run_gateway_load.mjs --raft --maintenance
-node bench/compare/check_gateway_load.mjs bench/results/gateway*.json
+node bench/compare/run_gateway_load.mjs > build/gateway-48.json
+CLIENTS_PER_GATEWAY=48 ROUNDS=300 WARMUP=20 node bench/compare/run_gateway_load.mjs > build/gateway-96.json
+node bench/compare/run_gateway_load.mjs --raft --prebuilt > build/gateway-raft-prebuilt.json
+node bench/compare/run_gateway_load.mjs --raft --maintenance > build/gateway-raft-maintenance.json
+node bench/compare/check_gateway_load.mjs build/gateway*.json
 ```
 
-These runs used an Apple M5 Max with 48 GiB RAM, an internal APFS SSD, Darwin 25.4.0 arm64, Blood 0.0.28 in release mode and Node.js 26.13.0. The client and all servers ran on one machine. Each write included a 256-byte text field. The server used the default synchronous WAL with an inline watermark. The driver generates temporary HS256 credentials and uses owner-based read and write policies, encrypted core RPC and plain WebSockets on loopback. Keep these listeners local.
+Measured at `6cd21eb30f70` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. The server used `F_FULLFSYNC` with an inline watermark.
+
+The client and all servers shared one machine with 48 GiB of RAM and an internal SSD. Each write included a 256-byte text field. The driver generates temporary HS256 credentials and uses owner-based policies, encrypted core RPC and plain WebSockets on loopback. Keep these listeners local.
 
 Each link opens the raw measurements, including the build record, binary hash and checkout digest. Times are nearest-rank p99 in milliseconds. The two rightmost columns start when the client sends the write. Resync runs separately, outside the timed rounds.
 
@@ -163,8 +165,13 @@ Each link opens the raw measurements, including the build record, binary hash an
 
 Both Raft runs use two groups, 512 seed records and two probe documents. The full-text index covers the text field. The vector index uses 16 dimensions, cosine distance, `m=8` and `ef_construction=32`. The standalone runs omit the seed records and vectors. Compare index overhead only within the Raft pair.
 
-The first Raft run waited for both indexes before warmup. The second submitted both builds at the start of measurement. The text index build overlapped 12 of 100 writes and the vector index build overlapped 12. These intervals run from the create request until the driver observed readiness on all three cores. The driver polls at 50 ms intervals plus request time and checks that each replica indexed 514 records for each index. The last callback took 117.826 ms at p99 across all 100 writes in that run. Shorter bursts may see a different mix of build and steady-state latency.
+The first Raft run waited for both indexes before warmup. The second submitted both builds at the start of measurement. A write overlaps a build if part of it falls between the create request and observed readiness on all three cores. Polls are 50 ms apart plus request time. The driver checks that every replica indexed 514 records per index.
 
-Across all 100 writes in the online build, the slowest reply took 105.488 ms and the slowest last callback took 160.003 ms. Of those writes, 12 overlapped at least one index build. In this subset, median reply and last callback times were 33.964 ms and 61.922 ms. With 100 rounds the nearest-rank p99 excludes the single largest sample.
+Times below are milliseconds. Medians cover only overlapping writes. Maximums cover all 100 writes. With 100 rounds the nearest-rank p99 omits the largest sample.
 
-The largest sampled sum of resident memory for the five server processes was 89,504 KiB with indexes ready and 88,832 KiB during the online run. The driver reads `ps` before the first round, between rounds at intervals of at least 150 ms and after completion. These 24 and 25 observations can miss short peaks and count shared pages more than once. They exclude the client.
+| Raft indexes | Writes during builds | Median reply | Median last callback | Max reply | Max last callback | Peak RSS KiB | RSS samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ready | 0 | — | — | 28.383 | 43.528 | 89,504 | 24 |
+| Online | 12 | 33.964 | 61.922 | 105.488 | 160.003 | 88,832 | 25 |
+
+RSS is the largest sampled sum across the five server processes. The driver reads `ps` before the first round, between rounds at intervals of at least 150 ms and after completion. Samples exclude the client, can miss short peaks and can count shared pages more than once.

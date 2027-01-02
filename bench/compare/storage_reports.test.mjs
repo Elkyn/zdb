@@ -27,18 +27,24 @@ test("invalid, mixed or failed WAL observations cannot generate a table", () => 
   ]) assert.throws(() => barrierSummary(rows));
 });
 
-test("a report with a different Git tree cannot supply search or Raft results", t => {
+test("every published runner rejects a report naming a different Git tree", t => {
   const build = fileURLToPath(new URL("../../build", import.meta.url));
   mkdirSync(build, { recursive: true });
   const dir = mkdtempSync(join(build, "report-check-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const stem of ["index-catchup", "raft-apply"]) {
+  const runners = {
+    "index-catchup": "run_index_catchup", "raft-apply": "run_raft_apply", "idle-reconnect": "run_idle_reconnect",
+    "gateway-48": "check_gateway_load", "index-partitions": "run_index_partitions", verification: "verify_release",
+    "storage-maintenance": "run_storage_maintenance", "range-coverage": "run_range_coverage", "wal-rollover": "run_wal_rollover",
+  };
+  for (const [stem, driver] of Object.entries(runners)) {
     const report = JSON.parse(readFileSync(new URL(`../results/${stem}.json`, import.meta.url)));
     report.build.tree = "0".repeat(40);
     const copy = join(dir, stem + ".json");
     writeFileSync(copy, JSON.stringify(report));
-    const runner = fileURLToPath(new URL(`run_${stem.replace("-", "_")}.mjs`, import.meta.url));
-    const result = spawnSync(process.execPath, [runner, "--verify", copy], { encoding: "utf8" });
+    const runner = fileURLToPath(new URL(`${driver}.mjs`, import.meta.url));
+    const flag = driver === "check_gateway_load" ? [] : ["--verify"];
+    const result = spawnSync(process.execPath, [runner, ...flag, copy, "--historical"], { encoding: "utf8" });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /recorded source tree/);
   }

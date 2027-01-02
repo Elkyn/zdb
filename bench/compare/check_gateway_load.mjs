@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { verifyBuild } from "./source_id.mjs";
+import { verifyBuild, verifySource } from "./source_id.mjs";
 import { readFile } from "node:fs/promises";
 
 export function summarize(values) {
@@ -78,14 +78,20 @@ export function checkGatewayLoad(run) {
 if (import.meta.main) {
   const allowDirty = process.argv.includes("--allow-dirty");
   const files = process.argv.slice(2).filter(arg => arg !== "--allow-dirty");
-  assert(files.length, "Supply at least one run JSON file");
+  const historical = files.at(-1) === "--historical";
+  if (historical) files.pop();
+  assert(!historical || !allowDirty, "Historical reports require a recorded build");
+  assert(files.length && !files.some(file => file.startsWith("--")), "Supply saved run JSON files followed by optional --historical");
   for (const file of files) {
     const run = JSON.parse(await readFile(file, "utf8"));
     if (!allowDirty) assert.equal(run.source.dirty, false, "Published results require a clean source checkout");
     assert.match(run.source.commit, /^[a-f0-9]{40}$/);
     assert.match(run.source.inputs_sha256, /^[a-f0-9]{64}$/);
     assert.match(run.binary_sha256, /^[a-f0-9]{64}$/);
-    if (!allowDirty) verifyBuild(run, "hemefox");
+    if (!allowDirty) {
+      verifyBuild(run, "hemefox");
+      verifySource(run, { historical });
+    }
     checkGatewayLoad(run);
     console.log(file, run.latency.individual_delivery.n, "deliveries verified");
   }

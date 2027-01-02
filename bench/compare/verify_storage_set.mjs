@@ -119,7 +119,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   const reports = {};
   for (const [name, driver] of Object.entries(drivers)) {
     const path = join(root, "bench/results", name + ".json");
-    execFileSync(process.execPath, [join(root, "bench/compare", driver + ".mjs"), "--verify", path],
+    execFileSync(process.execPath, [join(root, "bench/compare", driver + ".mjs"), "--verify", path, ...(historical ? ["--historical"] : [])],
                  { cwd: root, stdio: "inherit" });
     reports[name] = JSON.parse(readFileSync(path, "utf8"));
   }
