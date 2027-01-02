@@ -123,3 +123,12 @@ One reader requests ten results without a pause. Full-text queries search 32 tit
 The reader takes 512 samples before and after catch-up. During catch-up it times every search started while the writer runs, including the last one if it finishes later. The index accepts up to 64 full-text events or 16 vector events per page, with a 1 MiB encoded input target. It finishes the current transaction even if a target is exceeded and keeps one event for the following page. Each publication holds the image mutex. A waiting writer gets priority over new search arrivals.
 
 The report gives the median of six per-process p99 estimates in each phase, the longest observed search during catch-up and the median time to reach revision 640. Read the sample counts alongside p99. Small samples make tail estimates sensitive to a single delay. Peak resident memory covers the whole process through the final search, including database setup.
+
+The [recorded trials](../bench/results/index-catchup.json) used commit `9e3ae47`, Blood 0.0.28, an Apple M5 Max with 48 GiB of RAM and an internal APFS SSD on Darwin 25.4.0 arm64. All 1,044 file barriers used `F_FULLFSYNC` without a fallback or failure.
+
+| Index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Full-text | 14.70 | 1.08 | 2.48 | 0.96 | 405.62 | 24.01 |
+| Vector | 140.98 | 41.60 | 1046.53 | 28.86 | 1525.29 | 18.33 |
+
+The smallest samples during catch-up contained 6,548 full-text searches and 249 vector searches. The vector reader does fewer searches during catch-up because insertions hold the graph lock while adding each batch.

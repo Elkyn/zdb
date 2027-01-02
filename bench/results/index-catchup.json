@@ -1,0 +1,580 @@
+{
+  "started": "2027-01-02T03:50:49.873Z",
+  "source": {
+    "commit": "9e3ae471ff174153e1a0c47a7d4db746c4cc9bd7",
+    "dirty": false,
+    "inputs_sha256": "56a2b44665eb165a276d9845e743729140b0fcf4283e88f18a56f88b8e0d1df5"
+  },
+  "binary_sha256": "b2fb70ba16cec29a5de815b170d6461b346d953df982d92f5113dc1609697b1c",
+  "build": {
+    "format": 2,
+    "source": {
+      "commit": "9e3ae471ff174153e1a0c47a7d4db746c4cc9bd7",
+      "dirty": false,
+      "inputs_sha256": "56a2b44665eb165a276d9845e743729140b0fcf4283e88f18a56f88b8e0d1df5"
+    },
+    "tree": "617edddef7bb74116e45639a8e1cc93529e581f7",
+    "archive_sha256": "59e7bbdc6920bec853c75094f7f6b744b246d35ff78dc856f27f000af98b983f",
+    "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
+    "platform": "darwin",
+    "arch": "arm64",
+    "command": "bash scripts/build.sh tools",
+    "blood_cpu": null,
+    "started": "2027-01-02T03:50:41.345Z",
+    "completed": "2027-01-02T03:50:49.748Z",
+    "log": [
+      "Building for Darwin arm64, CPU default, CRC provider arm_crc",
+      "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
+      "ok: built zdb_bench.arm_crc.main -> build/bin/hemefox-bench",
+      "hemefox --verify-crc",
+      "CRC-32C, WAL and SST format verification passed",
+      "hemefox-bench --verify-crc",
+      "CRC-32C, WAL and SST format verification passed"
+    ],
+    "binaries": {
+      "hemefox": "d6f2bdea24dab5beadde447af912ddf60d62a172cd9eef49a1849aadb3f5b764",
+      "hemefox-bench": "b2fb70ba16cec29a5de815b170d6461b346d953df982d92f5113dc1609697b1c"
+    },
+    "checks": {
+      "hemefox": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "d6f2bdea24dab5beadde447af912ddf60d62a172cd9eef49a1849aadb3f5b764",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      },
+      "hemefox-bench": {
+        "args": [
+          "--verify-crc"
+        ],
+        "sha256": "b2fb70ba16cec29a5de815b170d6461b346d953df982d92f5113dc1609697b1c",
+        "status": 0,
+        "stdout": "",
+        "stderr": "CRC-32C, WAL and SST format verification passed"
+      }
+    }
+  },
+  "storage": {
+    "observed_at": "2027-01-02T03:50:49.919Z",
+    "filesystem": "APFS",
+    "medium": "SSD",
+    "location": "Internal",
+    "protocol": "Apple Fabric",
+    "bytes": 1995165736960
+  },
+  "platform": "darwin",
+  "arch": "arm64",
+  "release": "25.4.0",
+  "cpu": "Apple M5 Max",
+  "memory_bytes": 51539607552,
+  "summary": [
+    {
+      "kind": "fulltext",
+      "median_catchup_ns": 14696312.5,
+      "median_p99_ns": {
+        "before": 1084,
+        "during": 2480,
+        "after": 958
+      },
+      "longest_overlapping_search_ns": 405625,
+      "min_overlapping_samples": 6548,
+      "median_peak_rss_bytes": 25174016
+    },
+    {
+      "kind": "vector",
+      "median_catchup_ns": 140984833,
+      "median_p99_ns": {
+        "before": 41600,
+        "during": 1046528,
+        "after": 28864
+      },
+      "longest_overlapping_search_ns": 1525292,
+      "min_overlapping_samples": 249,
+      "median_peak_rss_bytes": 19218432
+    }
+  ],
+  "runs": [
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 14534834,
+      "before": {
+        "samples": 512,
+        "p50_ns": 1044,
+        "p95_ns": 1044,
+        "p99_ns": 1084,
+        "max_ns": 54500
+      },
+      "during": {
+        "samples": 6974,
+        "p50_ns": 874,
+        "p95_ns": 1044,
+        "p99_ns": 2216,
+        "max_ns": 339500
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 794,
+        "p95_ns": 958,
+        "p99_ns": 958,
+        "max_ns": 8042
+      },
+      "rss_before": 16285696,
+      "rss_after": 25165824,
+      "peak_rss": 25165824,
+      "trial": 0
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 141126083,
+      "before": {
+        "samples": 512,
+        "p50_ns": 28992,
+        "p95_ns": 37248,
+        "p99_ns": 43392,
+        "max_ns": 98709
+      },
+      "during": {
+        "samples": 253,
+        "p50_ns": 534528,
+        "p95_ns": 808960,
+        "p99_ns": 1052672,
+        "max_ns": 1525292
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23872,
+        "p95_ns": 27072,
+        "p99_ns": 28864,
+        "max_ns": 31458
+      },
+      "rss_before": 15204352,
+      "rss_after": 19546112,
+      "peak_rss": 19562496,
+      "trial": 0
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 138440417,
+      "before": {
+        "samples": 512,
+        "p50_ns": 28224,
+        "p95_ns": 33408,
+        "p99_ns": 40320,
+        "max_ns": 104792
+      },
+      "during": {
+        "samples": 250,
+        "p50_ns": 534528,
+        "p95_ns": 690176,
+        "p99_ns": 1052672,
+        "max_ns": 1474791
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23744,
+        "p95_ns": 27200,
+        "p99_ns": 29120,
+        "max_ns": 31500
+      },
+      "rss_before": 15204352,
+      "rss_after": 19103744,
+      "peak_rss": 19103744,
+      "trial": 1
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 14764625,
+      "before": {
+        "samples": 512,
+        "p50_ns": 1002,
+        "p95_ns": 1044,
+        "p99_ns": 1084,
+        "max_ns": 21875
+      },
+      "during": {
+        "samples": 6632,
+        "p50_ns": 874,
+        "p95_ns": 1084,
+        "p99_ns": 2584,
+        "max_ns": 405625
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 750,
+        "p95_ns": 794,
+        "p99_ns": 794,
+        "max_ns": 1834
+      },
+      "rss_before": 16285696,
+      "rss_after": 25165824,
+      "peak_rss": 25165824,
+      "trial": 1
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 14628000,
+      "before": {
+        "samples": 512,
+        "p50_ns": 1044,
+        "p95_ns": 1044,
+        "p99_ns": 1212,
+        "max_ns": 17125
+      },
+      "during": {
+        "samples": 6786,
+        "p50_ns": 874,
+        "p95_ns": 1044,
+        "p99_ns": 2744,
+        "max_ns": 303834
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 790,
+        "p95_ns": 794,
+        "p99_ns": 958,
+        "max_ns": 6458
+      },
+      "rss_before": 16171008,
+      "rss_after": 25214976,
+      "peak_rss": 25214976,
+      "trial": 2
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 140843583,
+      "before": {
+        "samples": 512,
+        "p50_ns": 30272,
+        "p95_ns": 37248,
+        "p99_ns": 42112,
+        "max_ns": 129500
+      },
+      "during": {
+        "samples": 254,
+        "p50_ns": 534528,
+        "p95_ns": 800768,
+        "p99_ns": 1046528,
+        "max_ns": 1130375
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23744,
+        "p95_ns": 27456,
+        "p99_ns": 30272,
+        "max_ns": 40791
+      },
+      "rss_before": 15204352,
+      "rss_after": 19251200,
+      "peak_rss": 19251200,
+      "trial": 2
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 135900666,
+      "before": {
+        "samples": 512,
+        "p50_ns": 24256,
+        "p95_ns": 27968,
+        "p99_ns": 33152,
+        "max_ns": 64500
+      },
+      "during": {
+        "samples": 249,
+        "p50_ns": 530432,
+        "p95_ns": 604160,
+        "p99_ns": 1034240,
+        "max_ns": 1052834
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23872,
+        "p95_ns": 27072,
+        "p99_ns": 28864,
+        "max_ns": 48125
+      },
+      "rss_before": 15204352,
+      "rss_after": 19120128,
+      "peak_rss": 19120128,
+      "trial": 3
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 15286292,
+      "before": {
+        "samples": 512,
+        "p50_ns": 1252,
+        "p95_ns": 1500,
+        "p99_ns": 2168,
+        "max_ns": 14959
+      },
+      "during": {
+        "samples": 6548,
+        "p50_ns": 1002,
+        "p95_ns": 1252,
+        "p99_ns": 15648,
+        "max_ns": 234208
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 874,
+        "p95_ns": 1044,
+        "p99_ns": 1164,
+        "max_ns": 11792
+      },
+      "rss_before": 16285696,
+      "rss_after": 25182208,
+      "peak_rss": 25182208,
+      "trial": 3
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 13050166,
+      "before": {
+        "samples": 512,
+        "p50_ns": 750,
+        "p95_ns": 794,
+        "p99_ns": 834,
+        "max_ns": 23458
+      },
+      "during": {
+        "samples": 6991,
+        "p50_ns": 750,
+        "p95_ns": 794,
+        "p99_ns": 2044,
+        "max_ns": 238459
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 750,
+        "p95_ns": 794,
+        "p99_ns": 794,
+        "max_ns": 2250
+      },
+      "rss_before": 16285696,
+      "rss_after": 24690688,
+      "peak_rss": 24690688,
+      "trial": 4
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 141858958,
+      "before": {
+        "samples": 512,
+        "p50_ns": 31168,
+        "p95_ns": 37504,
+        "p99_ns": 41344,
+        "max_ns": 89833
+      },
+      "during": {
+        "samples": 252,
+        "p50_ns": 538624,
+        "p95_ns": 813056,
+        "p99_ns": 1038336,
+        "max_ns": 1063958
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23744,
+        "p95_ns": 26944,
+        "p99_ns": 28480,
+        "max_ns": 30292
+      },
+      "rss_before": 15204352,
+      "rss_after": 19185664,
+      "peak_rss": 19185664,
+      "trial": 4
+    },
+    {
+      "kind": "vector",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 141144375,
+      "before": {
+        "samples": 512,
+        "p50_ns": 29248,
+        "p95_ns": 36736,
+        "p99_ns": 41856,
+        "max_ns": 96583
+      },
+      "during": {
+        "samples": 255,
+        "p50_ns": 534528,
+        "p95_ns": 808960,
+        "p99_ns": 1046528,
+        "max_ns": 1141166
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 23744,
+        "p95_ns": 27200,
+        "p99_ns": 28736,
+        "max_ns": 31666
+      },
+      "rss_before": 15204352,
+      "rss_after": 19562496,
+      "peak_rss": 19578880,
+      "trial": 5
+    },
+    {
+      "kind": "fulltext",
+      "crc": "arm_crc32c",
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "syncs": 87,
+      "sync_failures": 0,
+      "sync_fallbacks": 0,
+      "durable_meta": true,
+      "verified_rows": 5120,
+      "initial_rows": 1024,
+      "events": 4096,
+      "events_per_revision": 8,
+      "final_revision": 640,
+      "catchup_ns": 15425583,
+      "before": {
+        "samples": 512,
+        "p50_ns": 1002,
+        "p95_ns": 1044,
+        "p99_ns": 1084,
+        "max_ns": 20250
+      },
+      "during": {
+        "samples": 6830,
+        "p50_ns": 874,
+        "p95_ns": 1044,
+        "p99_ns": 2376,
+        "max_ns": 331334
+      },
+      "after": {
+        "samples": 512,
+        "p50_ns": 790,
+        "p95_ns": 834,
+        "p99_ns": 1002,
+        "max_ns": 8041
+      },
+      "rss_before": 16269312,
+      "rss_after": 25165824,
+      "peak_rss": 25182208,
+      "trial": 5
+    }
+  ]
+}
