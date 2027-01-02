@@ -84,20 +84,20 @@ The record contains the commit and tree IDs, SHA-256 digests of the archive, inp
 
 ## Indexed writes as partition count grows
 
-Measured at `6cd21eb30f70` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. The server was configured for `F_FULLFSYNC` with an inline WAL watermark. These runs did not record barrier counts.
+Measured at `75d2d9162671` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 4,096 `F_FULLFSYNC` calls, 0 `fdatasync` calls, 0 `fsync` fallbacks and 0 failed file barriers. The WAL used an inline watermark with 4,096 segment syncs and 0 separate watermark syncs. These counts include background I/O.
 
 The [raw results](../bench/results/index-partitions.json) measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.
 
 | Index coverage | Partitions | Writes | Partition visits | p50 ms | p95 ms | p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Active only | 1 | 512 | 512 | 4.169 | 5.124 | 5.451 |
-| Active only | 32 | 512 | 512 | 4.194 | 5.121 | 5.345 |
-| Active only | 256 | 512 | 512 | 4.270 | 5.225 | 6.070 |
-| Active only | 1,024 | 512 | 512 | 4.148 | 5.105 | 5.385 |
-| All | 1 | 512 | 512 | 4.145 | 5.105 | 5.813 |
-| All | 32 | 512 | 512 | 4.120 | 5.156 | 6.425 |
-| All | 256 | 512 | 512 | 4.165 | 5.039 | 6.461 |
-| All | 1,024 | 512 | 512 | 4.153 | 5.148 | 6.037 |
+| Active only | 1 | 512 | 512 | 4.046 | 4.302 | 5.069 |
+| Active only | 32 | 512 | 512 | 4.037 | 4.428 | 4.952 |
+| Active only | 256 | 512 | 512 | 4.051 | 4.314 | 5.453 |
+| Active only | 1,024 | 512 | 512 | 4.029 | 4.260 | 4.410 |
+| All | 1 | 512 | 512 | 3.972 | 4.235 | 4.885 |
+| All | 32 | 512 | 512 | 4.021 | 4.239 | 4.898 |
+| All | 256 | 512 | 512 | 4.015 | 4.235 | 4.800 |
+| All | 1,024 | 512 | 512 | 3.979 | 4.223 | 4.412 |
 
 The first four rows use indexes scoped to `/p0000`. The next four use `/$bucket/$id` so every partition has both indexes. Each trial starts a fresh server, seeds one row per partition, checks a denied write and warms the active row with 32 updates. The server must record one maintenance visit for each matching seed and each warmup. The client verifies the final text and vector searches, including an idle partition when the wildcard covers more than one. The driver runs 256 sequential updates at each partition count in ascending order and repeats in descending order. Percentiles use the nearest rank across both runs. Each timed update visited one partition for search maintenance. Replaying the last receipt added no visits. Both search error counters stayed at zero. The other partitions were idle. These measurements exclude TLS, concurrent writers, cold starts and index creation.
 
@@ -156,16 +156,16 @@ node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.j
 
 ### Single-voter results
 
-The [raw samples](../bench/results/raft-apply.json) use commit `20de5fd`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.
+The [raw samples](../bench/results/raft-apply.json) use commit `75d2d91`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.
 
 | Watermark | Records/group | File syncs/group | Proposal p50 ms | Apply p50 ms | Total p50 ms | Total p95 ms | Records/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| inline | 1 | 2 | 3.69 | 3.16 | 6.97 | 8.04 | 148 |
-| inline | 8 | 2 | 3.79 | 3.91 | 7.93 | 8.07 | 1,070 |
-| inline | 64 | 2 | 3.84 | 4.91 | 8.98 | 9.05 | 7,275 |
-| sidecar | 1 | 4 | 6.92 | 6.96 | 13.06 | 16.19 | 76 |
-| sidecar | 8 | 4 | 6.96 | 7.00 | 13.96 | 15.95 | 575 |
-| sidecar | 64 | 4 | 6.93 | 8.02 | 15.00 | 16.97 | 4,235 |
+| inline | 1 | 2 | 3.73 | 3.22 | 6.97 | 7.96 | 146 |
+| inline | 8 | 2 | 3.77 | 4.15 | 7.96 | 8.06 | 1,031 |
+| inline | 64 | 2 | 3.82 | 4.82 | 8.97 | 9.08 | 7,289 |
+| sidecar | 1 | 4 | 6.98 | 7.00 | 13.97 | 16.01 | 72 |
+| sidecar | 8 | 4 | 6.98 | 7.93 | 14.04 | 15.08 | 555 |
+| sidecar | 64 | 4 | 7.00 | 8.06 | 15.04 | 17.09 | 4,193 |
 
 All 3,816 file syncs used `F_FULLFSYNC` with no fallback or failure. The timed groups accounted for 3,456 of them. Every group synced the Raft log once and the applied changes once. The sidecar mode also synced a watermark file at each step.
 
@@ -211,16 +211,25 @@ Run `build/bin/hemefox-bench --handoff-fulltext` or `--handoff-vector` for one l
 
 ### Recorded results
 
-The [recorded trials](../bench/results/index-catchup.json) used commit `20de5fd`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 2,088 file barriers used `F_FULLFSYNC` without a fallback or failure.
+The [recorded trials](../bench/results/index-catchup.json) used commit `75d2d91`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,236 file barriers used `F_FULLFSYNC` without a fallback or failure.
 
 | Direct index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|
-| Full-text | 17.21 | 1.27 | 1.19 | 0.83 | 649.29 | 27.34 |
-| Vector | 134.19 | 49.02 | 32.00 | 28.99 | 344.33 | 20.09 |
+| Full-text | 17.73 | 1.31 | 1.31 | 1.00 | 654.79 | 27.20 |
+| Vector | 133.92 | 48.64 | 31.87 | 28.86 | 231.00 | 20.28 |
 
-The smallest samples during catch-up contained 15,542 full-text searches and 6,126 vector searches.
+The smallest samples during catch-up contained 15,106 full-text searches and 6,128 vector searches.
 
 | Authenticated query | p99 before µs | Shorter during ms | Longer during ms | Longest during ms | p99 after µs |
 |---|---:|---:|---:|---:|---:|
-| Full-text | 41.73 | 18.40 | 18.40 | 19.32 | 83.71 |
-| Vector | 41.98 | 137.66 | 137.66 | 142.39 | 140.80 |
+| Full-text | 59.97 | 18.03 | 18.03 | 19.52 | 95.49 |
+| Vector | 42.24 | 138.83 | 138.86 | 140.88 | 141.31 |
+
+The online builder adds a second index over 5,120 records. The first index is 4,096 changes behind. After replay, one transaction adds eight records before the worker reacquires the write lock. Each trial checks both indexes at revision 641, with 5,128 rows each and one backfill pass.
+
+The table gives medians of six trials per type. Build time includes the interleaved transaction and ends at local completion, before catalog publication. The last column is the maximum lock hold across all 43 worker steps in each trial, including checkpoint syncs. These are storage timings on one process. Client latency also depends on queueing and transport.
+
+| Second index | Build ms | Replay outside lock ms | Defer under lock µs | Install under lock ms | Longest step under lock ms |
+|---|---:|---:|---:|---:|---:|
+| Full-text | 340.88 | 21.38 | 50.90 | 6.98 | 9.00 |
+| Vector | 714.70 | 137.51 | 43.06 | 7.91 | 17.08 |
