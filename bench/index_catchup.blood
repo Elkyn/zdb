@@ -1,0 +1,226 @@
+namespace zdb_bench.index_catchup
+
+// Measure the index itself. Each reader asks for ten hits against the
+// currently installed image. Endpoint latency is measured separately.
+priv const base: u64 = 1024u64
+priv const backlog: u64 = 4096u64
+priv const width: u64 = 8u64
+priv const end_rev: u64 = (base + backlog) / width
+
+priv fn embedding(i: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(32u64)
+    let x = i + 1u64
+    for _ in 0u64..32u64 {
+        x = (x * 48271u64) % 2147483647u64
+        v.push((x % 4096u64).to_f32() - 2048.0f32)
+    }
+    move v
+}
+
+priv fn append(
+    db: zdb_core.storage.lsm.LsmEngine, start: u64, count: u64,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+  fails { zdb_core.storage.lsm.LsmError, zdb_core.model.path.PathError, zdb_core.model.value.ValueError,
+          zdb_core.codec.storage_codec.StorageCodecError, zdb_core.partition.change_journal.JournalError }
+{
+    let first = start
+    while first < start + count {
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let end = std.num.min(first + 128u64, start + count)
+        for i in first..end {
+            let path = zdb_core.model.path.Path.parse("/items/$i")?
+            let revision = i / width + 1u64
+            let values: Vec<zdb_core.model.value.Value> = Vec.with_capacity(32u64)
+            for n in move embedding(i) { values.push(.Float64(n.to_f64())) }
+            let text = if i < 32u64 { "anchor title $i" } else { "daily entry topic${i % 97u64} item$i" }
+            let value = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "emb", value: .Array(move values) },
+                zdb_core.model.value.Field { key: "title", value: .String(text) },
+            ])?
+            let key = zdb_core.codec.storage_codec.encode_record_key("items", path)
+            let raw = zdb_core.codec.storage_codec.encode_record_value(zdb_core.model.record.RecordEnvelope {
+                partition_id: "items", path: path.clone(), revision, generation: 1u64, deleted: false, payload: value.clone(),
+            })?
+            batch.put_owned(move key, move raw)
+            zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut batch, "items",
+                zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "items", revision, ordinal: (i % width).to_u32(), tx_id: revision,
+                    mutation_id: "item$i", record_path: path, op: .Insert, changed_fields: Vec.new(),
+                    before_indexed_fields: .Absent, after_or_delta: value,
+                })?
+        }
+        let _ = db.apply_write_batch(batch, true)?
+        first = end
+    }
+}
+
+priv fn probe(
+    ft: zdb_core.partition.fulltext.FulltextIndex, vi: zdb_core.partition.vector_index.VectorIndex,
+    vector: bool, i: u64, mut hist: zdb_bench.stats.HdrHistogram,
+) -> bool {
+    let query = if vector { embedding(i % base) } else { Vec.new() }
+    let t = zdb_bench.stats.now_ns()
+    let n = if vector {
+        try { vi.search(2u32, query.view_of(), 10u64, .Some(64u64))?.len() } catch { _ => return false }
+    } else {
+        try { ft.search(.Some(1u32), "anchor", .AllTerms, 10u64)?.len() } catch { _ => return false }
+    }
+    hist.record(zdb_bench.stats.elapsed_ns_since(t))
+    n == 10u64
+}
+
+priv fn catch_up(
+    ft: zdb_core.partition.fulltext.FulltextIndex, vi: zdb_core.partition.vector_index.VectorIndex,
+    vector: bool,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } {
+    if vector {
+        if try { vi.catch_up_to_revision(end_rev, .None)? } is .Err(_) { return false }
+        vi.indexed_revision() == end_rev
+    } else {
+        let step = try { ft.catch_up_to_revision(end_rev, .None)? } catch { _ => return false }
+        !step.rebuilt && step.applied_events == backlog && ft.indexed_revision() == end_rev
+    }
+}
+
+priv fn latency(h: zdb_bench.stats.HdrHistogram) -> str {
+    let s = h.summarize()
+    "{\"samples\":${s.count},\"p50_ns\":${s.p50_ns},\"p95_ns\":${s.p95_ns},\"p99_ns\":${s.p99_ns},\"max_ns\":${h.max_ns}}"
+}
+
+priv fn measure(dir: str, vector: bool, posix: zdb_core_posix.posix_io.PosixStorageIo)
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Stdio, std.os.Libc,
+            std.tasks.Tasks, zdb_core_posix.checksum.CrcInstructions }
+    fails { zdb_core.storage.lsm.LsmError, zdb_core.model.path.PathError, zdb_core.model.value.ValueError,
+            zdb_core.codec.storage_codec.StorageCodecError, zdb_core.partition.change_journal.JournalError,
+            zdb_core.partition.fulltext.FulltextError, zdb_core.partition.vector_index.VectorError,
+            zdb_core.partition.index_manager.IndexManagerError, std.sys.IoError }
+{
+    let db = zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {
+        wal_sync_durable_meta_per_commit: true,
+    })?
+    defer db.close()
+    let indexes = zdb_core.partition.index_manager.IndexManager.new()
+    defer indexes.close()
+    indexes.add_index(zdb_core.model.schema.IndexDef {
+        id: 1u32, name: "titles", collection_pattern: "/items", kind: .Fulltext,
+        fields: [zdb_core.model.schema.IndexField { name: "title", direction: .Asc }].to_vec(),
+    })?
+    indexes.add_index(zdb_core.model.schema.IndexDef {
+        id: 2u32, name: "embedding", collection_pattern: "/items", kind: .Vector,
+        fields: [zdb_core.model.schema.IndexField { name: "emb", direction: .Asc }].to_vec(),
+        vector_dims: 32u32, vector_metric: .Cosine, vector_m: 8u16, vector_ef_construction: 32u16,
+    })?
+    append(db, 0u64, base)?
+    let ft = zdb_core.partition.fulltext.FulltextIndex.new("items", db, indexes)
+    defer ft.close()
+    let vi = zdb_core.partition.vector_index.VectorIndex.new("items", db, indexes)
+    defer vi.close()
+    if vector { vi.ensure_indexed_initial(base / width, .None)? }
+    else { ft.ensure_indexed_initial(base / width, .None)? }
+    append(db, base, backlog)?
+    let syncs = posix.sync_stats()
+    let sync = zdb_bench.stats.host_sync()
+    let crc = zdb_core_posix.checksum.CrcInstructions.provider()
+    if syncs.failed != 0u64 || syncs.primary == 0u64 || syncs.fallback != 0u64 {
+        fail zdb_core.storage.lsm.LsmError.EnginePoisoned
+    }
+
+    let before = zdb_bench.stats.HdrHistogram.new()
+    for i in 0u64..512u64 {
+        if !probe(ft, vi, vector, i, mut before) { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+    }
+
+    let during = std.sync.Shared.new_mutex(zdb_bench.stats.HdrHistogram.new())
+    defer std.sync.Shared.release_mutex(move during)
+    let phase = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move phase)
+    let elapsed = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move elapsed)
+    let rss_before = zdb_bench.stats.current_rss_bytes()
+    let launch = zdb_bench.stats.now_ns()
+    std.tasks.parallel_for(2u64, { worker =>
+        let text = ft.share()
+        defer text.close()
+        let vectors = vi.share()
+        defer vectors.close()
+        let flag = phase.share()
+        defer std.sync.Shared.release_atomic(move flag)
+        if worker == 0u64 {
+            let clock = elapsed.share()
+            defer std.sync.Shared.release_atomic(move clock)
+            let ready = false
+            while !ready && zdb_bench.stats.elapsed_ns_since(launch) < 5_000_000_000u64 {
+                ready = std.sync.Shared.with(flag) { v => v.load(.Acquire) == 1u64 }
+            }
+            if ready {
+                let t = zdb_bench.stats.now_ns()
+                std.sync.Shared.with(flag) { v => v.store(2u64, .Release) }
+                if catch_up(text, vectors, vector) {
+                    let dt = zdb_bench.stats.elapsed_ns_since(t)
+                    std.sync.Shared.with(clock) { v => v.store(dt, .Release) }
+                }
+            }
+            std.sync.Shared.with(flag) { v => v.store(3u64, .Release) }
+        } else {
+            let hist = zdb_bench.stats.HdrHistogram.new()
+            let dst = during.share()
+            defer std.sync.Shared.release_mutex(move dst)
+            std.sync.Shared.with(flag) { v => v.store(1u64, .Release) }
+            let finished = false
+            while zdb_bench.stats.elapsed_ns_since(launch) < 60_000_000_000u64 {
+                let step = std.sync.Shared.with(flag) { v => v.load(.Acquire) }
+                if step == 3u64 { finished = true; break }
+                if step == 2u64 && !probe(text, vectors, vector, hist.sample_count, mut hist) {
+                    break
+                }
+            }
+            if finished { std.sync.Shared.with_mutex(dst) { mut out => out.merge(hist) } }
+        }
+    })
+    let rss_after = zdb_bench.stats.current_rss_bytes()
+    let ns = std.sync.Shared.with(elapsed) { v => v.load(.Acquire) }
+    let samples = std.sync.Shared.with_mutex(during) { h => h.sample_count }
+    if ns == 0u64 || samples == 0u64 { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+    let after = zdb_bench.stats.HdrHistogram.new()
+    for i in 0u64..512u64 {
+        if !probe(ft, vi, vector, i, mut after) { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+    }
+    let peak = zdb_bench.stats.peak_rss_bytes()
+    // Audit the installed image outside the timing and RSS windows.
+    let verified = if vector {
+        match vi.stats(2u32) { .Some(st) => st.active_nodes, .None => 0u64 }
+    } else {
+        let first = ft.search(.Some(1u32), "anchor", .AllTerms, base + backlog)?
+        let rest = ft.search(.Some(1u32), "daily", .AllTerms, base + backlog)?
+        first.len() + rest.len()
+    }
+    if verified != base + backlog { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+    let kind = if vector { "vector" } else { "fulltext" }
+    let active = std.sync.Shared.with_mutex(during) { h => latency(h) }
+    let line = "{\"kind\":\"$kind\",\"crc\":\"$crc\",\"file_sync\":\"$sync\",\"syncs\":${syncs.primary},\"sync_failures\":${syncs.failed},\"sync_fallbacks\":${syncs.fallback},\"durable_meta\":true,\"verified_rows\":$verified,\"initial_rows\":$base,\"events\":$backlog,\"events_per_revision\":$width,\"final_revision\":$end_rev,\"catchup_ns\":$ns,\"before\":${latency(before)},\"during\":$active,\"after\":${latency(after)},\"rss_before\":$rss_before,\"rss_after\":$rss_after,\"peak_rss\":$peak}\n"
+    std.sys.Stdio.write_out_no_sigpipe(line)?
+}
+
+pub fn run(vector: bool) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, zdb_core_posix.checksum.CrcInstructions }
+{
+    let dir = ".hemefox-bench/catchup-${zdb_bench.stats.now_ns()}"
+    let posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+    defer posix.close()
+    try {
+        std.sys.Fs.make_dir_all(".hemefox-bench")?
+        std.sys.Fs.create_dir(dir)?
+        errdefer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock, zdb_core_posix.checksum.NativeChecksums,
+        } {
+            measure(dir, vector, posix)?
+        }
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Index catch-up I/O failed: ${kind}"); return 1u8 }
+        _ => { std.sys.Stdio.eprintln("Could not verify index catch-up and concurrent searches"); return 1u8 }
+    }
+    0u8
+}

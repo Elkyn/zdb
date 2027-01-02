@@ -5673,6 +5673,76 @@ test "query.tour3: unrestricted fulltext (field == null) rejects declared-field-
     }
 }
 
+test "row policy lists work without an index and fallback pages stop after authorized lookahead" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(5548u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("policy_list", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let rules = zdb_core.security.rls_compiler.RlsEngine.new()
+        rules.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_list: .Some("record.internal in ['open', 'review']"),
+        })?
+        let br = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let no_mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let no_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move br,
+            zdb_core.model.schema.SchemaRegistry.new(), move rules, no_mem, no_trk,
+            zdb_core.model.record.RecordConfig {},
+        )
+        if move no_mem is .Some(m) { m.close() }
+        if move no_trk is .Some(t) { t.close() }
+        defer pe.close()
+        let alice = make_auth("alice", 1u64)
+        for i in 0..9u64 {
+            let label = if i == 0u64 { "private" } else if i == 1u64 { "open" } else { "review" }
+            let inserted = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                op: .Set, client_id: "owner", mutation_id: "add${i}",
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/post${i}")?,
+                payload: zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "internal", value: .String(label) },
+                    zdb_core.model.value.Field { key: "published", value: .Boolean(true) },
+                ])?,
+            }, .None)?
+            assert inserted.status == .Ok
+        }
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        }
+        let prod = zdb_core.query.budgets.QueryBudget { max_or_branches: 1u32 }
+        let all = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice.clone()), prod)?)
+        assert all.records.len() == 8u64 && all.explain.rls_filtered == 1u64
+        assert all.records[0].path.bytes == "/orgs/acme/posts/post1"
+        ast.filters.push(zdb_core.codec.wire_codec.QueryFilter {
+            field: "published", op: .Eq, value: .Boolean(true),
+        })
+        let limits = zdb_core.query.budgets.QueryBudget {
+            allow_fallback_scan: true, unindexed_scan_threshold: 2u64, max_or_branches: 1u32,
+        }
+        ast.limit = .Some(1u32)
+        for i in 1..9u64 {
+            let page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice.clone()), limits)?)
+            assert page.records.len() == 1u64
+            assert page.records[0].path.bytes == "/orgs/acme/posts/post${i}"
+            assert page.explain.authorized_scanned <= 2u64
+            if i < 8u64 { assert page.page_cursor is .Some(_) } else { assert page.page_cursor is .None }
+            ast.page_cursor = move page.page_cursor
+        }
+        // A count must still inspect the complete range and exceed this budget.
+        ast.limit = .None
+        ast.count_only = true
+        let denied = unwrap_q_rej(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice), limits)?)
+        assert denied.code == .IndexRequired && denied.message.contains("unindexed_scan_threshold")
+    }
+}
+
 test "soft-deleted rows consume a separate work allowance and empty authenticated revisions stay masked" {
     let sim = zdb_core.io.sim_io.SimStorageIo.new(5547u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim.close()

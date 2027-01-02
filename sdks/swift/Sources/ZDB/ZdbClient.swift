@@ -693,13 +693,13 @@ public struct ReconnectReport: Sendable, Equatable {
 }
 
 private extension QueryRequest {
-    func resuming(at cursor: PageCursor) -> QueryRequest {
+    func resuming(at cursor: PageCursor?, fullRows: Bool = false) -> QueryRequest {
         QueryRequest(
             path: path, shallow: shallow, depth: depth, filters: filters, orGroups: orGroups,
             fulltext: fulltext, vector: vector, hybrid: hybrid, aggregate: aggregate,
             geo: geo, collectionGroup: collectionGroup, orderBy: orderBy, limit: limit,
-            pageCursor: cursor, projection: projection, countOnly: countOnly,
-            includeRefs: includeRefs, exactGet: exactGet
+            pageCursor: cursor, projection: fullRows ? [] : projection, countOnly: countOnly,
+            includeRefs: fullRows ? [] : includeRefs, exactGet: exactGet
         )
     }
 }
@@ -1733,7 +1733,9 @@ public final class ZdbClient: @unchecked Sendable {
             if let request = watcher.query {
                 guard request.pageCursor?.queryHash != 0,
                       store.boundaries.resolveCollectionPartition(request.path) == id else { continue }
-                queries.append(request)
+                // The watched page is a presentation choice. A fresh snapshot
+                // starts at the first row and must repopulate whole records.
+                queries.append(request.resuming(at: nil, fullRows: true))
             } else if let boundary = store.boundaries.resolve(watcher.path), boundary.partitionId == id {
                 paths.insert(boundary.boundaryPath)
             }

@@ -1646,13 +1646,17 @@ struct ZdbSwiftTests {
             let store = try OfflineStore()
             let transport = maskedTransport()
             let client = try ZdbClient(transport: transport, store: store, isOnline: false, maxSyncPullPages: cap)
-            let stop = try await client.at("/notes").orderBy("rank", .asc).watch { _ in }
+            let old = PageCursor(databaseEpoch: 1, queryHash: 7, securityVersion: 1,
+                                 snapshotRevision: 3, lastSortTuple: [.int64(1)], lastPath: "/notes/old")
+            let stop = try await client.at("/notes").orderBy("rank", .asc)
+                .select("rank").include("owner").cursor(old).watch { _ in }
             let other = try await client.at("/other").orderBy("rank", .asc).watch { _ in }
             defer { stop(); other() }
             try store.setPartitionRevision("notes", revision: 4, databaseEpoch: 1)
             try store.setPartitionRevision("other", revision: 90, databaseEpoch: 1)
             transport.queryHandler = { q in
                 #expect(q.path == "/notes" && q.orderBy.count == 1)
+                #expect(q.projection.isEmpty && q.includeRefs.isEmpty)
                 let first = q.pageCursor == nil
                 let cursor = PageCursor(databaseEpoch: 1, queryHash: 23, securityVersion: 1,
                                         snapshotRevision: 15, lastSortTuple: [.int64(12)], lastPath: "/notes/a")

@@ -30,6 +30,9 @@ import { ZdbClient } from "../src/client.ts";
 import { ZdbEmbeddedClient } from "../src/node_napi.ts";
 import {
   IndexedDbStorageAdapter,
+  HybridWebStorageAdapter,
+  discardInterruptedRefresh,
+  readPersistedIdentity,
   MemoryPersistenceAdapter,
   OfflineZdbClient,
   NormalizedRecordCache,
@@ -554,6 +557,7 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
   await c2.close();
 
   // 2. IndexedDbStorageAdapter structural mock + eviction check
+  let idbCursorCount = 0;
   const idbStores = new Map<string, Map<string, unknown>>();
   const mockIdbFactory = {
     open(_name: string) {
@@ -612,6 +616,7 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
             delete: (k: string) => makeReq(() => { map.delete(k); return undefined; }),
             clear: () => makeReq(() => { map.clear(); return undefined; }),
             openCursor: () => {
+              idbCursorCount++;
               const iter = Array.from(map.entries());
               let idx = 0;
               const r = {
@@ -667,6 +672,8 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
   type MockDir = Map<string, MockFile | MockDir>;
   const rootOpfs: MockDir = new Map();
   let interruptClose = false;
+  let interruptRemove = false;
+  let opfsRecordScans = 0;
   function wrapDir(name: string, dir: MockDir) {
     return {
       kind: "directory" as const,
@@ -709,9 +716,11 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
         };
       },
       async removeEntry(entryName: string) {
+        if (interruptRemove && entryName === "queryCoverage") throw new Error("interrupted clear");
         dir.delete(entryName);
       },
       async *entries() {
+        if (name === "records") opfsRecordScans++;
         for (const [k, v] of dir.entries()) {
           if (v instanceof Map) {
             yield [k, wrapDir(k, v)] as [string, ReturnType<typeof wrapDir>];
@@ -785,6 +794,65 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
   await assert.rejects(recovered.load());
   assert.equal(recovered.getRecord(row.path), undefined);
   assert.deepEqual(await after.get("meta", "cache_refresh_v1"), Uint8Array.of(123));
+
+  const legacyOwner = {
+    endpoint: "https://example.org", database: "test", issuer: "example",
+    audience: "test", subject: "alice", tenantId: "tenant",
+  };
+  await after.set("meta", "cache_meta_v1", encodeJsonBytes({ identity: legacyOwner }));
+  await after.set("outbox", "edit", Uint8Array.of(8, 13));
+  await after.set("meta", "quarantine", Uint8Array.of(21));
+  interruptRemove = true;
+  await assert.rejects(discardInterruptedRefresh(after), /interrupted clear/);
+  interruptRemove = false;
+  const failed = openStorage();
+  await assert.rejects(new NormalizedRecordCache(failed).load());
+  assert.ok(await failed.get("meta", "cache_refresh_v1"));
+  assert.equal(await discardInterruptedRefresh(failed), true);
+  assert.equal(await discardInterruptedRefresh(failed), false);
+  assert.equal(await failed.get("meta", "cache_meta_v1"), null);
+  assert.deepEqual(await readPersistedIdentity(failed, true), legacyOwner);
+  assert.deepEqual(await failed.get("outbox", "edit"), Uint8Array.of(8, 13));
+  assert.deepEqual(await failed.get("meta", "quarantine"), Uint8Array.of(21));
+  assert.deepEqual(await failed.entries("records"), []);
+  assert.deepEqual(await failed.entries("queryCoverage"), []);
+  assert.equal((await new NormalizedRecordCache(failed).load()).evicted, false);
+  await failed.close();
+
+  const originalIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const hybrid = (() => {
+    try {
+      Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: mockIdbFactory });
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true, value: { storage: { getDirectory: async () => wrapDir("root", rootOpfs) } },
+      });
+      return new HybridWebStorageAdapter("hybrid");
+    } finally {
+      for (const [name, descriptor] of [["indexedDB", originalIdb], ["navigator", originalNavigator]] as const) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    }
+  })();
+  for (const write of [
+    () => hybrid.set("records", "/a", Uint8Array.of(3)),
+    () => hybrid.set("queryCoverage", "q", Uint8Array.of(1)),
+    () => hybrid.applyCacheUpdates([
+      { namespace: "records", key: "/b", value: Uint8Array.of(5) },
+      { namespace: "queryCoverage", key: "p", value: Uint8Array.of(8) },
+    ]),
+    () => hybrid.delete("records", "/b"),
+    () => hybrid.clearNamespace("queryCoverage"),
+  ]) {
+    opfsRecordScans = idbCursorCount = 0;
+    await write();
+    assert.equal(opfsRecordScans, 1);
+    assert.equal(idbCursorCount, 1);
+    assert.equal((await hybrid.checkIntegrityOrReset()).intact, true);
+  }
+  assert.deepEqual(await hybrid.get("records", "/a"), Uint8Array.of(3));
+  await hybrid.close();
 
   const broken = new OpfsStorageAdapter("broken", async () => { throw new Error("storage unavailable"); });
   await assert.rejects(broken.get("meta", "cache_refresh_v1"), /storage unavailable/);

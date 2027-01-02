@@ -43,12 +43,15 @@ pub linear struct RangeStream {
     partition_id: str,
     revision_end: u64,
     exhausted: bool,
+    buffered: Option<zdb_core.model.mutation.ChangeEvent>,
+    entry_bytes: u64,
 }
 
 pub fn RangeStream.next(mut s: RangeStream) -> Option<zdb_core.model.mutation.ChangeEvent>
     needs { zdb_core.io.storage_io.StorageIo }
     fails { JournalError }
 {
+    if s.buffered is .Some(_) { return std.mem.replace(mut s.buffered, .None) }
     if s.exhausted {
         return .None
     }
@@ -79,6 +82,7 @@ pub fn RangeStream.next(mut s: RangeStream) -> Option<zdb_core.model.mutation.Ch
                 } catch {
                     _ => fail JournalError.CorruptJournalEntry
                 }
+                s.entry_bytes = entry.key.len() + entry.value.len()
                 return .Some(move ev)
             }
         }
@@ -86,8 +90,44 @@ pub fn RangeStream.next(mut s: RangeStream) -> Option<zdb_core.model.mutation.Ch
     .None
 }
 
+pub struct CommitPage {
+    pub events: Vec<zdb_core.model.mutation.ChangeEvent>,
+    pub through_revision: u64,
+}
+
+// Publish only whole revisions. The targets bound a page except for one
+// transaction and the first event of the next page, retained by the stream.
+priv fn read_commit_page(
+    mut s: RangeStream, event_target: u64, byte_target: u64,
+) -> CommitPage needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let events: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    let bytes = 0u64
+    let last = 0u64
+    while true {
+        let opt = s.next()?
+        let .Some(ev) = move opt else {
+            return CommitPage { events: move events, through_revision: s.revision_end }
+        }
+        if events.len() > 0u64 && last != ev.revision &&
+           (events.len() >= event_target || bytes.saturating_add(s.entry_bytes) > byte_target) {
+            s.buffered = .Some(move ev)
+            break
+        }
+        last = ev.revision
+        bytes = bytes.saturating_add(s.entry_bytes)
+        events.push(move ev)
+    }
+    CommitPage { events: move events, through_revision: last }
+}
+
+pub fn RangeStream.next_commits(mut s: RangeStream, event_target: u64 = 256u64) -> CommitPage
+    needs { zdb_core.io.storage_io.StorageIo } fails { JournalError }
+{
+    read_commit_page(mut s, std.num.min(256u64, event_target), 1024u64 * 1024u64)?
+}
+
 pub fn RangeStream.close(move s: RangeStream) needs { zdb_core.io.storage_io.StorageIo } {
-    let RangeStream { iter, partition_id: _, revision_end: _, exhausted: _ } = move s
+    let RangeStream { iter, .. } = move s
     iter.close()
 }
 
@@ -448,6 +488,13 @@ pub fn ChangeJournal.stream_range(
     snapshot_seq: Option<u64>,
 ) -> RangeStream needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
     let _ = ChangeJournal.check_retention(lsm, partition_id, rev_start, snapshot_seq)?
+    open_range(lsm, partition_id, rev_start, rev_end, snapshot_seq)?
+}
+
+priv fn open_range(
+    lsm: zdb_core.storage.lsm.LsmEngine, partition_id: str, rev_start: u64,
+    rev_end: u64, snapshot_seq: Option<u64>,
+) -> RangeStream needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
     let start_key = zdb_core.codec.storage_codec.encode_change_journal_key(
         partition_id,
         rev_start,
@@ -468,7 +515,22 @@ pub fn ChangeJournal.stream_range(
         partition_id: partition_id.clone(),
         revision_end: rev_end,
         exhausted: rev_end < rev_start,
+        buffered: .None, entry_bytes: 0u64,
     }
+}
+
+// Retention and iteration must observe the same snapshot, including
+// when a writer is catching up an index outside a read transaction.
+pub fn ChangeJournal.catchup_stream(
+    lsm: zdb_core.storage.lsm.LsmEngine, partition_id: str, after: u64, target: u64, snapshot_seq: Option<u64>,
+) -> RangeStream needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    if snapshot_seq is .None {
+        let snap = lsm.open_snapshot()
+        defer lsm.release_snapshot(snap)
+        return ChangeJournal.catchup_stream(lsm, partition_id, after, target, .Some(snap.seq))?
+    }
+    let _ = ChangeJournal.check_retention(lsm, partition_id, after, snapshot_seq)?
+    open_range(lsm, partition_id, after.saturating_add(1u64), target, snapshot_seq)?
 }
 
 pub fn ChangeJournal.scan_range(
@@ -770,6 +832,21 @@ test "partition_change_journal_append_scan_retention_and_stream" {
         ChangeJournal.append_to_batch(mut batch, pid, ev2)?
         ChangeJournal.append_to_batch(mut batch, pid, ev3)?
         let _ = lsm.apply_write_batch(batch, true)?
+
+        // Catch-up never publishes half a revision even when the first
+        // complete commit exceeds the event target or the byte target.
+        for tiny_bytes in [false, true] {
+            let stream = ChangeJournal.catchup_stream(lsm, pid, 0u64, 5u64, .None)?
+            defer stream.close()
+            let a = read_commit_page(mut stream, if tiny_bytes { 128u64 } else { 1u64 },
+                                     if tiny_bytes { 1u64 } else { 4096u64 })?
+            assert a.events.len() == 2u64 && a.through_revision == 1u64
+            assert a.events[0].ordinal == 0u32 && a.events[1].ordinal == 1u32
+            let b = stream.next_commits()?
+            assert b.events.len() == 1u64 && b.through_revision == 5u64
+            assert b.events[0].revision == 2u64
+            assert stream.next()? is .None
+        }
 
         // Bounded scan pagination (1 event at a time)
         let b1 = ScanBudget { max_events: 1u64, max_bytes: 0u64, max_scanned_keys: 0u64 }

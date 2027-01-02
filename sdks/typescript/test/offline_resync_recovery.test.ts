@@ -813,7 +813,7 @@ test("Shallow and depth-limited queries MUST NOT bootstrap or advance partition 
   );
 });
 
-test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendant and never sets shallow partition checkpoint", async () => {
+test("A shallow query alone cannot advance the partition cursor, a complete refresh can", async () => {
   // 1. Direct unit check: markQueryCoverageComplete with shallow: true or depth !== undefined
   //    MUST NEVER bootstrap a partition checkpoint even on an empty cache!
   {
@@ -1043,7 +1043,8 @@ test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendan
   assert.equal(refreshed.incomplete, false);
   assert.equal(refreshed.epochReset, false);
   assert.equal(maskedPulls, 1);
-  assert.deepEqual(client.getCache().getPartitionCheckpoint("acme"), { revision: 0n, ordinal: null });
+  // Both the shallow parent and its nested descendant were refreshed.
+  assert.deepEqual(client.getCache().getPartitionCheckpoint("acme"), { revision: 75n, ordinal: null });
   await client.simulateOffline();
   const fresh = await client.at("/orgs/acme/posts/p1/comments/c1").get();
   assert.deepEqual(fresh.data, { body: "after masked batch" });
@@ -1796,7 +1797,7 @@ test("Failed or pagination-exhausted collection resync surfaces incomplete: true
   }
 });
 
-test("A masked partition refresh stages every page without clearing siblings or advancing the journal", async () => {
+test("A masked partition refresh advances the journal only after every page succeeds", async () => {
   const row = (path: string, rev: bigint, pid = "notes"): RecordEnvelope => ({
     partitionId: pid, path, revision: rev, generation: 1n, deleted: false, payload: { title: String(rev) },
   });
@@ -1869,7 +1870,7 @@ test("A masked partition refresh stages every page without clearing siblings or 
     assert.equal(cache.getRecord("/notes/a")?.revision, ok ? 15n : 4n);
     assert.equal(cache.getRecord("/notes/b")?.revision, ok ? 15n : undefined);
     assert.equal(cache.getRecord("/other/x")?.revision, 90n);
-    assert.deepEqual(cache.getPartitionCheckpoint("notes"), { revision: 5n, ordinal: 8 });
+    assert.deepEqual(cache.getPartitionCheckpoint("notes"), ok ? { revision: 15n, ordinal: null } : { revision: 5n, ordinal: 8 });
     assert.deepEqual(cache.getPartitionCheckpoint("other"), { revision: 95n, ordinal: null });
   }
   mode = "denied";
@@ -1883,6 +1884,67 @@ test("A masked partition refresh stages every page without clearing siblings or 
   assert.equal(client.getCache().checkQueryCoverage({ path: "/notes" }).complete, false);
   assert.equal(client.getCache().getRecord("/other/x")?.revision, 90n);
   await client.close();
+});
+
+test("Masked pulls resume past a full hidden window at the minimum usable revision", async () => {
+  for (const older of [9005n, 5n, 0n, null]) {
+    const storage = new MemoryStorage();
+    const pulls: bigint[] = [];
+    let reads = 0;
+    const row = (path: string, rev: bigint): RecordEnvelope => ({
+      partitionId: "notes", path, revision: rev, generation: 1n, deleted: false, payload: { title: path },
+    });
+    const transport: OfflineTransport = {
+      defaultClientId: "masked-window",
+      nextMutationId: () => "unused",
+      async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+        assert.equal(req.exactGet, true);
+        reads++;
+        const revision = req.path === "/notes/b" ? older : 9100n;
+        if (revision === null) throw new ZdbError(ErrorCode.NOT_FOUND, "missing");
+        return {
+          databaseEpoch: 1n, snapshotRevision: revision, count: revision ? 1n : 0n,
+          items: revision ? [row(req.path, revision)] : [], includedRefs: [], nextPageCursor: null,
+        };
+      },
+      async executeExplain() { throw new Error("unused"); },
+      async executeMutate() { throw new Error("unused"); },
+      async executeTx() { throw new Error("unused"); },
+      async pullChanges(id, revision, _epoch, ordinal) {
+        assert.equal(id, "notes");
+        pulls.push(BigInt(revision));
+        const masked = BigInt(revision) < 9005n;
+        return {
+          databaseEpoch: 1n, currentRevision: masked ? BigInt(revision) : 9101n,
+          gcFloorRevision: 0n, securityVersion: 1n, events: [], hasMore: false,
+          snapshotRequired: masked, lastOrdinal: ordinal ?? 0xffffffff,
+        };
+      },
+    };
+    const open = () => new OfflineZdbClient({ clientId: "masked-window", storage, transport, online: true });
+    const first = open();
+    await first.init();
+    const cache = first.getCache();
+    await cache.putRecord(row("/notes/a", 4n));
+    await cache.putRecord(row("/notes/b", 4n));
+    await cache.updatePartitionCursor("notes", 5n, 1n, 1n, undefined, 8);
+    assert.equal((await first.reconnect()).incomplete, false);
+    const expected = older === 9005n ? { revision: older, ordinal: null } : { revision: 5n, ordinal: 8 };
+    assert.deepEqual(cache.getPartitionCheckpoint("notes"), expected);
+    await first.close();
+    const second = open();
+    await second.init();
+    assert.deepEqual(second.getCache().getPartitionCheckpoint("notes"), expected);
+    assert.equal(second.getCache().getRecord("/notes/b")?.deleted, !older);
+    assert.equal(reads, 2);
+    if (older === 9005n) {
+      assert.equal(second.getCache().getPartitionRevision("notes"), 9005n);
+      assert.equal((await second.reconnect()).incomplete, false);
+      assert.deepEqual(pulls, [5n, 9005n]);
+      assert.equal(reads, 2);
+    }
+    await second.close();
+  }
 });
 
 test("A committed refresh survives interruption after every store write without exposing a mixed view", async () => {
@@ -1949,7 +2011,7 @@ test("A committed refresh survives interruption after every store write without 
           assert.equal(fresh.checkQueryCoverage(query).revision, expected);
           assert.equal(fresh.checkQueryCoverage(query).complete, true);
           assert.equal(fresh.listCoveredQueries().length, committed ? 1 : 2);
-          assert.deepEqual(fresh.getPartitionCheckpoint("notes"), { revision: 5n, ordinal: 8 });
+          assert.deepEqual(fresh.getPartitionCheckpoint("notes"), committed ? { revision: 10n, ordinal: null } : { revision: 5n, ordinal: 8 });
           assert.deepEqual(await recovered.get("outbox", "pending"), Uint8Array.of(1, 2));
           assert.equal(await recovered.get("meta", "cache_refresh_v1"), null);
         }

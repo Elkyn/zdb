@@ -104,3 +104,22 @@ node bench/compare/build_release.mjs
 node bench/compare/run_index_partitions.mjs > build/partitions.json
 node bench/compare/run_index_partitions.mjs --verify build/partitions.json
 ```
+
+## Searching during index catch-up
+
+Run the following commands from a clean checkout with two or more worker threads available.
+
+```sh
+node bench/compare/build_release.mjs
+mkdir -p build/results
+node bench/compare/run_index_catchup.mjs > build/results/catchup.json
+node bench/compare/run_index_catchup.mjs --verify build/results/catchup.json
+```
+
+The runner alternates the two index types for six trials each. Each process starts a fresh on-disk database. It builds one index over 1,024 rows and appends 4,096 records and their journal events with eight events per revision. Setup uses 128 records per durable batch and a separate WAL metadata barrier. Setup and final row verification are outside the measured interval.
+
+One reader requests ten results without a pause. Full-text queries search 32 titles containing `anchor`. Vector queries rotate through the initial 1,024 embeddings and use 32-dimensional cosine distance, M = 8, construction beam 32 and search beam 64. These internal index operations omit query planning, row policies, document loading and the network. Use W5, W16 and the WebSocket suite for those costs.
+
+The reader takes 512 samples before and after catch-up. During catch-up it times every search started while the writer runs, including the last one if it finishes later. The index accepts up to 64 full-text events or 16 vector events per page, with a 1 MiB encoded input target. It finishes the current transaction even if a target is exceeded and keeps one event for the following page. Each publication holds the image mutex. A waiting writer gets priority over new search arrivals.
+
+The report gives the median of six per-process p99 estimates in each phase, the longest observed search during catch-up and the median time to reach revision 640. Read the sample counts alongside p99. Small samples make tail estimates sensitive to a single delay. Peak resident memory covers the whole process through the final search, including database setup.

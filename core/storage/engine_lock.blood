@@ -86,6 +86,17 @@ priv fn wait_for_change(l: EngineRwLock, blocked_mask: u64) {
     }
 }
 
+// Admission only. Acquiring the data mutex remains mandatory. Calls
+// already past this point may finish while a new writer is waiting.
+pub fn EngineRwLock.yield_to_writers(l: EngineRwLock) {
+    // Wait for one handoff only. A subsequent maintenance batch must
+    // not keep a reader parked indefinitely.
+    let writers = rw_writer_active | rw_writer_waiting
+    if (std.sync.Shared.with(l.counts) { a => (a.load(.Acquire) & writers) != 0u64 }) {
+        wait_for_change(l, writers)
+    }
+}
+
 pub fn EngineRwLock.lock_shared(l: EngineRwLock) {
     let spin: u32 = 0u32
     while spin < 32u32 {
@@ -126,6 +137,13 @@ pub fn EngineRwLock.unlock_shared(l: EngineRwLock) {
 }
 
 pub fn EngineRwLock.lock_exclusive_drained(l: EngineRwLock, lsm: zdb_core.storage.lsm.LsmEngine) {
+    l.lock_exclusive()
+    // Drain pending WAL syncs without holding the notification mutex.
+    lsm.wait_for_wal_pipeline_quiesce()
+}
+
+// For in-memory state that has no WAL pipeline.
+pub fn EngineRwLock.lock_exclusive(l: EngineRwLock) {
     std.sync.Shared.with_mutex(l.state) { mut st =>
         st.writers_waiting = st.writers_waiting + 1u32
         let _ = std.sync.Shared.with(l.counts) { a => a.fetch_or(rw_writer_waiting, .AcqRel) }
@@ -144,8 +162,6 @@ pub fn EngineRwLock.lock_exclusive_drained(l: EngineRwLock, lsm: zdb_core.storag
                         let _ = std.sync.Shared.with(l.counts) { a => a.fetch_and(0xFFFF_FFFF_FFFF_FFFFu64 ^ rw_writer_waiting, .AcqRel) }
                     }
                 }
-                // Drain pending WAL syncs without holding EngineRwLock's internal mutex.
-                lsm.wait_for_wal_pipeline_quiesce()
                 return
             }
             continue

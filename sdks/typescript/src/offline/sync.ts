@@ -2129,6 +2129,9 @@ export class OfflineZdbClient implements ZdbTransport {
           if (!root.exactGet || !(err instanceof ZdbError) || !isPermanentResyncEvictionCode(err.code)) {
             return fail(root.path);
           }
+          // A terminal exact miss has no snapshot revision. It must
+          // participate in the minimum even when other scopes are newer.
+          scopes.push({ request: root, revision: 0n, paths: [] });
           break;
         }
         this.assertSessionCurrent(session, "partition refresh");

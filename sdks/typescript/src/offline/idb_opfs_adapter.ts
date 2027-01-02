@@ -190,7 +190,12 @@ async function computeCacheManifest(backend: StorageBackend): Promise<IntegrityM
   };
 }
 
+// The hybrid store owns a single manifest covering both backends. Its
+// private children must never publish a partial manifest in the same IDB.
+const hybridChildren = new WeakSet<StorageBackend>();
+
 async function refreshIntegrityManifest(backend: StorageBackend): Promise<void> {
+  if (hybridChildren.has(backend)) return;
   const manifest = await computeCacheManifest(backend);
   await backend.set("meta", INTEGRITY_KEY, encodeJsonBytes(manifest));
 }
@@ -857,8 +862,8 @@ export class OpfsStorageAdapter implements StorageBackend {
     const base = await this.getBaseDir();
     try {
       await base.removeEntry(ns, { recursive: true });
-    } catch {
-      // ignore if absent
+    } catch (error) {
+      if (!isMissingOpfsEntry(error)) throw error;
     }
     await base.getDirectoryHandle(ns, { create: true });
     if (ns === "records" || ns === "queryCoverage") {
@@ -871,8 +876,8 @@ export class OpfsStorageAdapter implements StorageBackend {
     for (const ns of STORAGE_NAMESPACES) {
       try {
         await base.removeEntry(ns, { recursive: true });
-      } catch {
-        // ignore
+      } catch (error) {
+        if (!isMissingOpfsEntry(error)) throw error;
       }
       await base.getDirectoryHandle(ns, { create: true });
     }
@@ -910,6 +915,10 @@ export class HybridWebStorageAdapter implements StorageBackend {
       opfs = null;
     }
     this.opfs = opfs;
+    if (opfs) {
+      hybridChildren.add(this.idb);
+      hybridChildren.add(opfs);
+    }
   }
 
   private backendFor(ns: StorageNamespace): StorageBackend {

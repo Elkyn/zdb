@@ -96,6 +96,8 @@ With a storage directory, the SDK persists cached records, pending writes and ch
 
 ### Recover a disconnected client
 
+For an embedded journal read, pass `-1L` as the revision to start at the beginning. The engine ignores the ordinal with this revision. Other revisions and expected epochs must be nonnegative. The ordinal is an unsigned 32-bit value, with `null` or `0xFFFFFFFFL` denoting a completed revision.
+
 Call `reconnect` after restoring connectivity. The client flushes queued writes and resumes each partition from its last saved revision and ordinal. Check `report.incomplete` before treating the local view as current. Call `reconnect` again after a transient failure or when the page limit leaves work pending.
 
 An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client loads the watched query pages first. It then reads each cached or watched path missing from those full records. Projections and counts cannot satisfy a document read. A refresh with **P** query pages and **N** uncovered paths uses **P + N** sequential reads.

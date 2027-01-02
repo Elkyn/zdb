@@ -1018,13 +1018,16 @@ class ZdbClientTest {
             val store = OfflineStore()
             val transport = SnapshotTransport()
             val client = ZdbClient(transport, store, online = false, maxSyncPullPages = cap)
-            val stop = client.at("/notes").orderBy("rank", SortDirection.ASC).watch {}
+            val old = PageCursor(1L, 7L, 1L, 3L, listOf(ZdbValue.Int64(1L)), "/notes/old")
+            val stop = client.at("/notes").orderBy("rank", SortDirection.ASC)
+                .select("rank").include("owner").cursor(old).watch {}
             val other = client.at("/other").orderBy("rank", SortDirection.ASC).watch {}
             store.setPartitionRevision("notes", 4L, 1L)
             store.setPartitionRevision("other", 90L, 1L)
             transport.query = { req ->
                 assertEquals("/notes", req.path)
                 assertEquals(1, req.orderBy.size)
+                assertTrue(req.projection.isEmpty() && req.includeRefs.isEmpty())
                 val first = req.pageCursor == null
                 val cursor = PageCursor(1L, 23L, 1L, 15L, listOf(ZdbValue.Int64(12L)), "/notes/a")
                 if (!first) assertEquals(cursor, req.pageCursor)

@@ -3081,6 +3081,14 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                     r#""order_by":[{"field":"a","direction":"descending"}]"#,
                     r#""order_by":[{"field":"a","dir":13}]"#,
                     r#""order_by":[{"field":"a","desc":"false"}]"#,
+                    r#""vector":{"field":"v","values":[1],"vec":[2]}"#,
+                    r#""geo":{"field":"g","near":{"lat":0,"lng":0,"lon":1,"radius_meters":1}}"#,
+                    r#""geo":{"field":"g","near":{"lat":0,"lng":0,"radius_meters":1,"radiusMeters":2}}"#,
+                    r#""geo":{"field":"g","within_box":null,"withinBox":null}"#,
+                    r#""geo":{"field":"g","box":{"min_lat":0,"minLat":1,"minLng":0,"maxLat":2,"maxLng":2}}"#,
+                    r#""aggregations":null,"aggregate":null"#,
+                    r#""aggregate":{"aggregations":[{"alias":"n","op":"count"}],"aggs":[]}"#,
+                    r#""aggregate":{"aggs":[{"alias":"n","op":"count"}],"group_limit":2},"group_limit":1"#,
                     r#""hybrid":{"bm25_only":"invalid"}"#,
                     r#""fulltext":{"text":"word","field":7}"#,
                     r#""fulltext":{"text":""}"#, r#""fulltext":{"text":"x","match_mode":false}"#,
@@ -3124,6 +3132,13 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                 )?
                 assert rq_bob.status == 200u16
                 assert rq_bob.body_str().contains(r#""count":0,"snapshot_revision":0"#)
+
+                let empty_count = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/query", .Some(bob_jwt.clone()),
+                    r#"{"collection":"/orgs/victim/posts","aggregations":[{"alias":"n","op":"count"}]}"#,
+                )?
+                assert empty_count.status == 200u16
+                assert empty_count.body_str().contains(r#""snapshot_revision":0"#)
 
                 for bad in [
                     r#""minDepth":-1"#, r#""max_depth":2.5"#, r#""min_depth":"2""#,

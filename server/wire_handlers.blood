@@ -66,52 +66,6 @@ priv fn write_u8(mut buf: Vec<u8>, b: u8) {
     buf.push(b)
 }
 
-/// Verifies whether `auth_opt` is authorized for at least one path inside `partition_id`
-/// during `SyncPullReq` (denying cross-tenant partition sync).
-pub fn caller_has_authorized_partition_scope_for_sync(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
-    partition_id: str,
-    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
-) -> bool {
-    let auth = match auth_opt {
-        .Some(a) => a,
-        .None => return true, // Caller checks require_auth before reaching here.
-    }
-    if zdb_server.http_ws.is_admin_claims(auth) { return true }
-    if !auth.authenticated { return false }
-
-    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
-        .Some(ms) => .Some(ms.lookup()),
-        .None => .None,
-    }
-    // Check partition-scoped membership if partition_id starts with "org:" or matches org claim.
-    if partition_id.starts_with("org:") {
-        let org_id = partition_id[4u64..partition_id.len()].clone()
-        if mem is .Some(m) {
-            if m.is_member(org_id, auth.uid, .None) { return true }
-        }
-        if auth.claims is .Object(fields) {
-            for f in fields.view_of() {
-                if f.key == "org_id" || f.key == "org" || f.key == "tenant_id" {
-                    if f.value == .String(org_id.clone()) { return true }
-                }
-            }
-        }
-        // Fallback: check RLS feasibility on `/orgs/<org_id>`
-        if (try {
-            let p = zdb_core.model.path.Path.parse("/orgs/${org_id}")?
-            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-                rls.is_operation_feasible(.List, p, auth, mem) || rls.is_operation_feasible(.Get, p, auth, mem)
-            }
-        } catch { _ => false }) {
-            return true
-        }
-        return false
-    }
-    // Global/non-org partitions require explicit RLS feasibility or authenticated caller.
-    true
-}
-
 priv const gc_max_batch_entries: u64 = 64u64
 priv const gc_max_coalesced_batch_bytes: u64 = 1024u64 * 1024u64
 priv const gc_coalesce_wait_ns: u64 = 80_000u64

@@ -1819,7 +1819,7 @@ public final class OfflineStore: @unchecked Sendable {
 
     private static let maxFulltextTokenBytes = 128
 
-    /// Server-identical UTF-8 byte tokenizer matching `core/partition/fulltext.zig`:
+    /// UTF-8 byte tokenizer used for offline search.
     /// - Token bytes: ASCII alphanumeric (`a-z`, `A-Z`, `0-9`), `_`, or any byte `>= 0x80`.
     /// - Case folding: ASCII-only (`A-Z` -> `a-z`); non-ASCII bytes `>= 0x80` stay untouched.
     /// - Max token length: 128 UTF-8 bytes (bytes beyond 128 in the same token are truncated).
@@ -2364,7 +2364,7 @@ public final class OfflineStore: @unchecked Sendable {
             let fieldVal: ZdbValue = (f.field == "__path__")
                 ? .string(env.path)
                 : extractField(from: env.payload, fieldPath: f.field)
-            // MUST check `.exists` BEFORE checking `.absent` (matching core/query/executor.zig)
+            // MUST check `.exists` BEFORE checking `.absent`
             if f.op == .exists {
                 guard case .bool(let expected) = f.value else { return false }
                 let present = !fieldVal.isAbsent
@@ -2407,7 +2407,7 @@ public final class OfflineStore: @unchecked Sendable {
         return true
     }
 
-    /// WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`).
+    /// WGS-84 mean spherical Earth radius in meters.
     public static let earthRadiusMeters: Double = 6_371_000.0
 
     /// Exact WGS-84 spherical Haversine distance in meters.

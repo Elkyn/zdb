@@ -21,6 +21,8 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeExplain(JNIEnv* env, j
 JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeGet(JNIEnv* env, jclass cls, jlong handle, jstring path, jbyteArray auth_ctx_or_null);
 JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeRegisterIndex(JNIEnv* env, jclass cls, jlong handle, jbyteArray def_wire_or_json);
 JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeRegisterPolicy(JNIEnv* env, jclass cls, jlong handle, jstring pattern, jstring rules_json);
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesChecked(
+    JNIEnv*, jclass, jlong, jstring, jlong, jlong, jboolean, jlong, jbyteArray);
 JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChanges(JNIEnv* env, jclass cls, jlong handle, jstring partition_id, jlong after_rev);
 JNIEXPORT jstring JNICALL Java_dev_zdb_ZdbNative_nativeStatsJson(JNIEnv* env, jclass cls, jlong handle);
 JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeValueCompare(JNIEnv* env, jclass cls, jbyteArray a_enc, jbyteArray b_enc);
@@ -508,6 +510,15 @@ int main(void) {
     assert(rpull->bytes[3] == 15 /* SYNC_PULL_RESP */);
     uint32_t ev_count = r_u32(rpull->bytes + 16 + 32);
     assert(ev_count == 2);
+    const jlong invalid[][3] = {
+        { -2, 0, 1 }, { 0, -1, 1 }, { 0, (jlong)UINT32_MAX + 1, 1 }, { 0, 0, -1 }
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        assert(Java_dev_zdb_ZdbNative_nativePullChangesChecked(
+            env, NULL, handle, jpid, invalid[i][0], invalid[i][1], JNI_TRUE, invalid[i][2], NULL) == NULL);
+        assert((*env)->ExceptionCheck(env) && g_last_ex_code == ZDB_STATUS_INVALID_ARGUMENT);
+        (*env)->ExceptionClear(env);
+    }
     free_obj(jpid);
     free_obj(rpull);
 

@@ -1222,7 +1222,8 @@ class ZdbClient(
             val q = watcher.query
             if (q != null) {
                 if (q.pageCursor?.queryHash != 0L && store.boundaries.resolveCollectionPartition(q.path) == seed.id) {
-                    queries.add(q)
+                    // A refresh starts at the first page and repopulates whole records.
+                    queries.add(q.copy(pageCursor = null, projection = emptyList(), includeRefs = emptyList()))
                 }
             } else {
                 val boundary = store.boundaries.resolve(watcher.path)

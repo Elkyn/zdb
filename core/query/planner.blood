@@ -1907,6 +1907,36 @@ priv fn match_fulltext_index_for_query(idx: OwnedIndexMeta, field_opt: Option<st
     }
 }
 
+// Policy predicates are optional access hints. In particular, never
+// multiply a caller's union branches by a policy list. A single-field
+// scalar index can cover all the equalities of one small policy list.
+// Keep other lists in the mandatory per-document policy check.
+priv fn can_push_policy_list(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    existing: [zdb_core.codec.wire_codec.QueryFilter],
+    indexes: [OwnedIndexMeta],
+    field: str,
+    value: zdb_core.model.value.Value,
+    limit: u32,
+) -> bool {
+    if ast.or_groups.len() > 0u64 || ast.filter_tree is .Some(_) ||
+        ast.fulltext is .Some(_) || ast.vector is .Some(_) || ast.geo is .Some(_) ||
+        ast.hybrid is .Some(_) { return false }
+    let .Array(items) = value else { return false }
+    if items.len() == 0u64 || items.len() > limit.to_u64() { return false }
+    for f in existing {
+        if f.op == .In || f.op == .ArrayContainsAny { return false }
+    }
+    for idx in indexes {
+        if idx.kind == .Scalar && idx.state == .Ready && !idx.collection_group &&
+            idx.fields.len() == 1u64 && idx.fields[0].name == field &&
+            match_collection_prefix(idx.collection_pattern, ast.collection_path, .None, false) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn Planner.plan_with_indexes_in_partition(
     ast: zdb_core.codec.wire_payloads.QueryAst,
     boundaries: zdb_core.model.path.BoundaryRegistry,
@@ -2082,6 +2112,12 @@ pub fn Planner.plan_with_indexes_in_partition(
             rls_residual = constraint.has_residual
             for rp in constraint.predicates.view_of() {
                 if convert_rls_predicate_op(rp.op) is .Some(fop) {
+                    if fop == .In && !can_push_policy_list(
+                        ast, eff_filters.view_of(), indexes, rp.field_name, rp.value, budget.max_or_branches,
+                    ) {
+                        rls_residual = true
+                        continue
+                    }
                     let qf = zdb_core.codec.wire_codec.QueryFilter {
                         field: rp.field_name.clone(),
                         op: fop,
@@ -2632,8 +2668,8 @@ pub fn Planner.plan_with_indexes_in_partition(
             })
         }
         let sugg = match ast.collection_group {
-            .Some(cg) => build_collection_group_suggested_index(cg, eff_filters.view_of(), obs.view_of()),
-            .None => with_boundary_pattern(build_suggested_index(ast.collection_path, eff_filters.view_of(), obs.view_of()), boundaries, ast.collection_path),
+            .Some(cg) => build_collection_group_suggested_index(cg, user_filters.view_of(), obs.view_of()),
+            .None => with_boundary_pattern(build_suggested_index(ast.collection_path, user_filters.view_of(), obs.view_of()), boundaries, ast.collection_path),
         }
         if !allow_fb {
             return PlanOutcome.Rejected(PlanFailure {
@@ -2821,8 +2857,8 @@ pub fn Planner.plan_with_indexes_in_partition(
     }
 
     let sugg = match ast.collection_group {
-        .Some(cg) => build_collection_group_suggested_index(cg, eff_filters.view_of(), obs.view_of()),
-        .None => with_boundary_pattern(build_suggested_index(ast.collection_path, eff_filters.view_of(), obs.view_of()), boundaries, ast.collection_path),
+        .Some(cg) => build_collection_group_suggested_index(cg, user_filters.view_of(), obs.view_of()),
+        .None => with_boundary_pattern(build_suggested_index(ast.collection_path, user_filters.view_of(), obs.view_of()), boundaries, ast.collection_path),
     }
 
     if !allow_fb {
@@ -3174,4 +3210,45 @@ test "typed ordinary queries enforce the path depth ceiling" {
     Planner.validate_ast(ast, budget)?
     ast.depth = .Some(zdb_core.model.path.max_depth.to_u16() + 1u16)
     assert (try { Planner.validate_ast(ast, budget)? }) is .Err(.InvalidQueryAst)
+}
+
+test "policy lists require neither a user branch nor a public index suggestion" {
+    let registry = zdb_core.model.path.BoundaryRegistry.init_auto()
+    let policy = zdb_core.security.rls_compiler.RlsEngine.new()
+    policy.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/posts/$id"#, can_list: .Some("record.internal in ['open', 'review']"),
+    })?
+    let auth = zdb_core.security.jwt.AuthContext { uid: "reader", authenticated: true, claims: .Object(Vec.new()) }
+    let ast = zdb_core.codec.wire_payloads.QueryAst { collection_path: zdb_core.model.path.Path.parse("/posts")? }
+    let normal = zdb_core.query.budgets.QueryBudget {}
+    let meta = OwnedIndexMeta {
+        id: 11u32, name: "internal", collection_pattern: "/posts", kind: .Scalar,
+        fields: [zdb_core.model.schema.IndexField { name: "internal", direction: .Asc }],
+    }
+    let plain = Planner.plan_with_indexes(ast, registry, [], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+    assert plain is .Ok(p) && p.kind == .PrimaryScan && p.rls_residual_needed
+    let indexed = Planner.plan_with_indexes(ast, registry, [meta.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+    assert indexed is .Ok(plan) && plan.kind == .OrUnion && plan.rls_pushed_predicates.len() == 1u64
+    let tight = zdb_core.query.budgets.QueryBudget { max_or_branches: 1u32 }
+    let large = Planner.plan_with_indexes(ast, registry, [meta.duplicate()], policy, .Some(auth.clone()), .None, tight, false, .Allowed)?
+    assert large is .Ok(filtered) && filtered.kind == .PrimaryScan && filtered.rls_residual_needed
+
+    let values: Vec<zdb_core.model.value.Value> = Vec.new()
+    for i in 0u64..20u64 { values.push(.Int64(i.to_i64())) }
+    ast.filters.push(zdb_core.codec.wire_codec.QueryFilter {
+        field: "rank", op: .In, value: .Array(move values),
+    })
+    let rank = OwnedIndexMeta {
+        id: 12u32, name: "rank", collection_pattern: "/posts", kind: .Scalar,
+        fields: [zdb_core.model.schema.IndexField { name: "rank", direction: .Asc }],
+    }
+    let union = Planner.plan_with_indexes(ast, registry, [meta.duplicate(), rank], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+    assert union is .Ok(up) && up.kind == .OrUnion && up.rls_residual_needed
+    assert (try { Planner.plan_with_indexes(ast, registry, [], policy, .Some(auth.clone()), .None, tight, false, .Allowed)? }) is .Err(.BudgetExceeded)
+    let rejected = Planner.plan_with_indexes(ast, registry, [meta], policy, .Some(auth), .None, normal, false, .Allowed)?
+    let .Rejected(info) = rejected else { assert false; return }
+    assert info.code == .IndexRequired
+    for suggestion in info.suggested_indexes.view_of() {
+        for f in suggestion.fields.view_of() { assert f.name != "internal" }
+    }
 }

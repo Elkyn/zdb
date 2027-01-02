@@ -691,24 +691,30 @@ priv struct FulltextState {
 pub linear struct FulltextIndex {
     inner: std.sync.Shared<std.sync.Mutex<FulltextState>>,
     catchup_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    // Queue writers ahead of new searches. The inner mutex still protects
+    // the image, including per-search scratch space.
+    admission: zdb_core.storage.engine_lock.EngineRwLock,
     lsm: zdb_core.storage.lsm.LsmEngine,
     index_mgr: zdb_core.partition.index_manager.IndexManager,
 }
 
 pub linear struct FulltextSearchHandle {
+    admission: zdb_core.storage.engine_lock.EngineRwLock,
     inner: std.sync.Shared<std.sync.Mutex<FulltextState>>,
     index_mgr: zdb_core.partition.index_manager.IndexManager,
 }
 
 pub fn FulltextIndex.search_handle(ft: FulltextIndex) -> FulltextSearchHandle {
     FulltextSearchHandle {
+        admission: ft.admission.share(),
         inner: std.sync.Shared.share(ft.inner),
         index_mgr: ft.index_mgr.share(),
     }
 }
 
 pub fn FulltextSearchHandle.close(move h: FulltextSearchHandle) {
-    let FulltextSearchHandle { inner, index_mgr } = move h
+    let FulltextSearchHandle { inner, admission, index_mgr } = move h
+    admission.close()
     std.sync.Shared.release_mutex(move inner)
     index_mgr.close()
 }
@@ -735,6 +741,7 @@ pub fn FulltextSearchHandle.search(
             }
         }
     }
+    h.admission.yield_to_writers()
     let hits = std.sync.Shared.with_mutex(h.inner) { mut st =>
         match index_id_opt {
             .None => ScopedInverted.search_bm25(st.global, terms.view_of(), match_mode, default_bm25_k1, default_bm25_b, limit)?,
@@ -774,6 +781,7 @@ pub fn FulltextIndex.new(
     FulltextIndex {
         inner: std.sync.Shared.new_mutex(FulltextState.empty(partition_id)),
         catchup_lock: std.sync.Shared.new_mutex(()),
+        admission: zdb_core.storage.engine_lock.EngineRwLock.new(),
         lsm: lsm.share(),
         index_mgr: index_mgr.share(),
     }
@@ -783,13 +791,15 @@ pub fn FulltextIndex.share(ft: FulltextIndex) -> FulltextIndex {
     FulltextIndex {
         inner: std.sync.Shared.share(ft.inner),
         catchup_lock: std.sync.Shared.share(ft.catchup_lock),
+        admission: ft.admission.share(),
         lsm: ft.lsm.share(),
         index_mgr: ft.index_mgr.share(),
     }
 }
 
 pub fn FulltextIndex.close(move ft: FulltextIndex) needs { zdb_core.io.storage_io.StorageIo } {
-    let FulltextIndex { inner, catchup_lock, lsm, index_mgr } = move ft
+    let FulltextIndex { inner, catchup_lock, admission, lsm, index_mgr } = move ft
+    admission.close()
     std.sync.Shared.release_mutex(move inner)
     std.sync.Shared.release_mutex(move catchup_lock)
     lsm.close()
@@ -1057,6 +1067,8 @@ pub fn FulltextIndex.install_build(ft: FulltextIndex, move build: FulltextBuild,
     let FulltextBuild { image, defs } = move build
     let id = defs[0].id
     std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
+        ft.admission.lock_exclusive()
+        defer ft.admission.unlock_exclusive()
         std.sync.Shared.with_mutex(ft.inner) { mut st =>
             let _ = st.per_index.remove(id)
             if image.per_index.remove(id) is .Some(value) { st.per_index.insert(id, move value) }
@@ -1126,6 +1138,8 @@ pub fn FulltextIndex.rebuild_from_storage(
     iter.close()
 
     // Publish only after every record has been decoded successfully.
+    ft.admission.lock_exclusive()
+    defer ft.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
         if st.initialized && st.indexed_revision > current_revision { return }
         st.global = move image.global
@@ -1166,9 +1180,13 @@ pub fn FulltextIndex.catch_up_to_revision(
 ) -> JournalStepOutcome needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
     std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
         let ft_defs = list_active_fulltext_defs(ft)
-        let (pid, need_rebuild, cur_rev) = std.sync.Shared.with_mutex(ft.inner) { mut st =>
-            let need_rb = !st.initialized || defs_need_rebuild_ft(st.synced_def_ids.view_of(), ft_defs.view_of())
-            (st.partition_id.clone(), need_rb, st.indexed_revision)
+        let (pid, need_rebuild, cur_rev) = {
+            ft.admission.lock_exclusive()
+            defer ft.admission.unlock_exclusive()
+            std.sync.Shared.with_mutex(ft.inner) { mut st =>
+                let need_rb = !st.initialized || defs_need_rebuild_ft(st.synced_def_ids.view_of(), ft_defs.view_of())
+                (st.partition_id.clone(), need_rb, st.indexed_revision)
+            }
         }
         if need_rebuild {
             FulltextIndex.rebuild_from_storage(ft, target_revision, snapshot_seq)?
@@ -1188,29 +1206,10 @@ pub fn FulltextIndex.catch_up_to_revision(
             }
         }
 
-        let from_rev = cur_rev + 1u64
-        let scan_res: CatchupScanResult = try {
-            let _ = zdb_core.partition.change_journal.ChangeJournal.check_retention(
-                ft.lsm,
-                pid,
-                cur_rev,
-                snapshot_seq,
-            )?
-            CatchupScanResult.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_range(
-                ft.lsm,
-                pid,
-                from_rev,
-                target_revision,
-                snapshot_seq,
-            )?)
+        let stream = try {
+            zdb_core.partition.change_journal.ChangeJournal.catchup_stream(ft.lsm, pid, cur_rev, target_revision, snapshot_seq)?
         } catch {
-            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => CatchupScanResult.Expired,
-            zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail FulltextError.CorruptJournalEntry,
-            _ => fail FulltextError.StorageFailure,
-        }
-
-        match move scan_res {
-            .Expired => {
+            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => {
                 FulltextIndex.rebuild_from_storage(ft, target_revision, snapshot_seq)?
                 return JournalStepOutcome {
                     applied_events: 0u64,
@@ -1219,35 +1218,38 @@ pub fn FulltextIndex.catch_up_to_revision(
                     rebuilt: true,
                 }
             }
-            .Ok(events) => {
-                let count = events.len()
-                std.sync.Shared.with_mutex(ft.inner) { mut st =>
-                    for ev in move events {
-                        if ev.revision <= st.indexed_revision { continue }
-                        if ev.op == .Delete {
-                            apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .None, ev.revision)
-                        } else if !(ev.after_or_delta is .Absent) {
-                            apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .Some(ev.after_or_delta), ev.revision)
-                        }
-                    }
-                    if target_revision > st.indexed_revision {
-                        st.indexed_revision = target_revision
-                    }
-                }
-                return JournalStepOutcome {
-                    applied_events: count,
-                    from_revision: cur_rev,
-                    to_revision: target_revision,
-                    rebuilt: false,
-                }
+            zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail FulltextError.CorruptJournalEntry,
+            _ => fail FulltextError.StorageFailure,
+        }
+        defer stream.close()
+        let count = 0u64
+        while true {
+            let page = try { stream.next_commits(64u64)? } catch {
+                zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail FulltextError.CorruptJournalEntry,
+                _ => fail FulltextError.StorageFailure,
             }
+            let through = page.through_revision
+            let events = move page.events
+            count = count + events.len()
+            ft.admission.lock_exclusive()
+            defer ft.admission.unlock_exclusive()
+            std.sync.Shared.with_mutex(ft.inner) { mut st =>
+                for ev in move events {
+                    if ev.revision <= st.indexed_revision { continue }
+                    if ev.op == .Delete {
+                        apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .None, ev.revision)
+                    } else if !(ev.after_or_delta is .Absent) {
+                        apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .Some(ev.after_or_delta), ev.revision)
+                    }
+                }
+                if through > st.indexed_revision { st.indexed_revision = through }
+            }
+            if through == target_revision { break }
+        }
+        return JournalStepOutcome {
+            applied_events: count, from_revision: cur_rev, to_revision: target_revision, rebuilt: false,
         }
     }
-}
-
-priv enum CatchupScanResult {
-    Ok(Vec<zdb_core.model.mutation.ChangeEvent>),
-    Expired,
 }
 
 // Journal catch-up and a writer may race to install the same commit.
@@ -1276,6 +1278,8 @@ pub fn FulltextIndex.on_commit(
     revision: u64,
 ) {
     let defs = list_active_fulltext_defs(ft)
+    ft.admission.lock_exclusive()
+    defer ft.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
         if !prepare_revision(mut st, defs.view_of(), revision) { return }
         for (path, value) in updates {
@@ -1292,6 +1296,8 @@ pub fn FulltextIndex.on_mutation(
     revision: u64,
 ) {
     let defs = list_active_fulltext_defs(ft)
+    ft.admission.lock_exclusive()
+    defer ft.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
         if !prepare_revision(mut st, defs.view_of(), revision) { return }
         apply_doc_to_state(mut st, defs.view_of(), path, new_val, revision)
@@ -1308,6 +1314,8 @@ pub fn FulltextIndex.on_delete(
 }
 
 pub fn FulltextIndex.on_drop_index(ft: FulltextIndex, index_id: u32) {
+    ft.admission.lock_exclusive()
+    defer ft.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
         let _ = st.per_index.remove(index_id)
         for i in 0..st.synced_def_ids.len() {
@@ -1350,6 +1358,7 @@ pub fn FulltextIndex.search_bm25(
         }
     }
 
+    ft.admission.yield_to_writers()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
         if expected_revision is .Some(rev) {
             // A newer image cannot answer a historical read.
@@ -1623,6 +1632,34 @@ test "partition_fulltext_initial_rebuild_and_journal_catchup_with_retention_fall
         let step2 = FulltextIndex.catch_up_to_revision(ft, 5u64, .None)?
         assert step2.rebuilt
         assert FulltextIndex.indexed_revision(ft) == 5u64
+
+        // A damaged later page leaves the last whole page visible. The
+        // next pass starts there and replays the buffered first event.
+        let journal = zdb_core.storage.wal.WriteBatch.new()
+        for r in 6u64..71u64 {
+            zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut journal, "p0",
+                zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "p0", revision: r, ordinal: 0u32, tx_id: r, mutation_id: "m$r",
+                    record_path: zdb_core.model.path.Path.parse("/articles/delete$r")?,
+                    op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+                })?
+        }
+        let broken_key = zdb_core.codec.storage_codec.encode_change_journal_key("p0", 71u64, 0u32)
+        journal.put(broken_key.view_of(), [0xffu8])
+        let _ = lsm.apply_write_batch(journal, true)?
+        assert (try { ft.catch_up_to_revision(71u64, .None)? }) is .Err(.CorruptJournalEntry)
+        assert ft.indexed_revision() == 69u64
+        let repair = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut repair, "p0",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p0", revision: 71u64, ordinal: 0u32, tx_id: 71u64, mutation_id: "repair",
+                record_path: zdb_core.model.path.Path.parse("/articles/a2")?,
+                op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+            })?
+        let _ = lsm.apply_write_batch(repair, true)?
+        let last = ft.catch_up_to_revision(71u64, .None)?
+        assert !last.rebuilt && last.applied_events == 2u64 && ft.indexed_revision() == 71u64
+        assert ft.search(.Some(3u32), "consensus", .AllTerms, 10u64)?.len() == 0u64
     }
 }
 

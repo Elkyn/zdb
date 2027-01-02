@@ -341,8 +341,10 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesChecked(
 ) {
     (void)cls;
     ZdbHandle* h = handle_from_jlong(handle);
-    if (h == NULL || partition_id == NULL || ordinal < 0 || ordinal > UINT32_MAX) {
-        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle, partitionId or ordinal");
+    /* -1 is the unsigned start-of-journal sentinel shared with the C API. */
+    if (h == NULL || partition_id == NULL || after_rev < -1 || ordinal < 0 ||
+        ordinal > UINT32_MAX || (has_epoch && epoch < 0)) {
+        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle, partitionId, revision, ordinal or epoch");
         return NULL;
     }
 

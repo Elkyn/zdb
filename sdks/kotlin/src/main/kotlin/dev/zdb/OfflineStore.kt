@@ -2089,7 +2089,7 @@ class OfflineStore(
                 } else {
                     extractField(env.payload, f.field)
                 }
-                // MUST check EXISTS BEFORE checking Absent (matching core/query/executor.zig)
+                // MUST check EXISTS BEFORE checking Absent
                 if (f.op == FilterOp.EXISTS) {
                     val expected = (f.value as? ZdbValue.Bool)?.value ?: return false
                     val present = fv !is ZdbValue.Absent
@@ -2192,7 +2192,7 @@ class OfflineStore(
         private const val MAX_FULLTEXT_TOKEN_BYTES = 128
 
         /**
-         * Server-identical UTF-8 byte tokenizer matching `core/partition/fulltext.zig`:
+         * UTF-8 byte tokenizer used for offline search.
          * - Token bytes: ASCII alphanumeric (`a-z`, `A-Z`, `0-9`), `_`, or any byte `>= 0x80`.
          * - Case folding: ASCII-only (`A-Z` -> `a-z`); non-ASCII bytes `>= 0x80` stay untouched.
          * - Max token length: 128 UTF-8 bytes (bytes beyond 128 in the same token are truncated).
@@ -2259,7 +2259,7 @@ class OfflineStore(
             return queryTokens.all { tokenBytesKey(it) in docTokens }
         }
 
-        /** WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`). */
+        /** WGS-84 mean spherical Earth radius in meters. */
         const val EARTH_RADIUS_METERS: Double = 6_371_000.0
 
         /** Exact WGS-84 spherical Haversine distance in meters. */

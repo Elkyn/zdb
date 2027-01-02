@@ -215,6 +215,10 @@ priv fn parse_json_body(body: [u8]) -> Option<std.json.Value> {
     }
 }
 
+priv fn conflicting_keys(obj: view std.json.Value, a: str, b: str) -> bool {
+    obj.get_view(a) is .Some(_) && obj.get_view(b) is .Some(_)
+}
+
 priv fn j_str(obj: std.json.Value, key: str) -> Option<str> {
     match obj.get_view(key) {
         .Some(v) => match v.as_str_view() {
@@ -1602,6 +1606,9 @@ priv fn handle_json_query(
                 if fld.len() == 0u64 || fld.len() > 256u64 {
                     return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector.field")
                 }
+                if conflicting_keys(vv, "values", "vec") {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting query option aliases")
+                }
                 let arr_opt: Option<view std.json.Value> = match vv.get_view("values") {
                     .Some(a) => .Some(a),
                     .None => vv.get_view("vec"),
@@ -1796,6 +1803,9 @@ priv fn handle_json_query(
         } else { .None }
 
     let agg_spec_opt: Option<zdb_core.codec.wire_payloads.AggregateSpec> = {
+        if conflicting_keys(root, "aggregations", "aggregate") {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting query option aliases")
+        }
         let aggv_opt: Option<view std.json.Value> = match root.get_view("aggregations") {
             .Some(v) => .Some(v),
             .None => root.get_view("aggregate"),
@@ -1806,6 +1816,14 @@ priv fn handle_json_query(
                 let aggs_arr: view std.json.Value = if aggv.is_array() {
                     aggv
                 } else if aggv.is_object() {
+                    if conflicting_keys(aggv, "aggregations", "aggs") {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting aggregate aliases")
+                    }
+                    for key in ["group_by", "group_order_by", "group_limit"] {
+                        if root.get_view(key) is .Some(_) && aggv.get_view(key) is .Some(_) {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "duplicate aggregate option")
+                        }
+                    }
                     match aggv.get_view("aggregations") {
                         .Some(inner) => inner,
                         .None => match aggv.get_view("aggs") {
@@ -1922,6 +1940,11 @@ priv fn handle_json_query(
                     .Some(v) => if v.is_null() { .None } else { .Some(v) },
                     .None => .None,
                 }
+                if conflicting_keys(gv, "within_box", "withinBox") ||
+                   conflicting_keys(gv, "within_box", "box") ||
+                   conflicting_keys(gv, "withinBox", "box") {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting query option aliases")
+                }
                 let box_v_opt: Option<view std.json.Value> = match gv.get_view("within_box") {
                     .Some(v) => if v.is_null() { .None } else { .Some(v) },
                     .None => match gv.get_view("withinBox") {
@@ -1937,6 +1960,10 @@ priv fn handle_json_query(
                 }
                 if near_v_opt is .Some(nv) {
                     if !nv.is_object() { return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near must be an object") }
+                    if conflicting_keys(nv, "lng", "lon") ||
+                       conflicting_keys(nv, "radius_meters", "radiusMeters") {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting query option aliases")
+                    }
                     let lat = match nv.get_view("lat") {
                         .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires numeric lat") },
                         .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires lat"),
@@ -1962,6 +1989,12 @@ priv fn handle_json_query(
                     })
                 } else if box_v_opt is .Some(bv) {
                     if !bv.is_object() { return HttpResponseData.error_json(400u16, "invalid_argument", "geo.within_box must be an object") }
+                    if conflicting_keys(bv, "min_lat", "minLat") ||
+                       conflicting_keys(bv, "max_lat", "maxLat") ||
+                       conflicting_keys(bv, "min_lng", "minLng") ||
+                       conflicting_keys(bv, "max_lng", "maxLng") {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting query option aliases")
+                    }
                     let min_lat = match bv.get_view("min_lat") {
                         .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid min_lat") },
                         .None => match bv.get_view("minLat") {
@@ -2099,7 +2132,9 @@ priv fn handle_json_query(
             rt.metrics.record_query_with_latency(dur_us, res.explain.records_scanned, res.records.len())
 
             // Use the same effective principal as the executor, including
-            // when an administrator requests an impersonated view.
+            // when an administrator requests an impersonated view. A global
+            // count over no rows still emits one synthetic aggregate group.
+            // Its presence must never unmask an empty snapshot.
             let exposed_snap_rev = if eff_auth is .Some(_) && res.count == 0u64 && res.records.len() == 0u64 {
                 0u64
             } else { res.explain.snapshot_revision }

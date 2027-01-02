@@ -424,7 +424,7 @@ export function projectPayload(payload: ZdbValue, fields: string[]): ZdbValue {
   return out;
 }
 
-/** WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`). */
+/** WGS-84 mean spherical Earth radius in meters. */
 export const EARTH_RADIUS_METERS = 6_371_000.0;
 
 /** Exact WGS-84 spherical Haversine distance in meters. */
@@ -962,6 +962,32 @@ export async function readPersistedIdentity(
   return null;
 }
 
+/**
+ * Discard only the derived cache after a failed refresh recovery.
+ * Close all owners first, then reopen with the same identity and resync.
+ * The outbox, quarantined writes and dedicated identity remain intact.
+ */
+export async function discardInterruptedRefresh(storage: StorageBackend): Promise<boolean> {
+  return withCacheWriter(storage, async () => {
+    if (await storage.get("meta", REFRESH_KEY) === null) return false;
+    // Older stores can have the only owner binding in the metadata we drop.
+    const owner = await readPersistedIdentity(storage, true);
+    if (owner && await storage.get("meta", IDENTITY_META_KEY) === null) {
+      await storage.set("meta", IDENTITY_META_KEY, encodeJsonBytes(owner));
+    }
+    interrupted.add(storage);
+    // Make any partial reset fail closed, even if the original plan was
+    // readable. The caller can retry this operation after an I/O failure.
+    await storage.set("meta", REFRESH_KEY, encodeJsonBytes({ format: "discard-in-progress" }));
+    await storage.clearNamespace("records");
+    await storage.clearNamespace("queryCoverage");
+    await storage.delete("meta", META_STATE_KEY);
+    await storage.delete("meta", REFRESH_KEY);
+    interrupted.delete(storage);
+    return true;
+  }, true);
+}
+
 export function canonicalQueryKey(req: QueryRequest): string {
   const keyObj = {
     path: req.path,
@@ -1005,7 +1031,7 @@ export function canonicalQueryKey(req: QueryRequest): string {
 // results and cross-partition views are refreshed by their live owners.
 function refreshScope(req: QueryRequest): QueryRequest | undefined {
   if (req.exactGet || req.collectionGroup || req.vector || req.hybrid || req.aggregate || req.geo) return;
-  return { ...req, pageCursor: undefined, includeRefs: undefined };
+  return { ...req, pageCursor: undefined, projection: undefined, includeRefs: undefined };
 }
 
 export interface RefreshedScope {
@@ -2210,7 +2236,11 @@ export class NormalizedRecordCache {
         }
       }
       const updated = new Map<string, QueryCoverageEntry>();
+      // A refresh reads several independently versioned scopes. Only their
+      // common prefix is complete. A masked response has no usable revision.
+      let floor = scopes[0]?.revision ?? 0n;
       for (const { request, revision, paths } of scopes) {
+        if (revision < floor) floor = revision;
         const key = canonicalQueryKey(request);
         if (!this.coverage.has(key)) continue;
         updated.set(key, {
@@ -2229,7 +2259,19 @@ export class NormalizedRecordCache {
         removeCoverage: coverage.filter((entry) => !updated.has(entry.queryKey)).map((entry) => entry.queryKey),
         state: this.metaState(epoch === 0n ? snapshotEpoch : epoch),
       };
+      const advance = floor > (checkpoint?.revision ?? 0n);
+      const highWater = this.getPartitionRevision(id);
+      if (advance) {
+        defineOwnField(plan.state.partitionCheckpoints ??= {}, id, { revision: floor, ordinal: null });
+        if (floor > highWater) defineOwnField(plan.state.partitionRevisions, id, floor);
+        if (plan.state.partitionBootstrappedCollections) delete plan.state.partitionBootstrappedCollections[id];
+      }
       await this.commitRefresh(plan, gen);
+      if (advance) {
+        this.partitionCheckpoints.set(id, { revision: floor, ordinal: null });
+        if (floor > highWater) this.partitionRevisions.set(id, floor);
+        this.partitionBootstrappedCollections.delete(id);
+      }
       for (const row of rows.values()) this.records.set(row.path, row);
       for (const old of coverage) this.coverage.delete(old.queryKey);
       for (const [key, value] of updated) this.coverage.set(key, value);

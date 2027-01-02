@@ -842,6 +842,9 @@ priv struct VectorState {
 pub linear struct VectorIndex {
     inner: std.sync.Shared<std.sync.Mutex<VectorState>>,
     catchup_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    // Queue writers ahead of new searches. The inner mutex still protects
+    // the image, including per-search scratch space.
+    admission: zdb_core.storage.engine_lock.EngineRwLock,
     lsm: zdb_core.storage.lsm.LsmEngine,
     index_mgr: zdb_core.partition.index_manager.IndexManager,
 }
@@ -864,6 +867,7 @@ pub fn VectorIndex.new(
     VectorIndex {
         inner: std.sync.Shared.new_mutex(VectorState.empty(partition_id)),
         catchup_lock: std.sync.Shared.new_mutex(()),
+        admission: zdb_core.storage.engine_lock.EngineRwLock.new(),
         lsm: lsm.share(),
         index_mgr: index_mgr.share(),
     }
@@ -873,13 +877,15 @@ pub fn VectorIndex.share(vi: VectorIndex) -> VectorIndex {
     VectorIndex {
         inner: std.sync.Shared.share(vi.inner),
         catchup_lock: std.sync.Shared.share(vi.catchup_lock),
+        admission: vi.admission.share(),
         lsm: vi.lsm.share(),
         index_mgr: vi.index_mgr.share(),
     }
 }
 
 pub fn VectorIndex.close(move vi: VectorIndex) needs { zdb_core.io.storage_io.StorageIo } {
-    let VectorIndex { inner, catchup_lock, lsm, index_mgr } = move vi
+    let VectorIndex { inner, catchup_lock, admission, lsm, index_mgr } = move vi
+    admission.close()
     std.sync.Shared.release_mutex(move inner)
     std.sync.Shared.release_mutex(move catchup_lock)
     lsm.close()
@@ -1083,6 +1089,8 @@ pub fn VectorIndex.install_build(vi: VectorIndex, move build: VectorBuild, revis
     let VectorBuild { image, defs } = move build
     let id = defs[0].id
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
+        vi.admission.lock_exclusive()
+        defer vi.admission.unlock_exclusive()
         std.sync.Shared.with_mutex(vi.inner) { mut st =>
             let _ = st.graphs.remove(id)
             if image.graphs.remove(id) is .Some(value) { st.graphs.insert(id, move value) }
@@ -1153,6 +1161,8 @@ pub fn VectorIndex.rebuild_from_storage(
     iter.close()
 
     // Publish only after every record has been decoded successfully.
+    vi.admission.lock_exclusive()
+    defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         if st.initialized && st.indexed_revision > current_revision { return }
         st.graphs = move image.graphs
@@ -1185,11 +1195,6 @@ pub fn VectorIndex.ensure_indexed_initial(
     }
 }
 
-priv enum VecCatchupResult {
-    Ok(Vec<zdb_core.model.mutation.ChangeEvent>),
-    Expired,
-}
-
 pub fn VectorIndex.catch_up_to_revision(
     vi: VectorIndex,
     target_revision: u64,
@@ -1197,9 +1202,13 @@ pub fn VectorIndex.catch_up_to_revision(
 ) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
         let vec_defs = list_active_vector_defs(vi)
-        let (pid, need_rebuild, cur_rev) = std.sync.Shared.with_mutex(vi.inner) { mut st =>
-            let need_rb = !st.initialized || defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of())
-            (st.partition_id.clone(), need_rb, st.indexed_revision)
+        let (pid, need_rebuild, cur_rev) = {
+            vi.admission.lock_exclusive()
+            defer vi.admission.unlock_exclusive()
+            std.sync.Shared.with_mutex(vi.inner) { mut st =>
+                let need_rb = !st.initialized || defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of())
+                (st.partition_id.clone(), need_rb, st.indexed_revision)
+            }
         }
         if need_rebuild {
             VectorIndex.rebuild_from_storage(vi, target_revision, snapshot_seq)?
@@ -1209,46 +1218,38 @@ pub fn VectorIndex.catch_up_to_revision(
             return
         }
 
-        let from_rev = cur_rev + 1u64
-        let scan_res: VecCatchupResult = try {
-            let _ = zdb_core.partition.change_journal.ChangeJournal.check_retention(
-                vi.lsm,
-                pid,
-                cur_rev,
-                snapshot_seq,
-            )?
-            VecCatchupResult.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_range(
-                vi.lsm,
-                pid,
-                from_rev,
-                target_revision,
-                snapshot_seq,
-            )?)
+        let stream = try {
+            zdb_core.partition.change_journal.ChangeJournal.catchup_stream(vi.lsm, pid, cur_rev, target_revision, snapshot_seq)?
         } catch {
-            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => VecCatchupResult.Expired,
+            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => {
+                VectorIndex.rebuild_from_storage(vi, target_revision, snapshot_seq)?
+                return
+            }
             zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail VectorError.CorruptJournalEntry,
             _ => fail VectorError.StorageFailure,
         }
-
-        match move scan_res {
-            .Expired => {
-                VectorIndex.rebuild_from_storage(vi, target_revision, snapshot_seq)?
+        defer stream.close()
+        while true {
+            let page = try { stream.next_commits(16u64)? } catch {
+                zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail VectorError.CorruptJournalEntry,
+                _ => fail VectorError.StorageFailure,
             }
-            .Ok(events) => {
-                std.sync.Shared.with_mutex(vi.inner) { mut st =>
-                    for ev in move events {
-                        if ev.revision <= st.indexed_revision { continue }
-                        if ev.op == .Delete {
-                            apply_vec_doc_to_state(mut st, vec_defs.view_of(), ev.record_path, .None)
-                        } else if !(ev.after_or_delta is .Absent) {
-                            apply_vec_doc_to_state(mut st, vec_defs.view_of(), ev.record_path, .Some(ev.after_or_delta))
-                        }
-                    }
-                    if target_revision > st.indexed_revision {
-                        st.indexed_revision = target_revision
+            let through = page.through_revision
+            let events = move page.events
+            vi.admission.lock_exclusive()
+            defer vi.admission.unlock_exclusive()
+            std.sync.Shared.with_mutex(vi.inner) { mut st =>
+                for ev in move events {
+                    if ev.revision <= st.indexed_revision { continue }
+                    if ev.op == .Delete {
+                        apply_vec_doc_to_state(mut st, vec_defs.view_of(), ev.record_path, .None)
+                    } else if !(ev.after_or_delta is .Absent) {
+                        apply_vec_doc_to_state(mut st, vec_defs.view_of(), ev.record_path, .Some(ev.after_or_delta))
                     }
                 }
+                if through > st.indexed_revision { st.indexed_revision = through }
             }
+            if through == target_revision { break }
         }
     }
 }
@@ -1280,6 +1281,8 @@ pub fn VectorIndex.on_commit(
 ) {
     let defs = list_active_vector_defs(vi)
     if defs.len() == 0u64 { return }
+    vi.admission.lock_exclusive()
+    defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         if !prepare_revision(mut st, defs.view_of(), revision) { return }
         for (path, value) in updates {
@@ -1297,6 +1300,8 @@ pub fn VectorIndex.on_mutation(
 ) {
     let defs = list_active_vector_defs(vi)
     if defs.len() == 0u64 { return }
+    vi.admission.lock_exclusive()
+    defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         if !prepare_revision(mut st, defs.view_of(), revision) { return }
         apply_vec_doc_to_state(mut st, defs.view_of(), path, new_val)
@@ -1313,6 +1318,8 @@ pub fn VectorIndex.on_delete(
 }
 
 pub fn VectorIndex.on_drop_index(vi: VectorIndex, index_id: u32) {
+    vi.admission.lock_exclusive()
+    defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         let _ = st.graphs.remove(index_id)
         for i in 0..st.synced_def_ids.len() {
@@ -1375,6 +1382,7 @@ pub fn VectorIndex.search_window(
         .Some(v) => v,
         .None => 0u64,
     }
+    vi.admission.yield_to_writers()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         if expected_revision is .Some(rev) {
             // A newer image cannot answer a historical read.
@@ -1603,6 +1611,34 @@ test "partition_vector_index_catchup_and_rebuild" {
         let hits = VectorIndex.search(vi, 1u32, [0.0f32, 1.0f32, 0.0f32, 0.0f32], 1u64, .None)?
         assert hits.len() == 1u64
         assert hits[0].path.eql(p2)
+
+        // A damaged later page leaves the last whole page visible. The
+        // next pass starts there and replays the buffered first event.
+        let journal = zdb_core.storage.wal.WriteBatch.new()
+        for r in 3u64..20u64 {
+            zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut journal, "p0",
+                zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "p0", revision: r, ordinal: 0u32, tx_id: r, mutation_id: "m$r",
+                    record_path: zdb_core.model.path.Path.parse("/items/delete$r")?,
+                    op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+                })?
+        }
+        let broken_key = zdb_core.codec.storage_codec.encode_change_journal_key("p0", 20u64, 0u32)
+        journal.put(broken_key.view_of(), [0xffu8])
+        let _ = lsm.apply_write_batch(journal, true)?
+        assert (try { vi.catch_up_to_revision(20u64, .None)? }) is .Err(.CorruptJournalEntry)
+        assert vi.indexed_revision() == 18u64
+        let repair = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut repair, "p0",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p0", revision: 20u64, ordinal: 0u32, tx_id: 20u64, mutation_id: "repair",
+                record_path: zdb_core.model.path.Path.parse("/items/i2")?,
+                op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+            })?
+        let _ = lsm.apply_write_batch(repair, true)?
+        vi.catch_up_to_revision(20u64, .None)?
+        assert vi.indexed_revision() == 20u64
+        assert vi.stats(1u32) is .Some(stats) && stats.active_nodes == 1u64
     }
 }
 

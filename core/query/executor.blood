@@ -651,14 +651,14 @@ priv fn validate_cursor_fields(
 }
 
 priv fn scan_order_matches_plan(plan: zdb_core.query.planner.PhysicalPlan) -> bool {
-    if plan.kind == .PrimaryScan {
+    if plan.kind == .PrimaryScan || plan.kind == .FallbackScan {
         return plan.order_by.len() == 0u64 ||
                (plan.order_by.len() == 1u64 && plan.order_by[0].field == "__path__")
     }
     let is_idx = (plan.kind == .IndexEq || plan.kind == .IndexRange || plan.kind == .CompositeScan || plan.kind == .CollectionGroupScan) &&
                  plan.index_ranges.len() > 0u64 && plan.selected_index is .Some(_)
     if !is_idx {
-        return plan.kind == .CollectionGroupScan && plan.index_ranges.len() == 0u64 && !plan.used_fallback &&
+        return plan.kind == .CollectionGroupScan && plan.index_ranges.len() == 0u64 &&
                (plan.order_by.len() == 0u64 || (plan.order_by.len() == 1u64 && plan.order_by[0].field == "__path__"))
     }
     let idx = match plan.selected_index {
@@ -838,7 +838,7 @@ priv fn compute_cursor_seek_bounds(
                 zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded => Option.None
             }
         }
-    } else if plan.kind == .PrimaryScan || (plan.collection_group is .Some(_) && !is_idx) {
+    } else if plan.kind == .PrimaryScan || plan.kind == .FallbackScan || plan.collection_group is .Some(_) {
         if plan.order_by.len() == 0u64 ||
            (plan.order_by.len() == 1u64 && plan.order_by[0].field == "__path__") {
             Option.Some(zdb_core.codec.storage_codec.encode_record_key(plan.partition_id, pc.last_path))
@@ -1933,6 +1933,7 @@ pub fn validate_denied_group_cursor(
 
 priv fn execute_cg_on_pe(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
     ast: zdb_core.codec.wire_payloads.QueryAst,
     auth: Option<zdb_core.security.jwt.AuthContext>,
     budget: zdb_core.query.budgets.QueryBudget,
@@ -1949,7 +1950,6 @@ priv fn execute_cg_on_pe(
         .Some(c) => c,
         .None => fail QueryError.InvalidQueryAst,
     }
-    let stamp = cursor_versions(pe)
     let boundaries = pe.boundaries_snapshot()
     if auth is .Some(ctx) {
         if !pe.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx) {
@@ -2367,7 +2367,14 @@ pub fn Executor.execute(
     budget: zdb_core.query.budgets.QueryBudget,
 ) -> QueryOutcome needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
     if ast.collection_group is .Some(_) {
-        return execute_cg_on_pe(pe, ast, auth, budget)?
+        let stamp = cursor_versions(pe)
+        let result = try { execute_cg_on_pe(pe, stamp, ast, auth, budget)? }
+        if pe.database_epoch() != stamp.epoch { fail QueryError.StaleCursorEpoch }
+        if pe.cursor_security_version() != stamp.security { fail QueryError.StaleCursorSecurity }
+        return match move result {
+            .Ok(page) => move page,
+            .Err(e) => fail e,
+        }
     }
     let boundaries = pe.boundaries_snapshot()
     let has_ft = false

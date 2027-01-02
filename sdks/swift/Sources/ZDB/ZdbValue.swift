@@ -220,7 +220,7 @@ public enum ZdbValue: Sendable, Comparable, Hashable {
         return nil
     }
 
-    /// Canonical strict total ordering matching `core/model/value.zig` (`Value.compare`).
+    /// Canonical value ordering used by the query engine.
     public static func compare(_ a: ZdbValue, _ b: ZdbValue) -> ComparisonResult {
         let ra = a.typeRank
         let rb = b.typeRank
