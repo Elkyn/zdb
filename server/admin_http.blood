@@ -2787,7 +2787,8 @@ priv fn handle_admin_index_http(
                 return HttpResponseData.error_json(400u16, "invalid_argument", "fields must be an array")
             }
             if fv.len() > zdb_server.wire_handlers.max_admin_index_fields {
-                return HttpResponseData.error_json(400u16, "invalid_argument", "at most 64 index fields are allowed")
+                let limit = zdb_server.wire_handlers.max_admin_index_fields
+                return HttpResponseData.error_json(400u16, "invalid_argument", "at most ${limit} index fields are allowed")
             }
             let fi: u64 = 0u64
             while fi < fv.len() {
@@ -4633,7 +4634,10 @@ test "HTTP restore distinguishes archive, size and local storage errors and repo
     let replay = restore_response(.Err(.TargetSeqNotReached), "target")
     assert replay.status == 400u16 && std.bytes.to_str(replay.body.view_of())?.contains("target_not_reached")
     let invalid = restore_response(.Err(.InvalidRestoreCredentials), "target")
-    assert invalid.status == 400u16
+    let cli = zdb_server.restore_cli.diagnostic(.BackupFailed(.InvalidRestoreCredentials), "target")
+    let body = std.bytes.to_str(invalid.body.view_of())?
+    assert invalid.status == 400u16 && cli.status == invalid.status
+    assert cli.code == "invalid_argument" && body.contains(cli.code) && body.contains(cli.message)
     let large = restore_response(.Err(.BackupBudgetExceeded), "target")
     assert large.status == 413u16 && std.bytes.to_str(large.body.view_of())?.contains("backup_too_large")
     for cause in [zdb_server.archive.wal_archiver.WalArchiveError.SegmentTooLarge { bytes: 11u64, limit: 10u64 },

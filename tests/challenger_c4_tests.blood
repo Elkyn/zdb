@@ -1419,7 +1419,12 @@ test "c4.restore_cli: >1e15 Unix ns boundary, replay_wal, env fallbacks, and Sig
                         "bak-1", "--allow-legacy-lineage",
                     ])?
                 }
-                assert run_res is .Err(.InvalidArgs)
+                assert run_res is .Err(.BackupFailed(.InvalidRestoreCredentials))
+                if run_res is .Err(cause) {
+                    let issue = zdb_server.restore_cli.diagnostic(cause, "bak-1")
+                    assert issue.status == 400u16 && issue.code == "invalid_argument"
+                    assert issue.message.contains("SigV4")
+                }
             }
         }
     }

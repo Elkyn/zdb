@@ -171,6 +171,7 @@ Each restore adds a random positive increment of up to 2⁴⁸ to the largest kn
 
 | HTTP status | Code | Next step |
 | --- | --- | --- |
+| 400 | `invalid_argument` | Check the target directory and credentials. Choose a target at or after the checkpoint. |
 | 404 | `backup_not_found` | Check the identifier, bucket and referenced objects. |
 | 404 | `wal_not_found` | Check the requested node ID and archive for missing history or a sequence gap. |
 | 409 | `directory_busy` | Stop the process using the destination or wait for another publication to finish. |
@@ -188,7 +189,7 @@ Each restore adds a random positive increment of up to 2⁴⁸ to the largest kn
 | 503 | `restore_write_stalled` | The staged engine could not compact enough data to admit a write. The destination is unchanged. |
 | 503 | `restore_preparation_failed` | Check directory sync support and disk health. |
 
-A WAL segment declared above 64 MiB is rejected before download. A segment whose contents exceed a smaller declared size fails integrity verification.
+A WAL segment declared above 64 MiB or the configured object limit, whichever is smaller, is rejected before download. A segment whose contents exceed a smaller declared size fails integrity verification.
 
 The CLI reports `RestoredCleanupRequired` and the path when cleanup fails. After `outcome_unknown` or `restored_cleanup_required`, do not repeat the restore against that target automatically.
 
@@ -323,7 +324,7 @@ The background worker alternates between flushing immutable tables and compactin
 
 The partition revision and its records must come from the same snapshot. Catch-up applies journal pages under an index lock or builds a private image and swaps it into place. Publication checks that the definitions still match. If a concurrent definition change prevents publication, retry the query with a fresh snapshot.
 
-Each image records its indexed fields and build parameters. An online build installs its own data without replacing sibling indexes. Changing a compatible definition from `Building` to `Ready` does not rescan the partition. Adding or replacing a definition at the current revision scans primary records once for the affected indexes. A missing image or expired journal can require a complete rebuild.
+Each image records its indexed fields and build parameters. Before it installs a new full-text or vector index, the builder brings sibling indexes of that type to the same revision. A reader pinned to an older revision must retry if its image is no longer available. Changing a compatible definition from `Building` to `Ready` does not rescan the partition. Adding or replacing a definition at the current revision scans primary records once for the affected indexes. A missing image or expired journal can require a complete rebuild.
 
 ### Raft apply and storage pressure
 

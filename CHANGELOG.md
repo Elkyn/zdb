@@ -1,11 +1,16 @@
 # Changelog
 
-All notable changes to ZDB are documented in this file.
+Release notes for Hemefox.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Indexes and restore
+
+- New geographic indexes accept up to eight equality fields followed by an ascending point field. Levels must be in the range 1–30. Existing catalog entries remain readable and droppable.
+- Restore returns HTTP 404 with `wal_not_found` for missing WAL history and HTTP 400 with `target_not_reached` when the available log ends before the requested sequence or time. The CLI includes the error code in its log.
 
 ### Breaking & Operator-Visible Changes
 - **Query Complexity Limits**: Enforced bounded query complexity limits across wire frames, HTTP JSON, and the query planner (`max_query_filters = 64`, `max_query_order_by = 16`, `max_query_or_groups = 16`, `max_query_includes = 16`, `max_query_projections = 64`, `max_query_projection_bytes = 4096`).

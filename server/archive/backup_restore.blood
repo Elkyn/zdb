@@ -958,6 +958,17 @@ priv fn segment_window(
     (sort_wal_segments(manifest.segments.view_of()), false)
 }
 
+priv fn check_wal_segment_size(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    declared: u64, remaining: u64,
+) fails { BackupError } {
+    let limit = std.num.min(client.max_body_bytes, zdb_server.archive.wal_archiver.max_wal_archive_segment_bytes)
+    if declared > limit {
+        fail BackupError.WalArchive(.SegmentTooLarge { bytes: declared, limit })
+    }
+    if declared > remaining { fail .BackupBudgetExceeded }
+}
+
 priv fn replay_archived_wal_for_pitr(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     lsm: zdb_core.storage.lsm.LsmEngine,
@@ -1035,13 +1046,7 @@ priv fn replay_archived_wal_for_pitr(
         if target_time_ns is .Some(tts) {
             if seg.min_ts_ns > tts { break }
         }
-        let segment_limit = zdb_server.archive.wal_archiver.max_wal_archive_segment_bytes
-        if seg.byte_len > segment_limit {
-            fail BackupError.WalArchive(.SegmentTooLarge { bytes: seg.byte_len, limit: segment_limit })
-        }
-        if seg.byte_len > remaining_budget {
-            fail .BackupBudgetExceeded
-        }
+        check_wal_segment_size(client, seg.byte_len, remaining_budget)?
 
         let seg_key = if seg.object_key.len() > 0u64 {
             if !zdb_server.archive.wal_archiver.is_safe_wal_object_key(seg.object_key) {
@@ -3314,6 +3319,14 @@ test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNo
             let orig_man = zdb_server.archive.wal_archiver.WalArchiver.load_manifest_for_node(client, base_epoch, "node-fc")?
             assert orig_man.segments.len() >= 3u64
             let man_key = zdb_server.archive.wal_archiver.manifest_object_key_for_node(base_epoch, "node-fc")
+            let bounded = client.duplicate()
+            defer bounded.close()
+            bounded.max_body_bytes = 1024u64
+            let limited: Result<(), BackupError> = try { check_wal_segment_size(bounded, 1025u64, 2048u64)? }
+            assert limited is .Err(.WalArchive(.SegmentTooLarge { bytes, limit })) &&
+                   bytes == 1025u64 && limit == 1024u64
+            check_wal_segment_size(bounded, 1024u64, 1024u64)?
+            assert (try { check_wal_segment_size(bounded, 1024u64, 1023u64)? }) is .Err(.BackupBudgetExceeded)
             let max_segment = zdb_server.archive.wal_archiver.max_wal_archive_segment_bytes
             for too_large in [true, false] {
                 let altered = orig_man.duplicate()

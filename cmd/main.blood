@@ -989,9 +989,12 @@ pub fn run() -> u8 needs {
                         log_recovery_issue(log)
                         let problem = zdb_server.restore_cli.diagnostic(e, parsed_dir)
                         if problem.path is .Some(path) {
-                            log.err("restore", problem.message, [zdb_server.logger.Field.str("path", path)])
+                            log.err("restore", problem.message, [
+                                zdb_server.logger.Field.str("code", problem.code),
+                                zdb_server.logger.Field.str("path", path),
+                            ])
                         } else {
-                            log.err("restore", problem.message, [])
+                            log.err("restore", problem.message, [zdb_server.logger.Field.str("code", problem.code)])
                         }
                         return 1u8
                     }

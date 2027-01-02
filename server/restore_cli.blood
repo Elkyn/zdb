@@ -711,7 +711,6 @@ pub fn run_restore_subcommand(
     let summary = try {
         zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?
     } catch {
-        zdb_server.archive.backup_restore.BackupError.InvalidRestoreCredentials => fail RestoreCliError.InvalidArgs,
         e => fail RestoreCliError.BackupFailed(e),
     }
 
