@@ -50,6 +50,63 @@ static void throw_zdb_exception(JNIEnv* env, ZdbStatus status, const char* msg) 
     (*env)->DeleteLocalRef(env, ex_cls);
 }
 
+/* JNI's modified UTF-8 represents a supplementary character as two
+ * surrogates. Native keys and file names use standard UTF-8. Do not
+ * substitute replacement characters or truncate at an embedded NUL. */
+static char* copy_utf8(JNIEnv* env, jstring input, size_t limit) {
+    jsize units = (*env)->GetStringLength(env, input);
+    if (units < 0 || (size_t)units > limit) {
+        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "String exceeds the byte limit");
+        return NULL;
+    }
+    size_t capacity = (size_t)units * 3;
+    if (capacity > limit) capacity = limit;
+    char* out = malloc(capacity + 1);
+    if (out == NULL) {
+        throw_zdb_exception(env, ZDB_STATUS_INTERNAL_ERROR, "Could not allocate string");
+        return NULL;
+    }
+    const jchar* str = (*env)->GetStringChars(env, input, NULL);
+    if (str == NULL) {
+        free(out);
+        if (!(*env)->ExceptionCheck(env)) {
+            throw_zdb_exception(env, ZDB_STATUS_INTERNAL_ERROR, "Could not read string");
+        }
+        return NULL;
+    }
+    size_t at = 0;
+    for (jsize i = 0; i < units; ++i) {
+        uint32_t cp = str[i];
+        if (cp == 0) goto invalid;
+        if (cp >= 0xd800 && cp <= 0xdfff) {
+            if (cp >= 0xdc00 || i + 1 == units) goto invalid;
+            uint32_t trail = str[++i];
+            if (trail < 0xdc00 || trail > 0xdfff) goto invalid;
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (trail - 0xdc00);
+        }
+        size_t width = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (width > capacity - at) goto invalid;
+        if (width == 1) {
+            out[at++] = (char)cp;
+            continue;
+        }
+        for (size_t k = width - 1; k > 0; --k) {
+            out[at + k] = (char)(0x80 | (cp & 0x3f));
+            cp >>= 6;
+        }
+        out[at] = (char)((width == 2 ? 0xc0 : width == 3 ? 0xe0 : 0xf0) | cp);
+        at += width;
+    }
+    (*env)->ReleaseStringChars(env, input, str);
+    out[at] = 0;
+    return out;
+invalid:
+    (*env)->ReleaseStringChars(env, input, str);
+    free(out);
+    throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "Invalid Unicode, embedded NUL or oversized UTF-8");
+    return NULL;
+}
+
 static jbyteArray zdb_buffer_to_jbytearray_and_free(JNIEnv* env, ZdbBuffer* buf) {
     if (buf == NULL) {
         return NULL;
@@ -98,16 +155,16 @@ JNIEXPORT jlong JNICALL Java_dev_zdb_ZdbNative_nativeOpen(
         return 0;
     }
 
-    const char* dir_utf = (*env)->GetStringUTFChars(env, data_dir, NULL);
+    char* dir_utf = copy_utf8(env, data_dir, 65536);
     if (dir_utf == NULL) {
         return 0;
     }
 
-    const char* cfg_utf = NULL;
+    char* cfg_utf = NULL;
     if (config_json_or_null != NULL) {
-        cfg_utf = (*env)->GetStringUTFChars(env, config_json_or_null, NULL);
+        cfg_utf = copy_utf8(env, config_json_or_null, 65536);
         if (cfg_utf == NULL) {
-            (*env)->ReleaseStringUTFChars(env, data_dir, dir_utf);
+            free(dir_utf);
             return 0;
         }
     }
@@ -116,9 +173,9 @@ JNIEXPORT jlong JNICALL Java_dev_zdb_ZdbNative_nativeOpen(
     ZdbStatus status = normalize_status(zdb_open(dir_utf, cfg_utf, &handle));
 
     if (cfg_utf != NULL) {
-        (*env)->ReleaseStringUTFChars(env, config_json_or_null, cfg_utf);
+        free(cfg_utf);
     }
-    (*env)->ReleaseStringUTFChars(env, data_dir, dir_utf);
+    free(dir_utf);
 
     if (status != ZDB_STATUS_OK || handle == NULL) {
         throw_zdb_exception(env, status, "zdb_open failed");
@@ -251,20 +308,20 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeGet(
         return NULL;
     }
 
-    const char* path_utf = (*env)->GetStringUTFChars(env, path, NULL);
+    char* path_utf = copy_utf8(env, path, 65536);
     if (path_utf == NULL) {
         return NULL;
     }
 
     AuthBytes auth;
     if (!take_auth(env, auth_ctx_or_null, &auth)) {
-        (*env)->ReleaseStringUTFChars(env, path, path_utf);
+        free(path_utf);
         return NULL;
     }
     ZdbBuffer out = {0};
     ZdbStatus status = normalize_status(zdb_get(h, path_utf, (const uint8_t*)auth.bytes, auth.len, &out));
     release_auth(env, auth);
-    (*env)->ReleaseStringUTFChars(env, path, path_utf);
+    free(path_utf);
 
     if (status != ZDB_STATUS_OK) {
         zdb_buffer_free(&out);
@@ -311,20 +368,20 @@ JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeRegisterPolicy(
         return (jint)ZDB_STATUS_INVALID_ARGUMENT;
     }
 
-    const char* pat_utf = (*env)->GetStringUTFChars(env, pattern, NULL);
+    char* pat_utf = copy_utf8(env, pattern, 65536);
     if (pat_utf == NULL) {
         return (jint)ZDB_STATUS_INTERNAL_ERROR;
     }
-    const char* rules_utf = (*env)->GetStringUTFChars(env, rules_json, NULL);
+    char* rules_utf = copy_utf8(env, rules_json, 65536);
     if (rules_utf == NULL) {
-        (*env)->ReleaseStringUTFChars(env, pattern, pat_utf);
+        free(pat_utf);
         return (jint)ZDB_STATUS_INTERNAL_ERROR;
     }
 
     ZdbStatus status = normalize_status(zdb_register_policy(h, pat_utf, rules_utf));
 
-    (*env)->ReleaseStringUTFChars(env, rules_json, rules_utf);
-    (*env)->ReleaseStringUTFChars(env, pattern, pat_utf);
+    free(rules_utf);
+    free(pat_utf);
     return (jint)status;
 }
 
@@ -348,14 +405,14 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesChecked(
         return NULL;
     }
 
-    const char* pid_utf = (*env)->GetStringUTFChars(env, partition_id, NULL);
+    char* pid_utf = copy_utf8(env, partition_id, 256);
     if (pid_utf == NULL) {
         return NULL;
     }
 
     AuthBytes auth;
     if (!take_auth(env, identity, &auth)) {
-        (*env)->ReleaseStringUTFChars(env, partition_id, pid_utf);
+        free(pid_utf);
         return NULL;
     }
     uint64_t expected = (uint64_t)epoch;
@@ -364,7 +421,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesChecked(
         h, pid_utf, (uint64_t)after_rev, (uint32_t)ordinal, has_epoch ? &expected : NULL,
         (const uint8_t*)auth.bytes, auth.len, &out));
     release_auth(env, auth);
-    (*env)->ReleaseStringUTFChars(env, partition_id, pid_utf);
+    free(pid_utf);
 
     return handle_wire_buffer_result(env, status, &out, "zdb_pull_changes failed");
 }
@@ -473,7 +530,7 @@ JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeBucketFnv1a(
     jint n
 ) {
     (void)cls;
-    if (id_bytes == NULL) {
+    if (id_bytes == NULL || n <= 1) {
         return 0;
     }
     jsize len = (*env)->GetArrayLength(env, id_bytes);

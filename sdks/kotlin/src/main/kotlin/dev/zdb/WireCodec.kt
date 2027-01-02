@@ -800,6 +800,12 @@ data class SyncPullResp(
     val snapshotRequired: Boolean = false
 )
 
+internal fun String.strictUtf8(): ByteArray = try {
+    encodeToByteArray(throwOnInvalidSequence = true)
+} catch (_: CharacterCodingException) {
+    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unpaired UTF-16 surrogate")
+}
+
 internal fun normalizeUnsignedOrdinal(ordinal: Long?): Long? {
     if (ordinal == null) return null
     if (ordinal < 0L || ordinal > 0xFFFFFFFFL) {
@@ -1007,7 +1013,7 @@ internal class ByteWriter(initialCap: Int = 256) {
     }
 
     fun writeString(str: String) {
-        writeBytes(str.toByteArray(StandardCharsets.UTF_8))
+        writeBytes(str.strictUtf8())
     }
 
     fun toByteArray(): ByteArray = out.toByteArray()
@@ -2087,9 +2093,14 @@ object WireCodec {
         expectedEpoch: Long? = null,
         afterOrdinal: Long? = null
     ): ByteArray {
+        if (afterRevision < -1L || (expectedEpoch != null && expectedEpoch < 0L) ||
+            partitionId.length !in 1..256 || '\u0000' in partitionId
+        ) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid partition, revision or epoch")
+        val id = partitionId.strictUtf8()
+        if (id.size > 256) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Partition ID exceeds 256 bytes")
         val normalizedOrdinal = normalizeUnsignedOrdinal(afterOrdinal)
         val w = ByteWriter(72)
-        w.writeString(partitionId)
+        w.writeBytes(id)
         w.writeU64(afterRevision)
         if (expectedEpoch != null) {
             w.writeU8(1)

@@ -2,7 +2,6 @@ package dev.zdb
 
 import java.io.Closeable
 import java.io.File
-import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicLong
@@ -124,7 +123,7 @@ class ZdbEmbeddedEngine private constructor(
             ZdbNative.nativeValueCompare(WireCodec.encodeValue(a), WireCodec.encodeValue(b))
 
         fun bucketFnv1a(id: String, n: Int): Int =
-            ZdbNative.nativeBucketFnv1a(id.toByteArray(StandardCharsets.UTF_8), n)
+            ZdbNative.nativeBucketFnv1a(id.strictUtf8(), n)
     }
 
     private fun requireHandle(): Long {
@@ -151,7 +150,7 @@ class ZdbEmbeddedEngine private constructor(
         identity?.fill(0)
         identity = null
         authFailed = true
-        val bytes = token.toByteArray(StandardCharsets.UTF_8)
+        val bytes = token.strictUtf8()
         val reply = ZdbNative.nativeValidateAuth(h, bytes)
         val auth = WireCodec.parseResponseFrame(reply, MsgType.AUTH_RESP, WireCodec::decodeAuthResp)
         if (!auth.authenticated) throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Authentication failed")
@@ -164,7 +163,7 @@ class ZdbEmbeddedEngine private constructor(
         if (authFailed || explicit?.isEmpty() == true) {
             throw ZdbException(ZdbStatus.PERMISSION_DENIED, "A valid identity is required")
         }
-        return explicit?.toByteArray(StandardCharsets.UTF_8) ?: identity
+        return explicit?.strictUtf8() ?: identity
     }
 
     fun getDirect(path: String, authContext: String? = null): ZdbValue = lock.read {
@@ -191,7 +190,7 @@ class ZdbEmbeddedEngine private constructor(
             extra.append(""","collection_group":true""")
         }
         val json = """{"id":${def.id},"name":"${escapeJson(def.name)}","collection_pattern":"${escapeJson(def.collectionPattern)}","kind":"${def.kind.jsonName}","state":"${def.state.jsonName}","max_array_index_elements":${def.maxArrayIndexElements},"fields":[$fieldsJson]$extra}"""
-        val status = ZdbStatus.fromCode(ZdbNative.nativeRegisterIndex(h, json.toByteArray(StandardCharsets.UTF_8)))
+        val status = ZdbStatus.fromCode(ZdbNative.nativeRegisterIndex(h, json.strictUtf8()))
         if (status != ZdbStatus.OK) {
             throw ZdbException(status, "zdb_register_index failed for ${def.name}")
         }
@@ -1107,6 +1106,13 @@ class ZdbClient(
         targetPartitions.addAll(meta.partitionRevisions.keys)
         targetPartitions.addAll(meta.partitionCheckpoints.keys)
         targetPartitions.addAll(flushRes.touchedPartitions)
+        targetPartitions.addAll(store.recoveryPartitions())
+        for (watcher in synchronized(lock) { watchers.values.toList() }) {
+            val query = watcher.query
+            val id = if (query != null) store.boundaries.resolveCollectionPartition(query.path)
+                else store.boundaries.resolve(watcher.path)?.partitionId
+            if (id != null) targetPartitions.add(id)
+        }
 
         val pageCap = maxOf(1, maxSyncPullPages)
         val sortedPartitions = targetPartitions.sorted()
@@ -1132,10 +1138,7 @@ class ZdbClient(
                     // obsolete-cursor response, clear local cache & checkpoints, update databaseEpoch,
                     // and restart syncPull cleanly from (0L, null) under the new epoch.
                     if (localEpoch > 0L && pull.databaseEpoch != 0L && pull.databaseEpoch != localEpoch) {
-                        store.resetCache(
-                            newEpoch = pull.databaseEpoch,
-                            expectedGeneration = session.authGeneration
-                        )
+                        store.resetForReconnect(pull.databaseEpoch, targetPartitions, session.authGeneration)
                         epochReset = true
                         pulledEvents = 0
                         if (epochRestartCount < maxEpochRestarts) {
@@ -1176,7 +1179,7 @@ class ZdbClient(
             } catch (ex: ZdbException) {
                 if (ex.status == ZdbStatus.FORCE_RESYNC) {
                     store.assertSessionCurrent(session, "reconnecting")
-                    store.resetCache(newEpoch = 0L, expectedGeneration = session.authGeneration)
+                    store.resetForReconnect(0L, targetPartitions, session.authGeneration)
                     epochReset = true
                     pulledEvents = 0
                     if (epochRestartCount < maxEpochRestarts) {
@@ -1215,7 +1218,8 @@ class ZdbClient(
     }
 
     private fun refreshRequests(seed: OfflineStore.PartitionRefresh): List<QueryRequest> {
-        val paths = seed.records.keys.toSortedSet()
+        val paths = seed.records.filterValues { !it.deleted }.keys.toSortedSet()
+        seed.retryPaths?.let { paths.addAll(it) }
         val queries = mutableListOf<QueryRequest>()
         val watchersSnapshot = synchronized(lock) { watchers.values.toList() }
         for (watcher in watchersSnapshot) {

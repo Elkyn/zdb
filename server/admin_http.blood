@@ -1263,6 +1263,22 @@ priv fn handle_json_query(
         auth_opt
     }
 
+    if conflicting_keys(root, "collection", "path") ||
+       conflicting_keys(root, "page_cursor", "cursor") ||
+       conflicting_keys(root, "includes", "include_refs") ||
+       conflicting_keys(root, "projection", "projections") ||
+       conflicting_keys(root, "projection", "select") ||
+       conflicting_keys(root, "projections", "select") {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting query aliases")
+    }
+    for name in ["collection", "path"] {
+        if root.get_view(name) is .Some(value) {
+            if value.as_str_view() is .None {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "collection must be a string")
+            }
+        }
+    }
+
     let pc_str_opt: Option<str> = match root.get_view("page_cursor") {
         .Some(v) => {
             if v.is_null() { .None }
@@ -1637,6 +1653,11 @@ priv fn handle_json_query(
                     }
                     vi = vi + 1u64
                 }
+                if vv.get_view("metric") is .Some(value) {
+                    if value.as_str_view() is .None {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "vector metric must be a string")
+                    }
+                }
                 let metric: zdb_core.model.schema.VectorMetric = match j_str(vv, "metric") {
                     .Some(ms) => if ms == "l2" || ms == "euclidean" { .L2 }
                         else if ms == "dot" || ms == "ip" || ms == "dot_product" { .Dot }
@@ -1856,6 +1877,11 @@ priv fn handle_json_query(
                             else if ascii_eq_icase(ops, "min") { .Min }
                             else if ascii_eq_icase(ops, "max") { .Max }
                             else { return HttpResponseData.error_json(400u16, "invalid_argument", "unknown aggregation op") }
+                        if it.get_view("field") is .Some(value) {
+                            if value.as_str_view() is .None {
+                                return HttpResponseData.error_json(400u16, "invalid_argument", "aggregation field must be a string")
+                            }
+                        }
                         agg_exprs.push(zdb_core.codec.wire_payloads.AggExpr {
                             alias: alias,
                             op: op,

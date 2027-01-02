@@ -260,7 +260,7 @@ priv fn parse_auth_bytes(
         let authed = match parsed.get_view("authenticated") {
             .Some(av) => match av.as_bool() {
                 .Some(b) => b,
-                .None => false,
+                .None => fail zdb_core.model.record.ErrorCode.PermissionDenied,
             },
             .None => true,
         }
@@ -3009,6 +3009,13 @@ test "C ABI validates exact reads and returns query and explain errors" {
                 for _ in 0u64..4u64 { zdb_core.codec.wire_codec.write_u32_le(mut payload, 0u32) }
                 let query = zdb_core.codec.wire_codec.encode_frame(.QueryReq, 0u16, 12u32, payload.view_of())
                 let result = execute_query_with_auth(raw, query.view_of(), .None)
+                if flag == 0x20u8 {
+                    for bad in [r#"{"uid":"a","authenticated":null}"#, r#"{"uid":"a","authenticated":1}"#, r#"{"uid":"a","authenticated":"false"}"#] {
+                        let bytes = std.bytes.of_str(bad)
+                        let rejected = execute_query_with_auth(raw, query.view_of(), .Some(bytes.view_of()))
+                        assert rejected.status == .PermissionDenied
+                    }
+                }
                 if flag == 0x20u8 { assert result.status == .Ok }
                 else { assert result.status == .InvalidArgument }
                 if flag == 0u8 {

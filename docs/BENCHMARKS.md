@@ -114,17 +114,28 @@ node bench/compare/build_release.mjs
 mkdir -p build/results
 node bench/compare/run_index_catchup.mjs > build/results/catchup.json
 node bench/compare/run_index_catchup.mjs --verify build/results/catchup.json
+node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-catchup.json
 ```
 
-The runner alternates the two index types for six trials each. Each process starts a fresh on-disk database. It builds one index over 1,024 rows and appends 4,096 records and their journal events with eight events per revision. Setup uses 128 records per durable batch and a separate WAL metadata barrier. Setup and final row verification are outside the measured interval.
+The runner alternates the two index types and the order of the direct and executor measurements. It launches six processes per index and measurement, 24 in all. Each process starts a fresh on-disk database. It builds one index over 1,024 rows and appends 4,096 records and their journal events with eight events per revision. Setup uses 128 records per durable batch and a separate WAL metadata barrier. Setup and final row verification are outside the measured interval.
+
+### Direct index searches
 
 One reader requests ten results without a pause. Full-text queries search 32 titles containing `anchor`. Vector queries rotate through the initial 1,024 embeddings and use 32-dimensional cosine distance, M = 8, construction beam 32 and search beam 64. These internal index operations omit query planning, row policies, document loading and the network. Use W5, W16 and the WebSocket suite for those costs.
 
 The reader takes 512 samples before and after catch-up. During catch-up it times every search started while the writer runs, including the last one if it finishes later. The index accepts up to 64 full-text events or 16 vector events per page, with a 1 MiB encoded input target. It finishes the current transaction even if a target is exceeded and keeps one event for the following page. Each publication holds the image mutex. A new reader that sees an active or waiting writer waits for one handoff, with a 10 ms timeout. It then competes for the same mutex. The timeout does not bound the search latency.
 
-These samples time direct index searches. An application query also calls `catch_up_to_revision` and can wait for the current replay to finish before searching. The times below exclude that wait, query planning and record fetches.
+These samples exclude `catch_up_to_revision`. If the current image already covers the target revision and catalog generation, a query can skip the replay queue. A search still checks the exact requested revision before using an image.
 
 The report gives the median of six per-process p99 estimates in each phase, the longest observed search during catch-up and the median time to reach revision 640. Read the sample counts alongside p99. Small samples make tail estimates sensitive to a single delay. Peak resident memory covers the whole process through the final search, including database setup.
+
+### Queries waiting for replay
+
+A second set of processes runs authenticated queries through `Executor.execute`. Two readers start together and request the newly committed revision, 640. One updates the index while the other waits. The timer includes planning, replay or the wait for replay, policy checks, ranking and fetching records. It excludes request encoding, transport and response serialization.
+
+Each process first runs 128 queries at revision 128, then the two queries that need revision 640, then 128 more queries at revision 640. The policy checks `record.owner == auth.uid`. Every sixteenth row belongs to a different user. The harness checks the index plan, revision and ownership of all ten results for each query. It records both overlapping durations directly. The table shows the median shorter and longer durations across the six pairs, the longest single query and the median p99 for each warm phase.
+
+### Recorded results
 
 The [recorded trials](../bench/results/index-catchup.json) used commit `9e3ae47`, Blood 0.0.28, an Apple M5 Max with 48 GiB of RAM and an internal APFS SSD on Darwin 25.4.0 arm64. All 1,044 file barriers used `F_FULLFSYNC` without a fallback or failure.
 

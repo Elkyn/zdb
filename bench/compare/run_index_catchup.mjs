@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { resolve } from "node:path";
 import { storageInfo } from "./host_info.mjs";
 import { binaryInfo, sourceId, verifyBuild } from "./source_id.mjs";
 
 const args = process.argv.slice(2);
-assert(!args.length || (args.length === 2 && args[0] === "--verify"), "usage: run_index_catchup.mjs [--verify file.json]");
+const tables = args[0] === "--update-tables" || args[0] === "--verify-tables";
+assert(!args.length || (args.length === 2 && (args[0] === "--verify" || tables)),
+  "usage: run_index_catchup.mjs [--verify|--update-tables|--verify-tables file.json]");
 const saved = args.length ? JSON.parse(readFileSync(args[1], "utf8")) : null;
 const executable = resolve(process.env.HEMEFOX_BENCH_BIN ?? "build/bin/hemefox-bench");
 const started = saved?.started ?? new Date().toISOString();
@@ -26,13 +28,17 @@ for (const field of ["filesystem", "medium"]) {
 const trials = 6;
 const order = trial => trial % 2 ? ["vector", "fulltext"] : ["fulltext", "vector"];
 const runs = saved ? saved.runs : [];
+const queries = saved ? saved.queries : [];
 if (!saved) {
   for (let trial = 0; trial < trials; trial++) {
     for (const kind of order(trial)) {
-      const stdout = execFileSync(executable, ["--catchup-" + kind], { encoding: "utf8", timeout: 120_000 });
-      const row = JSON.parse(stdout);
-      assert.equal(row.kind, kind);
-      runs.push({ ...row, trial });
+      for (const executor of trial % 2 ? [true, false] : [false, true]) {
+        const flag = (executor ? "--query-catchup-" : "--catchup-") + kind;
+        const stdout = execFileSync(executable, [flag], { encoding: "utf8", timeout: 120_000 });
+        const row = JSON.parse(stdout);
+        assert.equal(row.kind, kind);
+        (executor ? queries : runs).push({ ...row, trial });
+      }
     }
   }
 }
@@ -46,9 +52,10 @@ for (const key of ["arch", "release", "cpu"]) {
 }
 const barrier = host.platform === "darwin" ? "F_FULLFSYNC (fsync fallback)" : "fdatasync (fsync fallback)";
 assert.equal(runs.length, trials * 2);
+assert.equal(queries.length, trials * 2);
 const crc = runs[0].crc;
 assert(["arm_crc32c", "sse4.2", "portable"].includes(crc));
-for (const [i, row] of runs.entries()) {
+function checkTrial(row, i, executor) {
   const trial = Math.floor(i / 2);
   assert.equal(row.trial, trial);
   assert.equal(row.kind, order(trial)[i % 2]);
@@ -64,12 +71,22 @@ for (const [i, row] of runs.entries()) {
   assert.equal(row.events_per_revision, 8);
   assert.equal(row.final_revision, 640);
   assert.equal(row.verified_rows, 5120);
-  positive(row.catchup_ns);
-  for (const field of ["rss_before", "rss_after", "peak_rss"]) positive(row[field]);
-  for (const phase of ["before", "during", "after"]) {
+  if (executor) {
+    assert.equal(row.rls, "owner");
+    assert.equal(row.verified_results, 2580);
+    positive(row.pair_ns);
+    assert.equal(row.during_ns.length, 2);
+    row.during_ns.forEach(positive);
+    assert(row.during_ns[0] <= row.during_ns[1] && row.during_ns[1] <= row.pair_ns);
+  } else {
+    positive(row.catchup_ns);
+    for (const field of ["rss_before", "rss_after", "peak_rss"]) positive(row[field]);
+    assert(row.peak_rss >= row.rss_before && row.peak_rss >= row.rss_after);
+  }
+  for (const phase of executor ? ["before", "after"] : ["before", "during", "after"]) {
     const sample = row[phase];
     positive(sample.samples);
-    if (phase !== "during") assert.equal(sample.samples, 512);
+    if (phase !== "during") assert.equal(sample.samples, executor ? 128 : 512);
     let prev = 0;
     for (const key of ["p50_ns", "p95_ns", "p99_ns", "max_ns"]) {
       positive(sample[key]);
@@ -78,24 +95,83 @@ for (const [i, row] of runs.entries()) {
     }
   }
 }
+runs.forEach((row, i) => checkTrial(row, i, false));
+queries.forEach((row, i) => checkTrial(row, i, true));
+
+function medianOf(group, select) {
+  const sorted = group.map(select).sort((a, b) => a - b);
+  assert.equal(sorted.length, trials);
+  return (sorted[2] + sorted[3]) / 2;
+}
 const summary = ["fulltext", "vector"].map(kind => {
   const group = runs.filter(row => row.kind === kind);
-  const median = select => {
-    const sorted = group.map(select).sort((a, b) => a - b);
-    return (sorted[2] + sorted[3]) / 2;
-  };
+  const clients = queries.filter(row => row.kind === kind);
+  const median = select => medianOf(group, select);
   return { kind, median_catchup_ns: median(row => row.catchup_ns),
     median_p99_ns: Object.fromEntries(["before", "during", "after"].map(phase =>
       [phase, median(row => row[phase].p99_ns)])),
     longest_overlapping_search_ns: Math.max(...group.map(row => row.during.max_ns)),
     min_overlapping_samples: Math.min(...group.map(row => row.during.samples)),
-    median_peak_rss_bytes: median(row => row.peak_rss) };
+    median_peak_rss_bytes: median(row => row.peak_rss),
+    executor: {
+      median_before_p99_ns: medianOf(clients, row => row.before.p99_ns),
+      median_shorter_ns: medianOf(clients, row => row.during_ns[0]),
+      median_longer_ns: medianOf(clients, row => row.during_ns[1]),
+      longest_ns: Math.max(...clients.map(row => row.during_ns[1])),
+      median_after_p99_ns: medianOf(clients, row => row.after.p99_ns),
+    } };
 });
 if (saved) {
   assert.deepEqual(saved.summary, summary);
-  console.log(args[1], "12 index catch-up trials verified");
+  console.log(args[1], "12 direct and 12 authenticated executor catch-up trials verified");
 } else {
   assert.deepEqual(sourceId(), source);
   assert.deepEqual(binaryInfo(executable, "hemefox-bench", source), binary);
-  console.log(JSON.stringify({ started, source, ...binary, storage, ...host, summary, runs }, null, 2));
+  console.log(JSON.stringify({ started, source, ...binary, storage, ...host, summary, runs, queries }, null, 2));
+}
+
+if (tables) {
+  assert(saved.build && !source.dirty, "Only a clean, measured build can supply the tables");
+  assert.equal(resolve(args[1]), resolve("bench/results/index-catchup.json"));
+  const filename = "docs/BENCHMARKS.md";
+  const original = readFileSync(filename, "utf8");
+  const prefix = "### Recorded results\n\nThe [recorded trials](../bench/results/index-catchup.json)";
+  const start = original.indexOf(prefix);
+  assert(start >= 0 && start === original.lastIndexOf(prefix), "missing or duplicate catch-up results");
+  const end = original.indexOf("\n#", start + prefix.length);
+  const count = n => n.toLocaleString("en-US");
+  const ms = ns => (ns / 1e6).toFixed(2);
+  const us = ns => (ns / 1e3).toFixed(2);
+  const label = r => r.kind === "vector" ? "Vector" : "Full-text";
+  const syncs = [...runs, ...queries].reduce((n, r) => n + r.syncs, 0);
+  const compiler = saved.build.compiler.match(/blood (\d+\.\d+\.\d+)/i)?.[1];
+  assert(compiler);
+  const drive = [storage.location, storage.filesystem, storage.medium].filter(Boolean).join(" ");
+  const description = prefix + " used commit `" + source.commit.slice(0, 7) +
+    "`, Blood " + compiler + ", " + host.cpu + ", " + (host.memory_bytes / (1024 ** 3)).toFixed(0) +
+    " GiB RAM and " + drive + " on " + host.platform + " " + host.release + " " + host.arch +
+    ". All " + count(syncs) + " file barriers used `" + barrier.split(" ")[0] +
+    "` without a fallback or failure.";
+  const rows = [
+    description, "",
+    "| Direct index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |",
+    "|---|---:|---:|---:|---:|---:|---:|",
+    ...summary.map(r => "| " + [label(r), ms(r.median_catchup_ns),
+      ...["before", "during", "after"].map(key => us(r.median_p99_ns[key])),
+      us(r.longest_overlapping_search_ns), (r.median_peak_rss_bytes / 1048576).toFixed(2)].join(" | ") + " |"),
+    "",
+    "The smallest samples during catch-up contained " + count(summary[0].min_overlapping_samples) +
+      " full-text searches and " + count(summary[1].min_overlapping_samples) + " vector searches.",
+    "",
+    "| Authenticated query | p99 before µs | Shorter during ms | Longer during ms | Longest during ms | p99 after µs |",
+    "|---|---:|---:|---:|---:|---:|",
+    ...summary.map(r => {
+      const q = r.executor;
+      return "| " + [label(r), us(q.median_before_p99_ns), ms(q.median_shorter_ns), ms(q.median_longer_ns),
+        ms(q.longest_ns), us(q.median_after_p99_ns)].join(" | ") + " |";
+    }), "",
+  ];
+  const rendered = original.slice(0, start) + rows.join("\n") + (end < 0 ? "" : original.slice(end));
+  if (args[0] === "--update-tables") writeFileSync(filename, rendered);
+  else assert.equal(original, rendered, "catch-up tables differ from verified runs");
 }

@@ -836,6 +836,8 @@ priv struct VectorState {
     indexed_revision: u64,
     initialized: bool,
     synced_def_ids: Vec<u32>,
+    // Set only for an image checked against this catalog generation.
+    checked_catalog: Option<u64> = .None,
     graphs: std.Map<u32, HnswGraph>,
 }
 
@@ -939,6 +941,7 @@ priv fn defs_need_rebuild_vec(synced: [u32], active: [zdb_core.model.schema.Inde
 }
 
 priv fn set_synced_vec_ids(mut st: VectorState, active: [zdb_core.model.schema.IndexDef]) {
+    st.checked_catalog = .None
     st.synced_def_ids.clear()
     for d in active {
         st.synced_def_ids.push(d.id)
@@ -1095,6 +1098,7 @@ pub fn VectorIndex.install_build(vi: VectorIndex, move build: VectorBuild, revis
             let _ = st.graphs.remove(id)
             if image.graphs.remove(id) is .Some(value) { st.graphs.insert(id, move value) }
             let known = for k in st.synced_def_ids.view_of() { if k == id { break true } } else { false }
+            st.checked_catalog = .None
             if !known { st.synced_def_ids.push(id) }
             if !st.initialized {
                 st.indexed_revision = revision
@@ -1112,6 +1116,7 @@ pub fn VectorIndex.rebuild_from_storage(
     let pid = std.sync.Shared.with_mutex(vi.inner) { mut st =>
         st.partition_id.clone()
     }
+    let generation = vi.index_mgr.coverage_generation()
     let vec_defs = list_active_vector_defs(vi)
     let range = zdb_core.codec.storage_codec.encode_record_prefix_range(
         pid,
@@ -1167,6 +1172,7 @@ pub fn VectorIndex.rebuild_from_storage(
         if st.initialized && st.indexed_revision > current_revision { return }
         st.graphs = move image.graphs
         set_synced_vec_ids(mut st, vec_defs.view_of())
+        st.checked_catalog = .Some(generation)
         st.indexed_revision = current_revision
         st.initialized = true
     }
@@ -1200,13 +1206,27 @@ pub fn VectorIndex.catch_up_to_revision(
     target_revision: u64,
     snapshot_seq: Option<u64>,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
+    // A reader of a published revision need not join the queue for a
+    // newer replay. The search itself still checks its exact revision.
+    let observed = vi.index_mgr.coverage_generation()
+    vi.admission.yield_to_writers()
+    let ready: Option<u64> = std.sync.Shared.with_mutex(vi.inner) { st =>
+        if st.initialized && st.indexed_revision >= target_revision && st.checked_catalog == .Some(observed) {
+            Option.Some(st.indexed_revision)
+        } else { Option.None }
+    }
+    if ready is .Some(_) {
+        return
+    }
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
+        let generation = vi.index_mgr.coverage_generation()
         let vec_defs = list_active_vector_defs(vi)
         let (pid, need_rebuild, cur_rev) = {
             vi.admission.lock_exclusive()
             defer vi.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(vi.inner) { mut st =>
                 let need_rb = !st.initialized || defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of())
+                if !need_rb { st.checked_catalog = .Some(generation) }
                 (st.partition_id.clone(), need_rb, st.indexed_revision)
             }
         }
@@ -1324,6 +1344,7 @@ pub fn VectorIndex.on_drop_index(vi: VectorIndex, index_id: u32) {
         let _ = st.graphs.remove(index_id)
         for i in 0..st.synced_def_ids.len() {
             if st.synced_def_ids[i] == index_id {
+                st.checked_catalog = .None
                 let _ = st.synced_def_ids.swap_remove(i) catch { std.NotFound => break }
                 break
             }
@@ -1611,6 +1632,11 @@ test "partition_vector_index_catchup_and_rebuild" {
         let hits = VectorIndex.search(vi, 1u32, [0.0f32, 1.0f32, 0.0f32, 0.0f32], 1u64, .None)?
         assert hits.len() == 1u64
         assert hits[0].path.eql(p2)
+
+        vi.catch_up_to_revision(2u64, .None)?
+        im.add_index(make_vec_def(2u32, "more_vectors", "/items", "emb", 4u32, .Cosine))?
+        vi.catch_up_to_revision(2u64, .None)?
+        assert vi.search(2u32, [0.0f32, 1.0f32, 0.0f32, 0.0f32], 1u64, .None)?.len() == 1u64
 
         // A damaged later page leaves the last whole page visible. The
         // next pass starts there and replays the buffered first event.

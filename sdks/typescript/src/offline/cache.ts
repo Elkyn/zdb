@@ -173,7 +173,7 @@ export class BoundaryRegistryTs {
   }
 
   /**
-   * Resolves the `partitionId` for a collection/subscription target path, matching Zig
+   * Resolves the `partitionId` for a collection or subscription target, matching
    * `BoundaryRegistry.resolveCollectionPartition`:
    * 1. Explicit rule whose parent collection prefix matches `rawPath`.
    * 2. Explicit rule matching `rawPath` directly (without auto-boundary fallback).
@@ -848,7 +848,7 @@ function isPathCoveredByCollection(recordPath: string, collectionPath: string): 
   return recordPath === normCol || recordPath.startsWith(normCol + "/");
 }
 
-function isFullUnfilteredCollectionQuery(req: QueryRequest): boolean {
+export function isFullUnfilteredCollectionQuery(req: QueryRequest): boolean {
   if (req.exactGet) return false;
   if (req.countOnly) return false;
   if (req.shallow) return false;
@@ -881,6 +881,7 @@ function isCheckpointAhead(
 
 const META_STATE_KEY = "cache_meta_v1";
 const REFRESH_KEY = "cache_refresh_v1";
+export const PENDING_RESYNC_PATHS_KEY = "pending_resync_paths_v1";
 
 // The adapter is the unit of ownership. Sessions sharing one adapter must
 // serialize cache writes, including identity changes and startup recovery.
@@ -969,7 +970,8 @@ export async function readPersistedIdentity(
  */
 export async function discardInterruptedRefresh(storage: StorageBackend): Promise<boolean> {
   return withCacheWriter(storage, async () => {
-    if (await storage.get("meta", REFRESH_KEY) === null) return false;
+    if (await storage.get("meta", REFRESH_KEY) === null &&
+        await storage.get("meta", PENDING_RESYNC_PATHS_KEY) === null) return false;
     // Older stores can have the only owner binding in the metadata we drop.
     const owner = await readPersistedIdentity(storage, true);
     if (owner && await storage.get("meta", IDENTITY_META_KEY) === null) {
@@ -982,6 +984,7 @@ export async function discardInterruptedRefresh(storage: StorageBackend): Promis
     await storage.clearNamespace("records");
     await storage.clearNamespace("queryCoverage");
     await storage.delete("meta", META_STATE_KEY);
+    await storage.delete("meta", PENDING_RESYNC_PATHS_KEY);
     await storage.delete("meta", REFRESH_KEY);
     interrupted.delete(storage);
     return true;
@@ -1734,7 +1737,12 @@ export class NormalizedRecordCache {
       : resolved
         ? resolved.partitionId
         : this.boundaries.resolveCollectionPartition(req.path);
-    const pid = isCollectionGroup ? "" : (resolvedPid ?? (resp.items[0]?.partitionId ?? ""));
+    // A remote boundary can be more specific than the local automatic
+    // mapping. A mixed result cannot bootstrap any single journal.
+    const first = resp.items[0]?.partitionId;
+    const pid = isCollectionGroup ? "" : first
+      ? (resp.items.every((row) => row.partitionId === first) ? first : "")
+      : (this.coverage.get(canonicalQueryKey(req))?.partitionId ?? resolvedPid ?? "");
     if (!isCollectionGroup && pid) {
       const prevRev = this.partitionRevisions.get(pid) ?? 0n;
       if (resp.snapshotRevision > prevRev) {
@@ -2182,6 +2190,10 @@ export class NormalizedRecordCache {
     }
   }
 
+  coveredPartition(req: QueryRequest): string | undefined {
+    return this.coverage.get(canonicalQueryKey(req))?.partitionId || undefined;
+  }
+
   listCoveredQueries(): QueryCoverageEntry[] {
     return Array.from(this.coverage.values());
   }
@@ -2219,9 +2231,10 @@ export class NormalizedRecordCache {
       replacements: ReadonlyMap<string, RecordEnvelope>,
       scopes: readonly RefreshedScope[],
       snapshotEpoch: bigint,
+      rebuilding = false,
     ): Promise<boolean> => withCacheWriter(this.storage, async () => {
       await this.assertStorageOwnership(gen);
-      if (!current() || (epoch !== 0n && epoch !== snapshotEpoch)) return false;
+      if ((!scopes.length && !replacements.size) || !current() || (epoch !== 0n && epoch !== snapshotEpoch)) return false;
       const rows = new Map<string, RecordEnvelope>();
       for (const [path, row] of replacements) {
         if (row.partitionId !== id || path !== row.path ||
@@ -2239,10 +2252,16 @@ export class NormalizedRecordCache {
       // A refresh reads several independently versioned scopes. Only their
       // common prefix is complete. A masked response has no usable revision.
       let floor = scopes[0]?.revision ?? 0n;
+      const previous = this.getPartitionRevision(id);
+      const bootstrap = new Set<string>();
+      const slots = NormalizedRecordCache.MAX_COVERAGE_ENTRIES - this.coverage.size + coverage.length;
       for (const { request, revision, paths } of scopes) {
         if (revision < floor) floor = revision;
+        if (isFullUnfilteredCollectionQuery(request)) bootstrap.add(request.path);
         const key = canonicalQueryKey(request);
-        if (!this.coverage.has(key)) continue;
+        const old = this.coverage.get(key);
+        if (old && old.partitionId !== id) return false;
+        if ((!old && !rebuilding) || updated.size >= slots) continue;
         updated.set(key, {
           queryKey: key, request: refreshScope(request), path: request.path, partitionId: id,
           revision, databaseEpoch: snapshotEpoch, securityVersion: version, complete: true,
@@ -2259,18 +2278,26 @@ export class NormalizedRecordCache {
         removeCoverage: coverage.filter((entry) => !updated.has(entry.queryKey)).map((entry) => entry.queryKey),
         state: this.metaState(epoch === 0n ? snapshotEpoch : epoch),
       };
-      const advance = floor > (checkpoint?.revision ?? 0n);
-      const highWater = this.getPartitionRevision(id);
+      // Rebuilding from point reads, filtered or shallow queries alone
+      // cannot bootstrap a journal. Keep the observed high water separate.
+      const advance = floor > (checkpoint?.revision ?? 0n) && (!rebuilding || bootstrap.size > 0);
+      const scoped = rebuilding && !bootstrap.has("/");
       if (advance) {
         defineOwnField(plan.state.partitionCheckpoints ??= {}, id, { revision: floor, ordinal: null });
-        if (floor > highWater) defineOwnField(plan.state.partitionRevisions, id, floor);
-        if (plan.state.partitionBootstrappedCollections) delete plan.state.partitionBootstrappedCollections[id];
+        if (scoped) {
+          defineOwnField(plan.state.partitionBootstrappedCollections ??= {}, id, Array.from(bootstrap));
+        } else if (plan.state.partitionBootstrappedCollections) {
+          delete plan.state.partitionBootstrappedCollections[id];
+        }
       }
+      const highWater = floor > previous ? floor : previous;
+      defineOwnField(plan.state.partitionRevisions, id, highWater);
       await this.commitRefresh(plan, gen);
+      this.partitionRevisions.set(id, highWater);
       if (advance) {
         this.partitionCheckpoints.set(id, { revision: floor, ordinal: null });
-        if (floor > highWater) this.partitionRevisions.set(id, floor);
-        this.partitionBootstrappedCollections.delete(id);
+        if (scoped) this.partitionBootstrappedCollections.set(id, bootstrap);
+        else this.partitionBootstrappedCollections.delete(id);
       }
       for (const row of rows.values()) this.records.set(row.path, row);
       for (const old of coverage) this.coverage.delete(old.queryKey);
@@ -2279,7 +2306,9 @@ export class NormalizedRecordCache {
       return true;
     });
     return {
-      paths: Array.from(existing.keys()),
+      // Retain tombstones for conflict checks, never use them as read
+      // obligations. A masked miss would hold the floor at zero forever.
+      paths: Array.from(existing.values()).filter((row) => !row.deleted).map((row) => row.path),
       coverage,
       publish,
     };

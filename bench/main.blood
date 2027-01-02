@@ -296,6 +296,8 @@ fn print_help() needs { std.sys.Stdio } {
     b.push_str("  --checkpoint-capture      Time durable checkpoint capture with an L0 backlog (standalone JSON lines)\n")
     b.push_str("  --wal-rollover            Measure ordinary and rotating WAL writes in both modes (standalone JSON lines)\n")
     b.push_str("  --verify-crc              Verify hardware and portable CRC data compatibility\n")
+    b.push_str("  --query-catchup-vector    Concurrent authenticated vector queries waiting for replay\n")
+    b.push_str("  --query-catchup-fulltext  Concurrent authenticated text queries waiting for replay\n")
     b.push_str("  --catchup-vector          Search a vector index during journal catch-up\n")
     b.push_str("  --catchup-fulltext        Search a full-text index during journal catch-up\n")
     b.push_str("  --workload=N              Run only embedded workload W<N> (1..18)\n")
@@ -387,7 +389,10 @@ pub fn main() -> u8 needs { std.sys.Threads, std.os.Libc } {
 pub fn run() -> u8 needs { std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core_posix.checksum.CrcInstructions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 1u64 && (args[0u64] == "--catchup-vector" || args[0u64] == "--catchup-fulltext") {
-        provide { std.tasks.PoolTasks } { return zdb_bench.index_catchup.run(args[0u64] == "--catchup-vector") }
+        provide { std.tasks.PoolTasks } { return zdb_bench.index_catchup.run(args[0u64] == "--catchup-vector", false) }
+    }
+    if args.len() == 1u64 && (args[0u64] == "--query-catchup-vector" || args[0u64] == "--query-catchup-fulltext") {
+        provide { std.tasks.PoolTasks } { return zdb_bench.index_catchup.run(args[0u64] == "--query-catchup-vector", true) }
     }
     if args.len() == 1u64 && args[0u64] == "--range-coverage" { return zdb_bench.range_coverage.run() }
     if args.len() == 1u64 && args[0u64] == "--archive-polling" { return zdb_bench.archive_polling.run() }

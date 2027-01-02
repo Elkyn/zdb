@@ -3074,6 +3074,12 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                 let addr = std.sys.SocketAddr.localhost(port)
 
                 for bad in [
+                    r#""path":"/orgs/other/posts""#,
+                    r#""cursor":null,"page_cursor":null"#, r#""includes":[],"include_refs":[]"#,
+                    r#""projection":[],"projections":[]"#, r#""projection":[],"select":[]"#,
+                    r#""projections":[],"select":[]"#,
+                    r#""vector":{"field":"v","values":[1],"metric":false}"#,
+                    r#""aggregate":{"aggs":[{"alias":"n","op":"count","field":7}]}"#,
                     r#""limit":"10""#, r#""limit":-1"#, r#""limit":1.5"#, r#""limit":1001"#,
                     r#""depth":-2"#, r#""depth":33"#, r#""depth":65537"#, r#""shallow":"yes""#,
                     r#""count_only":"true""#, r#""countOnly":1"#, r#""fulltextScore":0"#,
@@ -3096,6 +3102,12 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                     let invalid = zdb_tests.support.http_helpers.send_http_json_bearer(
                         addr, "POST", "/admin/query", .Some(bob_jwt.clone()),
                         "{\"collection\":\"/orgs/other/posts\",${bad}}",
+                    )?
+                    assert invalid.status == 400u16 && invalid.body_str().contains("invalid_argument")
+                }
+                for bad in [r#"{"collection":false}"#, r#"{"path":4}"#] {
+                    let invalid = zdb_tests.support.http_helpers.send_http_json_bearer(
+                        addr, "POST", "/admin/query", .Some(bob_jwt.clone()), bad,
                     )?
                     assert invalid.status == 400u16 && invalid.body_str().contains("invalid_argument")
                 }

@@ -681,6 +681,8 @@ priv struct FulltextState {
     indexed_revision: u64,
     initialized: bool,
     synced_def_ids: Vec<u32>,
+    // Set only for an image checked against this catalog generation.
+    checked_catalog: Option<u64> = .None,
     global: ScopedInverted,
     omit_global: bool = false,
     per_index: std.Map<u32, ScopedInverted>,
@@ -973,6 +975,7 @@ priv fn defs_need_rebuild_ft(synced: [u32], active: [zdb_core.model.schema.Index
 }
 
 priv fn set_synced_ft_ids(mut st: FulltextState, active: [zdb_core.model.schema.IndexDef]) {
+    st.checked_catalog = .None
     st.synced_def_ids.clear()
     for d in active {
         st.synced_def_ids.push(d.id)
@@ -1074,6 +1077,7 @@ pub fn FulltextIndex.install_build(ft: FulltextIndex, move build: FulltextBuild,
             if image.per_index.remove(id) is .Some(value) { st.per_index.insert(id, move value) }
             if !st.initialized && !image.omit_global { st.global = move image.global }
             let known = for k in st.synced_def_ids.view_of() { if k == id { break true } } else { false }
+            st.checked_catalog = .None
             if !known { st.synced_def_ids.push(id) }
             if !st.initialized && !image.omit_global {
                 st.indexed_revision = revision
@@ -1091,6 +1095,7 @@ pub fn FulltextIndex.rebuild_from_storage(
     let pid = std.sync.Shared.with_mutex(ft.inner) { mut st =>
         st.partition_id.clone()
     }
+    let generation = ft.index_mgr.coverage_generation()
     let ft_defs = list_active_fulltext_defs(ft)
 
     let range = partition_record_range(pid)
@@ -1145,6 +1150,7 @@ pub fn FulltextIndex.rebuild_from_storage(
         st.global = move image.global
         st.per_index = move image.per_index
         set_synced_ft_ids(mut st, ft_defs.view_of())
+        st.checked_catalog = .Some(generation)
         st.indexed_revision = current_revision
         st.initialized = true
     }
@@ -1178,13 +1184,29 @@ pub fn FulltextIndex.catch_up_to_revision(
     target_revision: u64,
     snapshot_seq: Option<u64>,
 ) -> JournalStepOutcome needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
+    // A reader of a published revision need not join the queue for a
+    // newer replay. The search itself still checks its exact revision.
+    let observed = ft.index_mgr.coverage_generation()
+    ft.admission.yield_to_writers()
+    let ready: Option<u64> = std.sync.Shared.with_mutex(ft.inner) { st =>
+        if st.initialized && st.indexed_revision >= target_revision && st.checked_catalog == .Some(observed) {
+            Option.Some(st.indexed_revision)
+        } else { Option.None }
+    }
+    if ready is .Some(revision) {
+        return JournalStepOutcome {
+            applied_events: 0u64, from_revision: revision, to_revision: revision, rebuilt: false,
+        }
+    }
     std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
+        let generation = ft.index_mgr.coverage_generation()
         let ft_defs = list_active_fulltext_defs(ft)
         let (pid, need_rebuild, cur_rev) = {
             ft.admission.lock_exclusive()
             defer ft.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(ft.inner) { mut st =>
                 let need_rb = !st.initialized || defs_need_rebuild_ft(st.synced_def_ids.view_of(), ft_defs.view_of())
+                if !need_rb { st.checked_catalog = .Some(generation) }
                 (st.partition_id.clone(), need_rb, st.indexed_revision)
             }
         }
@@ -1320,6 +1342,7 @@ pub fn FulltextIndex.on_drop_index(ft: FulltextIndex, index_id: u32) {
         let _ = st.per_index.remove(index_id)
         for i in 0..st.synced_def_ids.len() {
             if st.synced_def_ids[i] == index_id {
+                st.checked_catalog = .None
                 let _ = st.synced_def_ids.swap_remove(i) catch { std.NotFound => break }
                 break
             }
@@ -1589,6 +1612,15 @@ test "partition_fulltext_initial_rebuild_and_journal_catchup_with_retention_fall
         FulltextIndex.ensure_indexed_initial(ft, 1u64, .None)?
         assert FulltextIndex.indexed_revision(ft) == 1u64
         assert FulltextIndex.search(ft, .Some(3u32), "quantum", .AllTerms, 10u64)?.len() == 1u64
+
+        // A new definition at the same revision must invalidate the
+        // checked image even when no matching record has changed.
+        let ready = ft.catch_up_to_revision(1u64, .None)?
+        assert !ready.rebuilt && ready.applied_events == 0u64
+        im.add_index(make_ft_def(4u32, "more_titles", "/articles", ["title"]))?
+        let changed = ft.catch_up_to_revision(1u64, .None)?
+        assert changed.rebuilt
+        assert ft.search(.Some(4u32), "quantum", .AllTerms, 10u64)?.len() == 1u64
 
         // Write rev 2 to primary + journal, then catch_up_to_revision
         let b2 = zdb_core.storage.wal.WriteBatch.new()

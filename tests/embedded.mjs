@@ -98,6 +98,10 @@ try {
     assert.equal(validated[16], 1);
     assert.equal(bindings.validateAuth(secured, '{"uid":"reader","authenticated":false}').readUInt16LE(16), 13);
     const denied = bindings.pullChanges(secured, "tenant", 0);
+    for (const authenticated of [1, "false", null, {}, []]) {
+      const malformed = JSON.stringify({ uid: "reader", authenticated });
+      assert.deepEqual(bindings.pullChanges(secured, "tenant", 0, malformed), denied);
+    }
     const allowed = bindings.pullChanges(secured, "tenant", 0n, auth);
     assert.ok(Buffer.isBuffer(allowed) && allowed.length > 16);
     assert.notDeepEqual(allowed, denied);

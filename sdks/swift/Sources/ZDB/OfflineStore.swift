@@ -541,9 +541,10 @@ private struct PersistedSnapshot: Codable {
     var meta: OfflineSyncMetadata
     var quarantinedOutbox: [QuarantinedOutboxBatch]
     var pendingConflicts: [PendingConflict]
+    var recovery: [String: Set<String>]
 
     enum CodingKeys: String, CodingKey {
-        case records, outbox, meta, quarantinedOutbox, pendingConflicts
+        case records, outbox, meta, quarantinedOutbox, pendingConflicts, recovery
     }
 
     init(
@@ -551,13 +552,15 @@ private struct PersistedSnapshot: Codable {
         outbox: [PendingMutation],
         meta: OfflineSyncMetadata,
         quarantinedOutbox: [QuarantinedOutboxBatch] = [],
-        pendingConflicts: [PendingConflict] = []
+        pendingConflicts: [PendingConflict] = [],
+        recovery: [String: Set<String>] = [:]
     ) {
         self.records = records
         self.outbox = outbox
         self.meta = meta
         self.quarantinedOutbox = quarantinedOutbox
         self.pendingConflicts = pendingConflicts
+        self.recovery = recovery
     }
 
     init(from decoder: Decoder) throws {
@@ -567,6 +570,7 @@ private struct PersistedSnapshot: Codable {
         self.meta = try c.decode(OfflineSyncMetadata.self, forKey: .meta)
         self.quarantinedOutbox = try c.decodeIfPresent([QuarantinedOutboxBatch].self, forKey: .quarantinedOutbox) ?? []
         self.pendingConflicts = try c.decodeIfPresent([PendingConflict].self, forKey: .pendingConflicts) ?? []
+        self.recovery = try c.decodeIfPresent([String: Set<String>].self, forKey: .recovery) ?? [:]
     }
 }
 
@@ -593,6 +597,8 @@ public final class OfflineStore: @unchecked Sendable {
 
     private static let maxCompletedCoverageKeys = 256
     private var records: [String: RecordEnvelope] = [:]
+    // An empty set still names a partition whose journal must be read.
+    private var recovery: [String: Set<String>] = [:]
     private var completedCoverageKeys: [String: CoverageRecord] = [:]
     private var completedCoverageOrder: [String] = []
     private var outbox: [PendingMutation] = []
@@ -623,7 +629,8 @@ public final class OfflineStore: @unchecked Sendable {
                 self.meta = decoded.meta
                 self.quarantinedBatches = decoded.quarantinedOutbox
                 self.conflicts = decoded.pendingConflicts
-                self.hadPersistedDataOnInit = !decoded.records.isEmpty || !decoded.outbox.isEmpty || !decoded.pendingConflicts.isEmpty
+                self.recovery = decoded.recovery
+                self.hadPersistedDataOnInit = !decoded.records.isEmpty || !decoded.outbox.isEmpty || !decoded.pendingConflicts.isEmpty || !decoded.recovery.isEmpty
             }
         } else {
             self.stateFileURL = nil
@@ -663,7 +670,8 @@ public final class OfflineStore: @unchecked Sendable {
             outbox: outbox,
             meta: meta,
             quarantinedOutbox: quarantinedBatches,
-            pendingConflicts: conflicts
+            pendingConflicts: conflicts,
+            recovery: recovery
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -815,6 +823,7 @@ public final class OfflineStore: @unchecked Sendable {
             outbox.removeAll()
         }
         records.removeAll()
+        recovery.removeAll()
         clearCompletedCoverageLocked()
         conflicts.removeAll()
         meta.partitionRevisions.removeAll()
@@ -932,6 +941,35 @@ public final class OfflineStore: @unchecked Sendable {
         return meta
     }
 
+    internal func recoveryPartitions() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(recovery.keys)
+    }
+
+    // The new epoch and the exact paths to recover are one snapshot.
+    // No payload, checkpoint or query coverage crosses an epoch boundary.
+    private func startRecoveryLocked(_ extra: Set<String> = []) {
+        let ids = Set(meta.partitionRevisions.keys).union(meta.partitionCheckpoints.keys).union(extra)
+        for id in ids where !id.isEmpty && recovery[id] == nil { recovery[id] = [] }
+        for row in records.values where !row.deleted && !row.partitionId.isEmpty {
+            recovery[row.partitionId, default: []].insert(row.path)
+        }
+        records.removeAll()
+        clearCompletedCoverageLocked()
+        meta.partitionRevisions.removeAll()
+        meta.partitionCheckpoints.removeAll()
+    }
+
+    internal func resetForReconnect(epoch: UInt64, targets: Set<String>, expectedGeneration: UInt64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
+        startRecoveryLocked(targets)
+        meta.databaseEpoch = epoch
+        try persistLocked()
+    }
+
     /// Returns true if an epoch change was detected and the cache was reset.
     @discardableResult
     public func checkAndResetOnEpochChange(_ serverEpoch: UInt64, expectedGeneration: UInt64? = nil) throws -> Bool {
@@ -939,10 +977,7 @@ public final class OfflineStore: @unchecked Sendable {
         defer { lock.unlock() }
         try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && serverEpoch != 0 && meta.databaseEpoch != serverEpoch {
-            records.removeAll()
-            clearCompletedCoverageLocked()
-            meta.partitionRevisions.removeAll()
-            meta.partitionCheckpoints.removeAll()
+            startRecoveryLocked()
             meta.databaseEpoch = serverEpoch
             try persistLocked()
             return true
@@ -958,6 +993,7 @@ public final class OfflineStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try assertGenerationLocked(expectedGeneration)
+        recovery.removeAll()
         records.removeAll()
         clearCompletedCoverageLocked()
         meta.partitionRevisions.removeAll()
@@ -998,6 +1034,7 @@ public final class OfflineStore: @unchecked Sendable {
         let revision: UInt64?
         let checkpoint: PartitionJournalCheckpoint?
         let records: [String: RecordEnvelope]
+        let retryPaths: Set<String>?
     }
 
     internal func beginPartitionRefresh(_ id: String, expectedGeneration: UInt64) throws -> PartitionRefresh {
@@ -1007,7 +1044,8 @@ public final class OfflineStore: @unchecked Sendable {
         return PartitionRefresh(
             partitionId: id, epoch: meta.databaseEpoch, securityVersion: meta.securityVersion,
             revision: meta.partitionRevisions[id], checkpoint: meta.partitionCheckpoints[id],
-            records: records.filter { $0.value.partitionId == id }
+            records: records.filter { $0.value.partitionId == id },
+            retryPaths: recovery[id]
         )
     }
 
@@ -1026,7 +1064,7 @@ public final class OfflineStore: @unchecked Sendable {
         guard meta.databaseEpoch == seed.epoch, seed.epoch == 0 || epoch == seed.epoch,
               meta.securityVersion == seed.securityVersion,
               meta.partitionRevisions[id] == seed.revision,
-              meta.partitionCheckpoints[id] == seed.checkpoint,
+              meta.partitionCheckpoints[id] == seed.checkpoint, recovery[id] == seed.retryPaths,
               records.filter({ $0.value.partitionId == id }) == seed.records,
               replacements.allSatisfy({ row in
                   row.value.partitionId == id && row.key == row.value.path &&
@@ -1041,7 +1079,7 @@ public final class OfflineStore: @unchecked Sendable {
         meta.databaseEpoch = epoch
         // Earlier pulls have already applied this checkpoint. Never
         // lose a split revision's ordinal to a masked empty page.
-        let previous = seed.checkpoint ?? seed.revision.map { PartitionJournalCheckpoint(revision: $0) }
+        let previous = seed.checkpoint ?? (seed.retryPaths == nil ? seed.revision.map { PartitionJournalCheckpoint(revision: $0) } : nil)
         if seed.epoch == epoch, let previous, previous.revision >= revision {
             meta.partitionCheckpoints[id] = previous
             meta.partitionRevisions[id] = previous.revision
@@ -1050,9 +1088,11 @@ public final class OfflineStore: @unchecked Sendable {
             meta.partitionRevisions[id] = revision
         }
         for record in replacements.values { putEnvelopeLocked(record) }
+        recovery.removeValue(forKey: id)
         do {
             try persistLocked()
         } catch {
+            recovery[id] = seed.retryPaths
             records = previousRecords
             meta = previousMeta
             throw error
@@ -1096,7 +1136,8 @@ public final class OfflineStore: @unchecked Sendable {
         if let cp = meta.partitionCheckpoints[partitionId] {
             return cp
         }
-        return PartitionJournalCheckpoint(revision: meta.partitionRevisions[partitionId] ?? 0, ordinal: nil)
+        let revision = recovery[partitionId] == nil ? meta.partitionRevisions[partitionId] ?? 0 : 0
+        return PartitionJournalCheckpoint(revision: revision, ordinal: nil)
     }
 
     internal static func isCheckpointAhead(
@@ -1331,10 +1372,7 @@ public final class OfflineStore: @unchecked Sendable {
 
     private func updateEpochLocked(_ databaseEpoch: UInt64?) throws {
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
-            records.removeAll()
-            clearCompletedCoverageLocked()
-            meta.partitionRevisions.removeAll()
-            meta.partitionCheckpoints.removeAll()
+            startRecoveryLocked()
             meta.databaseEpoch = e
         } else if let e = databaseEpoch, e != 0 {
             meta.databaseEpoch = e
@@ -1373,10 +1411,7 @@ public final class OfflineStore: @unchecked Sendable {
         defer { lock.unlock() }
         try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && resp.databaseEpoch != 0 && meta.databaseEpoch != resp.databaseEpoch {
-            records.removeAll()
-            clearCompletedCoverageLocked()
-            meta.partitionRevisions.removeAll()
-            meta.partitionCheckpoints.removeAll()
+            startRecoveryLocked()
         }
         if resp.databaseEpoch != 0 {
             meta.databaseEpoch = resp.databaseEpoch
@@ -1396,7 +1431,14 @@ public final class OfflineStore: @unchecked Sendable {
         if resp.currentRevision > prev {
             meta.partitionRevisions[partitionId] = resp.currentRevision
         }
-        try persistLocked()
+        let previous = recovery[partitionId]
+        if !resp.hasMore && !resp.snapshotRequired { recovery.removeValue(forKey: partitionId) }
+        do {
+            try persistLocked()
+        } catch {
+            recovery[partitionId] = previous
+            throw error
+        }
     }
 
     public func applyChangeEvents(
@@ -1409,10 +1451,7 @@ public final class OfflineStore: @unchecked Sendable {
         defer { lock.unlock() }
         try assertGenerationLocked(expectedGeneration)
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
-            records.removeAll()
-            clearCompletedCoverageLocked()
-            meta.partitionRevisions.removeAll()
-            meta.partitionCheckpoints.removeAll()
+            startRecoveryLocked()
         }
         if let e = databaseEpoch, e != 0 {
             meta.databaseEpoch = e

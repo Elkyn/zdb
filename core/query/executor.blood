@@ -579,6 +579,16 @@ priv fn cursor_versions(pe: zdb_core.partition.partition_engine.PartitionEngine)
     CursorVersions { epoch: pe.database_epoch(), security: pe.cursor_security_version() }
 }
 
+// A direct caller may not hold a server read lease. Check the same
+// versions at publication, including plans that produce no page cursor.
+priv fn verify_versions(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    stamp: CursorVersions,
+) fails { QueryError } {
+    if pe.database_epoch() != stamp.epoch { fail QueryError.StaleCursorEpoch }
+    if pe.cursor_security_version() != stamp.security { fail QueryError.StaleCursorSecurity }
+}
+
 priv fn validate_page_cursor(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     stamp: CursorVersions,
@@ -2369,8 +2379,7 @@ pub fn Executor.execute(
     if ast.collection_group is .Some(_) {
         let stamp = cursor_versions(pe)
         let result = try { execute_cg_on_pe(pe, stamp, ast, auth, budget)? }
-        if pe.database_epoch() != stamp.epoch { fail QueryError.StaleCursorEpoch }
-        if pe.cursor_security_version() != stamp.security { fail QueryError.StaleCursorSecurity }
+        verify_versions(pe, stamp)?
         return match move result {
             .Ok(page) => move page,
             .Err(e) => fail e,
@@ -2410,7 +2419,7 @@ pub fn Executor.execute(
             }
         }
     }
-    match plan_res {
+    let outcome = match plan_res {
         .Err(.BudgetExceeded) => fail QueryError.QueryTooExpensive,
         .Err(.UnsupportedQuery) => fail QueryError.UnsupportedQuery,
         .Err(_) => fail QueryError.InvalidQueryAst,
@@ -2438,6 +2447,8 @@ pub fn Executor.execute(
             }
         },
     }
+    verify_versions(pe, stamp)?
+    move outcome
 }
 
 priv fn unindexed_rejection(plan: zdb_core.query.planner.PhysicalPlan) -> QueryOutcome {
@@ -2459,12 +2470,15 @@ pub fn Executor.execute_plan(
     target_hash: Option<u64> = .None,
 ) -> QueryResult needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
     let stamp = cursor_versions(pe)
-    if pinned is .Some(snap) {
-        return execute_plan_at_snapshot(pe, stamp, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
+    let page = if pinned is .Some(snap) {
+        execute_plan_at_snapshot(pe, stamp, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
+    } else {
+        let snap = pe.lsm.open_snapshot()
+        defer pe.lsm.release_snapshot(snap)
+        execute_plan_at_snapshot(pe, stamp, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
     }
-    let snap = pe.lsm.open_snapshot()
-    defer pe.lsm.release_snapshot(snap)
-    execute_plan_at_snapshot(pe, stamp, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
+    verify_versions(pe, stamp)?
+    move page
 }
 
 // Filtering and authorization can discard an entire first page of hits.
@@ -3667,9 +3681,12 @@ pub fn Executor.execute_plan_aggregate_partials(
     auth: Option<zdb_core.security.jwt.AuthContext>,
     remaining: Option<zdb_core.query.budgets.FanoutBudget> = .None,
 ) -> AggPartialResult needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
+    let stamp = cursor_versions(pe)
     let snap = pe.lsm.open_snapshot()
     defer pe.lsm.release_snapshot(snap)
-    execute_plan_aggregate_partials_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq))?
+    let partials = execute_plan_aggregate_partials_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq))?
+    verify_versions(pe, stamp)?
+    move partials
 }
 
 priv fn execute_plan_aggregate_partials_at_snapshot(

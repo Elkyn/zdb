@@ -2044,3 +2044,202 @@ test("A path denial and a later write keep the same order after reopening the ca
   assert.equal(final.getRecord(row.path)?.deleted, true);
   assert.deepEqual(final.getRecord(row.path)?.payload, {});
 });
+
+test("Reset discards drifting pages, then reopens both scopes and pulls from their minimum revision", async () => {
+  for (const reason of ["cursor", "force", "epoch"]) {
+    const storage = new MemoryStorage();
+    const pulls: bigint[] = [];
+    const reads: string[] = [];
+    const row = (path: string, revision: bigint): RecordEnvelope => ({
+      partitionId: "acme", path, generation: 1n, revision, payload: { value: Number(revision) }, deleted: false,
+    });
+    const response = (rev: bigint, items: RecordEnvelope[]): QueryResponse => ({
+      databaseEpoch: 2n, snapshotRevision: rev, items, count: BigInt(items.length),
+      nextPageCursor: null, includedRefs: [],
+    });
+    let drift = true;
+    const transport: OfflineTransport = {
+      defaultClientId: "rebuild",
+      nextMutationId: () => "unused",
+      async executeExplain() { throw new Error("unused"); },
+      async executeMutate() { throw new Error("unused"); },
+      async executeTx() { throw new Error("unused"); },
+      async executeQuery(req) {
+        reads.push(req.path);
+        if (req.path === "/acme/comments") {
+          assert.equal(req.shallow, true);
+          return response(13n, [row("/acme/comments/c", 13n)]);
+        }
+        assert.equal(req.path, "/acme/posts");
+        if (req.pageCursor) {
+          assert.equal(req.pageCursor.snapshotRevision, 10n);
+          const revision = drift ? 12n : 10n;
+          return response(revision, [row("/acme/posts/b", revision)]);
+        }
+        return {
+          ...response(10n, [row("/acme/posts/a", 9n)]),
+          nextPageCursor: {
+            snapshotRevision: 10n, lastPath: "/acme/posts/a", lastSortTuple: [],
+            databaseEpoch: 2n, securityVersion: 1n, queryHash: 44n,
+          },
+        };
+      },
+      async pullChanges(id, revision) {
+        assert.equal(id, "acme");
+        pulls.push(BigInt(revision));
+        if (pulls.length === 1 && reason !== "epoch") {
+          throw new ZdbError(reason === "cursor" ? ErrorCode.CURSOR_EXPIRED : ErrorCode.FORCE_RESYNC, reason);
+        }
+        const replay = BigInt(revision) === 10n;
+        return {
+          databaseEpoch: 2n, currentRevision: 13n, gcFloorRevision: 8n, securityVersion: 1n,
+          events: replay ? [{
+            partitionId: id, revision: 11n, ordinal: 0, txId: 11n, mutationId: "update-11",
+            recordPath: "/acme/posts/a", op: ChangeOp.UPDATE, changedFields: ["value"],
+            beforeIndexedFields: ABSENT, afterOrDelta: { value: 11 },
+          }] : [],
+          hasMore: false, lastOrdinal: 0xffffffff,
+        };
+      },
+    };
+    const open = () => new OfflineZdbClient({ clientId: "rebuild", storage, transport, online: true });
+    let client = open();
+    await client.init();
+    const cache = client.getCache();
+    await cache.updatePartitionCursor("acme", 4n, 1n, 1n);
+    await cache.markQueryCoverageComplete({ path: "/acme/posts" }, 4n, 1n, [], "acme");
+    await cache.markQueryCoverageComplete({ path: "/acme/comments", shallow: true }, 4n, 1n, [], "acme");
+    const failed = await client.reconnect();
+    assert.equal(failed.incomplete, true);
+    assert.deepEqual(failed.failedPaths, ["/acme/posts"]);
+    assert.deepEqual(failed.pulledPartitions, []);
+    assert.deepEqual(pulls, [4n]);
+    assert.equal(cache.getRecord("/acme/posts/a"), undefined);
+    assert.equal(cache.getPartitionCheckpoint("acme").revision, 0n);
+    assert.equal(cache.listCoveredQueries().length, 0);
+    await client.close();
+
+    drift = false;
+    reads.length = 0;
+    client = open();
+    await client.init();
+    const completed = await client.reconnect();
+    assert.equal(completed.incomplete, false);
+    assert.deepEqual(pulls, [4n, 10n]);
+    assert.deepEqual(reads, ["/acme/posts", "/acme/posts", "/acme/comments"]);
+    assert.deepEqual(client.getCache().getRecord("/acme/posts/a")?.payload, { value: 11 });
+    assert.equal(client.getCache().getRecord("/acme/comments/c")?.revision, 13n);
+    assert.equal(client.getCache().listCoveredQueries().length, 2);
+    await client.close();
+  }
+});
+
+test("Masked refresh skips deleted exact coverage and validates a scope before reporting success", async () => {
+  for (const mode of ["tombstone", "auto", "custom"]) {
+    const reads: string[] = [];
+    const transport: OfflineTransport = {
+      defaultClientId: "scopes", nextMutationId: () => "unused",
+      async executeExplain() { throw new Error("unused"); },
+      async executeMutate() { throw new Error("unused"); },
+      async executeTx() { throw new Error("unused"); },
+      async executeQuery(req) {
+        reads.push(req.path);
+        const item = {
+          partitionId: "notes", path: "/notes/live", revision: 11n, generation: 1n, deleted: false, payload: {},
+        };
+        return {
+          databaseEpoch: 1n, snapshotRevision: 16n, count: 1n,
+          items: [item], nextPageCursor: null, includedRefs: [],
+        };
+      },
+      async pullChanges() {
+        return {
+          databaseEpoch: 1n, currentRevision: 4n, gcFloorRevision: 0n, securityVersion: 1n,
+          events: [], hasMore: false, snapshotRequired: true, lastOrdinal: 0xffffffff,
+        };
+      },
+    };
+    const client = new OfflineZdbClient({
+      clientId: "scopes", storage: new MemoryStorage(), transport, online: true,
+      boundaries: mode === "custom" ? [{ pattern: "/orgs/$id/tasks/$task", partitionSource: "id" }] : [],
+    });
+    await client.init();
+    const cache = client.getCache();
+    if (mode === "tombstone") {
+      for (const key of ["gone", "live"]) {
+        const path = "/notes/" + key;
+        await cache.putRecord({
+          partitionId: "notes", path, revision: 4n, generation: 1n, deleted: key === "gone", payload: {},
+        });
+        await cache.markQueryCoverageComplete({ path, exactGet: true }, 4n, 1n, [path], "notes");
+      }
+    }
+    await cache.updatePartitionCursor("notes", 4n, 1n, 1n, undefined, 9);
+    const report = await client.reconnect();
+    assert.equal(report.incomplete, mode === "custom");
+    assert.deepEqual(report.pulledPartitions, mode === "custom" ? [] : ["notes"]);
+    assert.deepEqual(reads, mode === "custom" ? [] : [mode === "tombstone" ? "/notes/live" : "/notes"]);
+    assert.deepEqual(cache.getPartitionCheckpoint("notes"), mode === "custom"
+      ? { revision: 4n, ordinal: 9 } : { revision: 16n, ordinal: null });
+    if (mode === "tombstone") assert.equal(cache.getRecord("/notes/gone")?.deleted, true);
+    await client.close();
+  }
+});
+
+test("An interrupted epoch reset resumes from the saved plan before another read or delta", async () => {
+  for (const cut of ["before", "records", "queryCoverage"]) {
+    const storage = new MemoryStorage();
+    const row = (id: string, revision: bigint): RecordEnvelope => ({
+      partitionId: "messages", path: "/messages/" + id, revision, generation: 1n, deleted: false,
+      payload: { value: Number(revision) },
+    });
+    const transport: OfflineTransport = {
+      defaultClientId: "reopen", nextMutationId: () => "unused",
+      async executeExplain() { throw new Error("unused"); },
+      async executeMutate() { throw new Error("unused"); },
+      async executeTx() { throw new Error("unused"); },
+      async executeQuery(req) {
+        assert.equal(req.path, "/messages");
+        assert.equal(req.limit, 2);
+        return {
+          databaseEpoch: 2n, snapshotRevision: 5n, items: [row("a", 5n)], count: 1n,
+          includedRefs: [], nextPageCursor: null,
+        };
+      },
+      async pullChanges(id, rev) {
+        assert.equal(id, "messages");
+        if (BigInt(rev) === 4n) throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "expired");
+        return {
+          databaseEpoch: 2n, currentRevision: 5n, gcFloorRevision: 0n, securityVersion: 1n,
+          events: [], hasMore: false, lastOrdinal: 0xffffffff,
+        };
+      },
+    };
+    const open = () => new OfflineZdbClient({ clientId: "reopen", transport, storage, online: true });
+    const first = open();
+    await first.init();
+    await first.getCache().putRecord(row("a", 4n));
+    await first.getCache().updatePartitionCursor("messages", 4n, 1n, 1n);
+    await first.getCache().markQueryCoverageComplete(
+      { path: "/messages", limit: 2 }, 4n, 1n, ["/messages/a"], "messages");
+    const clear = storage.clearNamespace.bind(storage);
+    storage.clearNamespace = async (key) => {
+      if (cut === "before") throw new Error("cut power");
+      await clear(key);
+      if (cut === key) throw new Error("cut power");
+    };
+    await assert.rejects(first.reconnect(), /cut power/);
+    storage.clearNamespace = clear;
+    await first.close();
+    const retry = open();
+    await retry.init();
+    assert.equal(retry.getCache().getRecord("/messages/a"), undefined);
+    assert.deepEqual(retry.getPendingResyncPaths(), ["/messages/a"]);
+    const [a, b] = await Promise.all([retry.reconnect(), retry.reconnect()]);
+    assert.equal(a.incomplete || b.incomplete, false);
+    assert.equal(retry.getCache().getRecord("/messages/a")?.revision, 5n);
+    assert.deepEqual(retry.getPendingResyncPaths(), []);
+    assert.equal(await storage.get("meta", "pending_resync_paths_v1"), null);
+    await retry.close();
+  }
+});

@@ -480,6 +480,8 @@ class OfflineStore(
     private val lock = Any()
     private val stateFile: File?
     private val records = LinkedHashMap<String, RecordEnvelope>()
+    // An empty set still names a partition whose journal must be read.
+    private val recovery = linkedMapOf<String, MutableSet<String>>()
     private val completedCoverageKeys = LinkedHashMap<String, CoverageRecord>()
     private val outbox = ArrayList<PendingMutation>()
     private val quarantinedBatches = ArrayList<QuarantinedOutboxBatch>()
@@ -497,7 +499,7 @@ class OfflineStore(
             stateFile = f
             if (f.exists() && f.length() > 0) {
                 loadLocked(f)
-                hadPersistedDataOnInit = records.isNotEmpty() || outbox.isNotEmpty() || conflicts.isNotEmpty()
+                hadPersistedDataOnInit = records.isNotEmpty() || outbox.isNotEmpty() || conflicts.isNotEmpty() || recovery.isNotEmpty()
             }
         } else {
             stateFile = null
@@ -652,6 +654,7 @@ class OfflineStore(
             outbox.clear()
         }
         records.clear()
+        recovery.clear()
         completedCoverageKeys.clear()
         conflicts.clear()
         meta.partitionRevisions.clear()
@@ -799,7 +802,7 @@ class OfflineStore(
         val tmp = File(f.parentFile, f.name + ".tmp")
         DataOutputStream(tmp.outputStream().buffered()).use { dos ->
             dos.writeInt(0x5A444F46) // "ZDOF"
-            dos.writeInt(3) // version 3 (adds durable (revision, ordinal) checkpoints + pending conflicts)
+            dos.writeInt(4) // Includes interrupted epoch recovery in the atomic snapshot.
             dos.writeLong(meta.databaseEpoch)
             dos.writeLong(meta.securityVersion)
             dos.writeInt(meta.partitionRevisions.size)
@@ -850,6 +853,12 @@ class OfflineStore(
                 writeUtf8(dos, c.message)
                 dos.writeLong(c.failedAtMs)
             }
+            dos.writeInt(recovery.size)
+            for ((id, paths) in recovery) {
+                writeUtf8(dos, id)
+                dos.writeInt(paths.size)
+                for (path in paths) writeUtf8(dos, path)
+            }
         }
         Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
     }
@@ -859,7 +868,7 @@ class OfflineStore(
             val magic = dis.readInt()
             if (magic != 0x5A444F46) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid OfflineStore magic")
             val ver = dis.readInt()
-            if (ver != 1 && ver != 2 && ver != 3) {
+            if (ver !in 1..4) {
                 throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unsupported OfflineStore version $ver")
             }
             meta.databaseEpoch = dis.readLong()
@@ -950,6 +959,22 @@ class OfflineStore(
                     conflicts.add(PendingConflict(mut, status, msg, failedAt))
                 }
             }
+            if (ver >= 4) {
+                var remaining = WireConstants.MAX_DECODE_NODES
+                val count = dis.readInt()
+                if (count !in 0..remaining) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid recovery partition count")
+                repeat(count) {
+                    val id = readUtf8(dis)
+                    val size = dis.readInt()
+                    if (id.isEmpty() || id in recovery || size !in 0..remaining) {
+                        throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid recovery partition")
+                    }
+                    remaining -= size
+                    val paths = linkedSetOf<String>()
+                    repeat(size) { paths.add(readUtf8(dis)) }
+                    recovery[id] = paths
+                }
+            }
         }
     }
 
@@ -963,13 +988,37 @@ class OfflineStore(
         )
     }
 
+    internal fun recoveryPartitions(): Set<String> = synchronized(lock) { recovery.keys.toSet() }
+
+    // Paths, journal targets and the replacement epoch share one atomic
+    // write. Never copy payloads, checkpoints or coverage across epochs.
+    private fun startRecoveryLocked(extra: Collection<String> = emptyList()) {
+        for (id in meta.partitionRevisions.keys + meta.partitionCheckpoints.keys + extra) {
+            if (id.isNotEmpty()) recovery.getOrPut(id) { linkedSetOf() }
+        }
+        for (row in records.values) {
+            if (!row.deleted && row.partitionId.isNotEmpty()) {
+                recovery.getOrPut(row.partitionId) { linkedSetOf() }.add(row.path)
+            }
+        }
+        records.clear()
+        completedCoverageKeys.clear()
+        meta.partitionRevisions.clear()
+        meta.partitionCheckpoints.clear()
+    }
+
+    internal fun resetForReconnect(epoch: Long, targets: Collection<String>, expectedGeneration: Long) =
+        synchronized(lock) {
+            assertGenerationLocked(expectedGeneration)
+            startRecoveryLocked(targets)
+            meta.databaseEpoch = epoch
+            saveLocked()
+        }
+
     fun checkAndResetOnEpochChange(serverEpoch: Long, expectedGeneration: Long? = null): Boolean = synchronized(lock) {
         assertGenerationLocked(expectedGeneration)
         if (meta.databaseEpoch != 0L && serverEpoch != 0L && meta.databaseEpoch != serverEpoch) {
-            records.clear()
-            completedCoverageKeys.clear()
-            meta.partitionRevisions.clear()
-            meta.partitionCheckpoints.clear()
+            startRecoveryLocked()
             meta.databaseEpoch = serverEpoch
             saveLocked()
             return true
@@ -983,6 +1032,7 @@ class OfflineStore(
 
     fun resetCache(newEpoch: Long? = null, expectedGeneration: Long? = null) = synchronized(lock) {
         assertGenerationLocked(expectedGeneration)
+        recovery.clear()
         records.clear()
         completedCoverageKeys.clear()
         meta.partitionRevisions.clear()
@@ -1010,14 +1060,15 @@ class OfflineStore(
         val securityVersion: Long,
         val revision: Long?,
         val checkpoint: PartitionJournalCheckpoint?,
-        val records: Map<String, RecordEnvelope>
+        val records: Map<String, RecordEnvelope>,
+        val retryPaths: Set<String>?
     )
 
     internal fun beginPartitionRefresh(id: String, expectedGeneration: Long): PartitionRefresh = synchronized(lock) {
         assertGenerationLocked(expectedGeneration)
         PartitionRefresh(
             id, meta.databaseEpoch, meta.securityVersion, meta.partitionRevisions[id],
-            meta.partitionCheckpoints[id], records.filterValues { it.partitionId == id }
+            meta.partitionCheckpoints[id], records.filterValues { it.partitionId == id }, recovery[id]?.toSet()
         )
     }
 
@@ -1034,7 +1085,7 @@ class OfflineStore(
         if (meta.databaseEpoch != seed.epoch || (seed.epoch != 0L && seed.epoch != epoch) ||
             meta.securityVersion != seed.securityVersion ||
             meta.partitionRevisions[id] != seed.revision || meta.partitionCheckpoints[id] != seed.checkpoint ||
-            records.filterValues { it.partitionId == id } != seed.records ||
+            recovery[id] != seed.retryPaths || records.filterValues { it.partitionId == id } != seed.records ||
             replacements.any { (path, row) ->
                 row.partitionId != id || path != row.path || (path in records && path !in seed.records)
             }
@@ -1046,15 +1097,17 @@ class OfflineStore(
             // Earlier pulls have already applied this checkpoint. Never
             // lose a split revision's ordinal to a masked empty page.
             val previous = if (seed.epoch == epoch) {
-                seed.checkpoint ?: seed.revision?.let { PartitionJournalCheckpoint(it) }
+                seed.checkpoint ?: seed.revision?.takeIf { seed.retryPaths == null }?.let { PartitionJournalCheckpoint(it) }
             } else null
             meta.partitionCheckpoints[id] = if (previous != null && previous.revision >= revision) {
                 previous
             } else PartitionJournalCheckpoint(revision)
             meta.partitionRevisions[id] = maxOf(revision, meta.partitionCheckpoints.getValue(id).revision)
             for (row in replacements.values) putEnvelopeLocked(row)
+            recovery.remove(id)
             saveLocked()
         } catch (e: Exception) {
+            seed.retryPaths?.let { recovery[id] = it.toMutableSet() }
             for (path in replacements.keys) records.remove(path)
             records.putAll(seed.records)
             meta.databaseEpoch = seed.epoch
@@ -1090,7 +1143,7 @@ class OfflineStore(
         if (cp != null) {
             PartitionJournalCheckpoint(cp.revision, cp.normalizedOrdinal)
         } else {
-            PartitionJournalCheckpoint(meta.partitionRevisions[partitionId] ?: 0L, null)
+            PartitionJournalCheckpoint(if (partitionId in recovery) 0L else meta.partitionRevisions[partitionId] ?: 0L, null)
         }
     }
 
@@ -1257,10 +1310,7 @@ class OfflineStore(
 
     private fun updateEpochLocked(databaseEpoch: Long?) {
         if (databaseEpoch != null && meta.databaseEpoch != 0L && databaseEpoch != 0L && databaseEpoch != meta.databaseEpoch) {
-            records.clear()
-            completedCoverageKeys.clear()
-            meta.partitionRevisions.clear()
-            meta.partitionCheckpoints.clear()
+            startRecoveryLocked()
             meta.databaseEpoch = databaseEpoch
         } else if (databaseEpoch != null && databaseEpoch != 0L) {
             meta.databaseEpoch = databaseEpoch
@@ -1291,10 +1341,7 @@ class OfflineStore(
     fun applySyncPull(resp: SyncPullResp, partitionId: String, expectedGeneration: Long? = null) = synchronized(lock) {
         assertGenerationLocked(expectedGeneration)
         if (meta.databaseEpoch != 0L && resp.databaseEpoch != 0L && meta.databaseEpoch != resp.databaseEpoch) {
-            records.clear()
-            completedCoverageKeys.clear()
-            meta.partitionRevisions.clear()
-            meta.partitionCheckpoints.clear()
+            startRecoveryLocked()
         }
         if (resp.databaseEpoch != 0L) meta.databaseEpoch = resp.databaseEpoch
         if (resp.securityVersion != 0L) meta.securityVersion = resp.securityVersion
@@ -1308,7 +1355,13 @@ class OfflineStore(
         }
         val prev = meta.partitionRevisions[partitionId] ?: 0L
         if (resp.currentRevision > prev) meta.partitionRevisions[partitionId] = resp.currentRevision
-        saveLocked()
+        val finished = if (!resp.hasMore && !resp.snapshotRequired) recovery.remove(partitionId) else null
+        try {
+            saveLocked()
+        } catch (e: Exception) {
+            if (finished != null) recovery[partitionId] = finished
+            throw e
+        }
     }
 
     fun applyChangeEvents(

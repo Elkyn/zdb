@@ -55,7 +55,7 @@ export interface NativeNapiAddon {
   dropIndexPage(handle: unknown, indexId: number): boolean;
   registerIndex(handle: unknown, defJsonOrBuffer: string | Buffer): number;
   registerPolicy(handle: unknown, pattern: string, rulesJson: string): number;
-  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number, expectedEpoch?: bigint): Buffer;
+  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number, expectedEpoch?: number | bigint): Buffer;
   statsJson(handle: unknown): string;
   valueCompare(aBuf: Buffer, bBuf: Buffer): number;
   bucketFnv1a(id: string | Buffer, n: number): number;

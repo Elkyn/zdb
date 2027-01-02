@@ -209,11 +209,18 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         zdb_abi_version()
     }
 
+    private static func validateCString(_ text: String, limit: Int = 65_536) throws {
+        guard !text.isEmpty, text.utf8.count <= limit, !text.utf8.contains(0) else {
+            throw ZdbError(code: .invalidArgument, message: "Empty, oversized or NUL-containing native string")
+        }
+    }
+
     public static func open(
         dataDir: String,
         options: EmbeddedOpenOptions = EmbeddedOpenOptions(),
         clientId: String = "swift-local"
     ) throws -> ZdbEmbeddedEngine {
+        try validateCString(dataDir)
         let cfgJson = try options.toJsonString()
         var outHandle: OpaquePointer?
         let status: ZdbStatus = dataDir.withCString { dirPtr in
@@ -358,6 +365,7 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
     }
 
     public func getDirect(_ path: String, authContext: String? = nil) throws -> ZdbValue {
+        try Self.validateCString(path)
         let (h, _, auth) = try beginCall(authContext)
         defer { endCall() }
         var outBuf = ZdbBuffer()
@@ -378,9 +386,8 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
     }
 
     public func registerIndex(_ def: IndexDef) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
+        let (h, _, _) = try beginCall(nil)
+        defer { endCall() }
 
         let fieldsJson: [[String: Any]] = def.fields.map {
             ["name": $0.name, "direction": $0.direction == .desc ? "desc" : "asc"]
@@ -418,9 +425,9 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
     }
 
     public func registerPolicy(pattern: String, policy: PolicyDef) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
+        try Self.validateCString(pattern)
+        let (h, _, _) = try beginCall(nil)
+        defer { endCall() }
 
         var payload: [String: Any] = [:]
         if let v = policy.canGet { payload["can_get"] = v }
@@ -522,6 +529,7 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64? = nil,
         afterOrdinal: UInt32? = nil, authContext: String? = nil
     ) throws -> SyncPullResp {
+        try Self.validateCString(partitionId, limit: 256)
         let (h, _, auth) = try beginCall(authContext)
         defer { endCall() }
         var outBuf = ZdbBuffer()
@@ -542,9 +550,8 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
     }
 
     public func statsJson() throws -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        let h = try requireHandleLocked()
+        let (h, _, _) = try beginCall(nil)
+        defer { endCall() }
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
 
@@ -1607,6 +1614,14 @@ public final class ZdbClient: @unchecked Sendable {
             targetPartitions.insert(p)
         }
 
+        targetPartitions.formUnion(store.recoveryPartitions())
+        for watcher in getWatcherSnapshotList() {
+            if let request = watcher.query {
+                if let id = store.boundaries.resolveCollectionPartition(request.path) { targetPartitions.insert(id) }
+            } else if let boundary = store.boundaries.resolve(watcher.path) {
+                targetPartitions.insert(boundary.partitionId)
+            }
+        }
         let sortedPartitions = targetPartitions.sorted()
         var partitionIdx = 0
         var epochRestartCount = 0
@@ -1635,8 +1650,8 @@ public final class ZdbClient: @unchecked Sendable {
                     // obsolete-cursor response, clear local cache & checkpoints, update databaseEpoch,
                     // and restart syncPull cleanly from (0, nil) under the new epoch.
                     if localEpoch > 0 && pull.databaseEpoch != 0 && pull.databaseEpoch != localEpoch {
-                        try store.resetCache(
-                            newEpoch: pull.databaseEpoch,
+                        try store.resetForReconnect(
+                            epoch: pull.databaseEpoch, targets: targetPartitions,
                             expectedGeneration: session.authGeneration
                         )
                         epochReset = true
@@ -1680,7 +1695,7 @@ public final class ZdbClient: @unchecked Sendable {
                 }
             } catch let err as ZdbError where err.code == .forceResync {
                 try store.assertSessionCurrent(session, operation: "reconnecting")
-                try store.resetCache(newEpoch: 0, expectedGeneration: session.authGeneration)
+                try store.resetForReconnect(epoch: 0, targets: targetPartitions, expectedGeneration: session.authGeneration)
                 epochReset = true
                 pulledEvents = 0
                 if epochRestartCount < maxEpochRestarts {
@@ -1727,7 +1742,8 @@ public final class ZdbClient: @unchecked Sendable {
 
     private func refreshRequests(for seed: OfflineStore.PartitionRefresh) -> [QueryRequest] {
         let id = seed.partitionId
-        var paths = Set(seed.records.keys)
+        var paths = Set(seed.records.values.filter { !$0.deleted }.map { $0.path })
+        paths.formUnion(seed.retryPaths ?? [])
         var queries: [QueryRequest] = []
         for watcher in getWatcherSnapshotList() {
             if let request = watcher.query {

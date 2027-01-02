@@ -152,6 +152,27 @@ static jstring stub_NewStringUTF(JNIEnv* env, const char* bytes) {
     return s;
 }
 
+/* The stub's string literals are ASCII. JVM tests exercise UTF-16. */
+static jsize stub_GetStringLength(JNIEnv* env, jstring string) {
+    (void)env;
+    return (jsize)strlen(string->str);
+}
+
+static const jchar* stub_GetStringChars(JNIEnv* env, jstring string, jboolean* isCopy) {
+    size_t length = (size_t)stub_GetStringLength(env, string);
+    jchar* chars = calloc(length + 1, sizeof(*chars));
+    assert(chars != NULL);
+    if (isCopy) *isCopy = JNI_TRUE;
+    for (size_t i = 0; i < length; ++i) chars[i] = (uint8_t)string->str[i];
+    return chars;
+}
+
+static void stub_ReleaseStringChars(JNIEnv* env, jstring string, const jchar* chars) {
+    (void)env;
+    (void)string;
+    free((void*)chars);
+}
+
 static const char* stub_GetStringUTFChars(JNIEnv* env, jstring string, jboolean* isCopy) {
     (void)env;
     if (isCopy != NULL) *isCopy = JNI_FALSE;
@@ -214,6 +235,9 @@ static const struct JNINativeInterface_ g_jni_iface = {
     .ExceptionClear = stub_ExceptionClear,
     .DeleteLocalRef = stub_DeleteLocalRef,
     .NewStringUTF = stub_NewStringUTF,
+    .GetStringLength = stub_GetStringLength,
+    .GetStringChars = stub_GetStringChars,
+    .ReleaseStringChars = stub_ReleaseStringChars,
     .GetStringUTFChars = stub_GetStringUTFChars,
     .ReleaseStringUTFChars = stub_ReleaseStringUTFChars,
     .GetArrayLength = stub_GetArrayLength,
@@ -377,6 +401,7 @@ int main(void) {
 
     /* 2. nativeBucketFnv1a */
     jbyteArray foobar = make_jbytes(env, (const uint8_t*)"foobar", 6);
+    assert(Java_dev_zdb_ZdbNative_nativeBucketFnv1a(env, NULL, foobar, -1) == 0);
     jint bkt = Java_dev_zdb_ZdbNative_nativeBucketFnv1a(env, NULL, foobar, 16);
     ASSERT_NO_EXC(env);
     assert(bkt == (jint)zdb_bucket_fnv1a("foobar", 6, 16));

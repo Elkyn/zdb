@@ -105,7 +105,9 @@ With a storage directory, the SDK persists cached records, pending writes and ch
 
 Call `reconnect` after restoring connectivity. The client flushes queued writes and resumes each partition from its last saved revision and ordinal. Check `report.incomplete` before treating the local view as current. Call `reconnect` again after a transient failure or when the page limit leaves work pending.
 
-An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client loads the watched query pages first. It then reads each cached or watched path missing from those full records. Projections and counts cannot satisfy a document read. A refresh with **P** query pages and **N** uncovered paths uses **P + N** sequential reads.
+An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client loads the watched query pages first. It then reads each live cached path or watched path missing from those full records. Projections and counts cannot satisfy a document read. A refresh with **P** query pages and **N** uncovered paths uses **P + N** sequential reads.
+
+On a database restore the SDK saves the new epoch, the affected partition IDs and the live paths it must recover in a single file replacement. Old payloads and cursors are discarded. If a pull fails, reopen the same store and call `reconnect()`. No partition list is needed. The SDK removes each recovery entry when it saves a complete journal replay or a complete snapshot.
 
 Records and the checkpoint are saved together. In the same database epoch, the checkpoint advances only if the earliest completed snapshot is newer. A masked empty page has revision zero and leaves the old revision and ordinal intact. A failed fetch keeps the previous view for retry. An explicit permission denial clears the partition and returns an error.
 

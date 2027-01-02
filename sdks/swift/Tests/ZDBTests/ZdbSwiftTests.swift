@@ -49,6 +49,7 @@ struct ZdbSwiftTests {
                 }
             }
             group.addTask { _ = try engine.authenticateSync(bob) }
+            group.addTask { _ = try engine.statsJson() }
             try await group.waitForAll()
         }
         #expect(try engine.executeQuerySync(list).items.isEmpty)
@@ -65,6 +66,26 @@ struct ZdbSwiftTests {
         #expect(try engine.pullChangesSync(partitionId: "notes", afterRevision: 0, authContext: bob).snapshotRequired)
         engine.close()
         #expect(throws: ZdbError.self) { try engine.executeQuerySync(list) }
+    }
+
+    @Test("Embedded string arguments reject truncation and enforce the UTF-8 partition limit")
+    func testNativeStringLimits() throws {
+        let dir = try makeTempDir("unicode_📝")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(throws: ZdbError.self) { try ZdbEmbeddedEngine.open(dataDir: dir.path + "\0other") }
+        let engine = try ZdbEmbeddedEngine.open(dataDir: dir.path)
+        defer { engine.close() }
+        #expect(throws: ZdbError.self) { try engine.getDirect("/notes/a\0other") }
+        #expect(throws: ZdbError.self) {
+            try engine.registerPolicy(pattern: "/notes/$id\0other", policy: PolicyDef(canGet: "true"))
+        }
+        let full = String(repeating: "📝", count: 64)
+        _ = try engine.pullChangesSync(partitionId: full, afterRevision: 0)
+        for invalid in [full + "a", "notes\0other", ""] {
+            #expect(throws: ZdbError.self) { try engine.pullChangesSync(partitionId: invalid, afterRevision: 0) }
+        }
+        engine.close()
+        #expect(throws: ZdbError.self) { try engine.statsJson() }
     }
 
     @Test("Canonical ZdbValue.compare parity against C-ABI zdb_value_compare")
@@ -1529,6 +1550,51 @@ struct ZdbSwiftTests {
                          securityVersion: 1, events: [], lastOrdinal: ordinal, snapshotRequired: id == "notes")
         }
         return transport
+    }
+
+    @Test("Interrupted epoch recovery retains exact paths and watched partitions after reopening")
+    func testInterruptedEpochRecovery() async throws {
+        for forced in [false, true] {
+            let dir = try makeTempDir("interrupted_epoch")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = try OfflineStore(storageDir: dir)
+            try store.putRecords([Self.note("a", 6), Self.note("b", 7)], databaseEpoch: 1)
+            let transport = maskedTransport()
+            let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+            let stop = try await client.at("/watch").orderBy("rank", .asc).watch { _ in }
+            transport.handler = { id, rev, _, ordinal in
+                #expect(ordinal == nil)
+                if rev == 7 {
+                    if forced { throw ZdbError(code: .forceResync, message: "reset") }
+                    return SyncPullResp(databaseEpoch: 2, currentRevision: 9, gcFloorRevision: 0, securityVersion: 1, events: [])
+                }
+                #expect(rev == 0)
+                if id == "notes" { throw ZdbError(code: .cursorExpired, message: "expired") }
+                return SyncPullResp(databaseEpoch: 2, currentRevision: 0, gcFloorRevision: 0, securityVersion: 1, events: [])
+            }
+            transport.queryHandler = { _ in throw URLError(.networkConnectionLost) }
+            let first = try await client.reconnect()
+            #expect(first.epochReset && first.incomplete)
+            #expect(transport.pullCalls.contains { $0.partitionId == "watch" })
+            stop()
+            let reopened = try OfflineStore(storageDir: dir)
+            #expect(reopened.cachedRecord(at: "/notes/a") == nil)
+            #expect(reopened.recoveryPartitions() == Set(["notes"]))
+            transport.queryPaths = []
+            transport.queryHandler = { req in
+                #expect(req.exactGet)
+                let row = req.path == "/notes/a" ? Self.note("a", 10) : Self.note("b", 12)
+                return QueryResponse(snapshotRevision: row.revision, databaseEpoch: 2, count: 1, items: [row])
+            }
+            let retry = try ZdbClient(transport: transport, store: reopened, isOnline: false)
+            let result = try await retry.reconnect()
+            #expect(!result.incomplete)
+            #expect(transport.queryPaths == ["/notes/a", "/notes/b"])
+            let done = try OfflineStore(storageDir: dir)
+            #expect(done.recoveryPartitions().isEmpty)
+            #expect(done.partitionCheckpoint(for: "notes").revision == 10)
+            #expect(done.cachedRecord(at: "/notes/b")?.revision == 12)
+        }
     }
 
     @Test("Failed refresh survives reopen and the next pull starts at the earliest completed read")

@@ -50,6 +50,9 @@ struct JNINativeInterface_ {
     void (*DeleteLocalRef)(JNIEnv* env, jobject localRef);
 
     jstring (*NewStringUTF)(JNIEnv* env, const char* bytes);
+    jsize (*GetStringLength)(JNIEnv* env, jstring string);
+    const jchar* (*GetStringChars)(JNIEnv* env, jstring string, jboolean* isCopy);
+    void (*ReleaseStringChars)(JNIEnv* env, jstring string, const jchar* chars);
     const char* (*GetStringUTFChars)(JNIEnv* env, jstring string, jboolean* isCopy);
     void (*ReleaseStringUTFChars)(JNIEnv* env, jstring string, const char* utf);
 
