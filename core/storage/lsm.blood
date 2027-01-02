@@ -2244,9 +2244,20 @@ pub fn LsmEngine.write_capacity_blocked(eng: LsmEngine) -> bool {
     if atomic_load_u64(eng.imm_mem_count) < std.num.max(1u64, eng.config.max_immutable_memtables) {
         return false
     }
+    eng.active_memtable_full()
+}
+
+priv fn LsmEngine.active_memtable_full(eng: LsmEngine) -> bool {
     std.sync.Shared.with_mutex(eng.state_lock) { st =>
         std.sync.Shared.with_mutex(st.active_mem.mem.inner) { m => m.is_full() }
     }
+}
+
+/// In foreground mode the next write flushes a full table and must
+/// recheck L0 pressure before admission. A deferred apply group needs a
+/// barrier at this boundary so its table is eligible for that flush.
+pub fn LsmEngine.foreground_rotation_pending(eng: LsmEngine) -> bool {
+    !eng.config.background_compaction && eng.active_memtable_full()
 }
 
 /// Server groups wait here before acquiring the engine gate. Every
@@ -2365,10 +2376,7 @@ priv fn prepare_space_for_write_locked(
         }
     }
 
-    let is_full = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
-        std.sync.Shared.with_mutex(st.active_mem.mem.inner) { mut m => m.is_full() }
-    }
-    if is_full {
+    if eng.active_memtable_full() {
         reserve_immutable_slot_locked(eng, false)?
         sync_async_before_rotation(eng)?
         std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
@@ -3757,9 +3765,14 @@ pub fn LsmEngine.flush(
         freeze_for_flush_locked(eng, false)?
     }
 
-    acquire_bg_lock(eng)
-    defer release_bg_lock(eng)
-    finish_flush_locked(eng)?
+    // A checkpoint can take over the drain between operations. Rejoin
+    // the queue before returning, even if the checkpoint failed.
+    while true {
+        acquire_bg_lock(eng)
+        defer release_bg_lock(eng)
+        if eng.is_poisoned() { fail LsmError.EnginePoisoned }
+        if finish_flush_locked(eng)? { return }
+    }
 }
 
 // Requires the write gate. Freeze only after the active log is durable.
@@ -3799,10 +3812,15 @@ priv fn freeze_for_flush_locked(
 }
 
 // Requires the background work gate.
+// False transfers the maintenance gate to a queued checkpoint. A
+// synchronous flush is complete only when no immutable table remains.
 priv fn finish_flush_locked(
     eng: LsmEngine,
-) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { LsmError } {
-    while flush_one_imm_step(eng, false)? {}
+) -> bool needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { LsmError } {
+    while true {
+        if eng.checkpoint_waiting() { return false }
+        if !flush_one_imm_step(eng, false)? { break }
+    }
 
     let should_compact = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
         eng.config.auto_compact_on_flush &&
@@ -3811,6 +3829,7 @@ priv fn finish_flush_locked(
     if should_compact && !eng.checkpoint_waiting() {
         let _ = compact_step_internal(eng, false)?
     }
+    true
 }
 
 /// The manifest's L0 count or pending byte limit blocks new writes.
@@ -3855,13 +3874,19 @@ pub fn LsmEngine.create_checkpoint(
     // released before any table upload, which uses the pinned readers.
     if eng.is_wal_pipeline_active() { fail .WriteStall }
     acquire_write_lock(eng)
-    defer release_write_lock(eng)
+    let owns_maintenance = false
+    defer {
+        // Maintenance waiters wake inside release_bg_lock. Make the
+        // write gate available before handing the maintenance gate on.
+        release_write_lock(eng)
+        if owns_maintenance { release_bg_lock(eng) }
+    }
     // Recheck after acquiring the write gate. A detached ticket could
     // have started while we waited, and the worker may depend on it.
     if eng.is_wal_pipeline_active() { fail .WriteStall }
     let waited = acquire_checkpoint_bg_lock(eng)
+    owns_maintenance = true
     resume_maintenance = waited
-    defer release_bg_lock(eng)
     if atomic_load_u64(eng.imm_mem_count) > 0u64 { resume_maintenance = true }
     freeze_for_flush_locked(eng, true)?
     // Flushing the cut is required. Leave optional compaction for the
@@ -6816,5 +6841,92 @@ test "background flush freeing an immutable slot at the L0 cap refuses the waiti
         }
         assert db.latest_seq() == before && !db.is_poisoned() && db.stats().write_stall_active
         assert db.get("c", .None)? is .None
+    }
+}
+
+test "synchronous flush hands its remaining frozen tables to a queued checkpoint before other maintenance" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8832u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(0i64)
+    defer clk.close()
+    provide {
+        std.tasks.PoolTasks,
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = LsmEngine.open("checkpoint-priority", LsmConfig {
+            background_compaction: true, auto_compact_on_flush: false,
+            max_memtable_bytes: 1u64, max_immutable_memtables: 4u64, l0_stall_count: 8u64,
+        })?
+        defer db.close()
+        for key in ["a", "b", "c", "d"] {
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(key, "value")], [], true)?
+        }
+        acquire_write_lock(db)
+        {
+            defer release_write_lock(db)
+            freeze_for_flush_locked(db, false)?
+        }
+        assert db.stats().imm_memtable_count == 4u64
+        let input = std.sync.Channel.new<LsmEngine>(2u64)
+        defer std.sync.Channel.close_drain(move input) { move engine => engine.close() }
+        for _i in 0u64..2u64 {
+            match move input.try_send(db.share()) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false }
+            }
+        }
+        let completed = std.sync.Channel.new<bool>(2u64)
+        defer std.sync.Channel.release(move completed)
+        acquire_bg_lock(db)
+        scope {
+            let capture = fork {
+                if move try { input.recv()? } is .Ok(engine) {
+                    defer engine.close()
+                    let result = try { engine.create_checkpoint()? }
+                    let ok = match move result {
+                        .Ok(cut) => {
+                            defer cut.close()
+                            cut.waited_for_maintenance && cut.segment_paths.len() == 4u64 && cut.seq == 4u64
+                        }
+                        .Err(_) => false,
+                    }
+                    let _ = completed.try_send(ok)
+                }
+            }
+            let other = fork {
+                if move try { input.recv()? } is .Ok(engine) {
+                    defer engine.close()
+                    acquire_bg_lock(engine)
+                    defer release_bg_lock(engine)
+                    let released = std.sync.Shared.with_mutex(engine.write_lock) { w => !w.active }
+                    let _ = completed.try_send(released && engine.stats().imm_memtable_count == 0u64)
+                }
+            }
+            let probe = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release(move probe)
+            let queued = false
+            for _i in 0u64..2000u64 {
+                queued = std.sync.Shared.with_mutex(db.bg_work_lock) { t =>
+                    t.waiters.len() == 1u64 && t.checkpoint.len() == 1u64
+                }
+                if queued { break }
+                let _ = probe.recv_timeout(1_000_000u64)
+            }
+            let active = try { flush_one_imm_step(db, false)? }
+            let yielded = try { finish_flush_locked(db)? }
+            let left = db.stats().imm_memtable_count
+            release_bg_lock(db)
+            let first = completed.recv_timeout(2_000_000_000u64)
+            let second = completed.recv_timeout(2_000_000_000u64)
+            std.tasks.Task.join_ok(move capture)
+            std.tasks.Task.join_ok(move other)
+            assert queued && active is .Ok(true) && yielded is .Ok(false)
+            assert left == 3u64 && first is .Ok(true) && second is .Ok(true)
+        }
+        db.flush()?
+        assert !db.maintenance_active() && !db.checkpoint_waiting()
+        assert db.stats().imm_memtable_count == 0u64 && db.stats().l0_count == 4u64
+        for key in ["a", "b", "c", "d"] { assert std.bytes.eq(db.get(key, .None)?.get()?.view_of(), "value") }
     }
 }

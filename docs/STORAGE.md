@@ -60,7 +60,7 @@ Local clients open the archive root on first use and keep its directory handle u
 
 Local archives require hard links within the archive filesystem. For HTTP storage, require [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) with `If-None-Match: *`, including when signing with SigV4. An endpoint that ignores this header cannot protect a name from competing writes. This rule applies to checkpoints. A continuous archive has a separate, replaceable WAL manifest and needs a single writer per epoch and node.
 
-If a descriptor write returns HTTP 504 (`outcome_unknown`), inspect the descriptor and verify every referenced object before deciding whether to retry with a fresh ID. A timeout can leave a complete backup on the server. The default HTTP deadline is 30 seconds per request, including connection setup and data transfer. A checkpoint upload holds one complete table in memory and may also allocate an HTTP request buffer. Restore writes to disk incrementally. Chunked HTTP responses can retain a whole chunk up to the response limit.
+If a descriptor write returns HTTP 504 (`outcome_unknown`), inspect the descriptor and verify every referenced object before deciding whether to retry with a fresh ID. A timeout can leave a complete backup on the server. The default HTTP deadline is 30 seconds per request, including connection setup and data transfer. A checkpoint upload holds one complete table in memory and may also allocate an HTTP request buffer. Restore streams file downloads to disk and hashes each piece as it arrives. Requests that return a byte array, including descriptor reads, keep the response body in memory up to the configured limit.
 
 ### Measuring capture and archive work
 
@@ -146,6 +146,7 @@ Send a JSON object to `POST /admin/restore` on a node with `--restore-root` conf
 | --- | --- |
 | `backup_id` | Required checkpoint name. The alias `backup` is accepted. |
 | `target_data_dir` | Required path. The aliases `target_dir` and `data_dir` are accepted. |
+| `last_served_epoch` | Optional JSON integer from 1 through 18446744073709551614. Supply the highest epoch clients have seen, especially when switching directories or hosts. |
 | `replay_wal` | Boolean, default `false`. Enable to replay subsequent archived writes. |
 | `node_id` | Optional source node for the archived log. |
 | `allow_legacy_lineage` | Boolean, default `false`. Signed S3 requests require lineage metadata. |
@@ -160,7 +161,7 @@ For HTTP restore with `"replay_wal":true`, the default WAL source is the node re
 
 A successful HTTP or CLI restore reports the checkpoint epoch in `previous_epoch`. The field `replaced_epoch` identifies the old destination epoch, or `null` if the destination had no manifest. The published `new_epoch` exceeds both, as well as any supplied `last_served_epoch`. Check `recovered_max_seq`, `wal_segments_replayed` and `wal_frames_replayed` before switching traffic. The response also includes `sst_count`, `wal_count` and `partitions_updated`.
 
-Before moving traffic between directories or hosts, record the highest database epoch that clients have seen. Supply that integer as `--last-served-epoch` on the CLI or `last_served_epoch` in the HTTP body. For example, if the last deployment served epoch 527, pass `--last-served-epoch 527` even for a new empty destination. Read `new_epoch` as a 64-bit integer and save it for the next cutover.
+Before moving traffic between directories or hosts, record the highest database epoch that clients have seen. Supply that integer as `--last-served-epoch` on the CLI or `last_served_epoch` in the HTTP body. For example, if the last deployment served epoch 527, pass `--last-served-epoch 527` even for a new empty destination. Read `new_epoch` as an unsigned 64-bit integer and save it for the next cutover. JavaScript’s `JSON.parse` can round epochs above `Number.MAX_SAFE_INTEGER`. Use a lossless JSON parser that preserves the decimal digits and send the exact integer in the next request.
 
 Each restore adds a random positive increment of up to 2⁴⁸ to the largest known epoch. This reduces the chance of reuse for independent restores. Only the supplied floor can guarantee ordering across paths with no shared history. Serialize cutovers, because each destination lock covers a single restore location. A client with a different epoch must refresh its snapshot.
 
@@ -172,6 +173,8 @@ Each restore adds a random positive increment of up to 2⁴⁸ to the largest kn
 | 409 | `directory_busy` | Stop the process using the destination or wait for another publication to finish. |
 | 400 | `restore_integrity_failed` | Verify the descriptor, file hashes, lineage and signing key. |
 | 400 | `restore_failed` | Check restore arguments and the requested WAL history. |
+| 409 | `invalid_destination_manifest` | Preserve the old directory. Check the damaged, non-file or oversized manifest (64 MiB limit). Restore to a new directory with a verified `last_served_epoch`. |
+| 409 | `restore_epoch_exhausted` | No higher epoch fits in 64 bits. Keep the destination offline. Check the source and destination epochs before planning recovery. |
 | 409 | `interrupted_restore` | Inspect the staging and previous directories before proceeding. |
 | 413 | `backup_too_large` | Check the 4 MiB descriptor limit, per-object limit and total budget. |
 | 500 | `restore_storage_failed` | Inspect free space, file permissions and server logs. |
@@ -310,7 +313,7 @@ The background worker alternates between flushing immutable tables and compactin
 
 `POST /admin/raft/compact` advances each group's log snapshot independently. `compacted_groups` counts the groups that advanced. `snapshot_index` is the final group's position. HTTP 503 with `write_busy` indicates storage pressure. HTTP 500 with `compaction_failed` calls for checking storage health. Earlier groups can already have advanced. Repeating the operation skips completed work.
 
-A Raft proposal group can span multiple WAL frames. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes. When a record change and its applied position share one WAL frame, a successful synchronous write covers both. The engine checks the exact batch sequence against the durable watermark. Later unsynced frames, deferred writes and standalone applied positions require a covering barrier before the group can report success. Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
+A Raft proposal group can span multiple WAL frames. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes. Each changed record and its applied position share a WAL frame. A group of committed commands can sync those frames together. Only the applying job can read the pending writes. Search indexes and listener channels receive changes after the barrier. The engine ends a batch after 256 record commands, at a 4 MiB target for pending events and index updates, or before a foreground MemTable rotation. It finishes a whole command even if that command exceeds the target. If apply pauses, the engine syncs the accepted prefix before reporting results. A rejected command, a replay or a no-op still needs a durable applied position. See [single-voter measurements](BENCHMARKS.md#durable-raft-groups). Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
 
 When using the Blood LSM directly with `background_compaction=true`, start `run_background_worker_loop` before serving writes and call `stop_background_worker` on shutdown. Without a worker a caller waiting for capacity may block indefinitely. Finish any outstanding group before retrying.
 

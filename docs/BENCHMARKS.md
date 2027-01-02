@@ -128,6 +128,22 @@ The [five timed trials per size](../bench/results/idle-reconnect.json) used comm
 | 1,000 | 1,000 | 22.208 | 18.649 | 22.744 |
 | 10,000 | 10,000 | 160.435 | 157.220 | 166.720 |
 
+## Durable Raft groups
+
+A single voter accepts groups of 1, 8 or 64 authenticated writes on local disk. Each write sets a record with a 128-byte data field, an integer and the owner ID. The first group creates the records. The next 31 update the same keys with distinct mutation IDs. The owner policy checks creation and update permissions. A verified caller context is supplied directly. This test excludes token parsing, network traffic, replication to other voters and client-side batching delays.
+
+The proposal timer covers validation, encoding and the durable Raft log append. Apply measures one Raft step, including the state-machine changes and their WAL barrier. Total time also includes polling and checking every result. Command construction and leader election take place outside the timers. Every trial closes the database, reopens it and checks the durable log position, partition revision, values and row revisions.
+
+The harness rotates the order of the three group sizes and alternates which watermark mode runs first. Each row pools 192 groups from six freshly created databases. The median and nearest-rank p95 describe latency per group. Throughput is the median of the six trial rates, calculated from the sum of the timed group durations. The 32 MiB MemTable keeps foreground rotation outside these trials.
+
+```sh
+node bench/compare/build_release.mjs
+node bench/compare/run_raft_apply.mjs > build/raft-apply.json
+node bench/compare/run_raft_apply.mjs --verify build/raft-apply.json
+```
+
+### Single-voter results
+
 ## Searching during index catch-up
 
 Run the following commands from a clean checkout with two or more worker threads available.
@@ -158,11 +174,11 @@ These samples exclude `catch_up_to_revision`. If the current image already cover
 
 The report gives the median of six per-process p99 estimates in each phase, the longest observed search during catch-up and the median time to reach revision 640. Read the sample counts alongside p99. Small samples make tail estimates sensitive to a single delay. Peak resident memory covers the whole process through the final search, including database setup.
 
-### Queries waiting for replay
+### Paired queries during index catch-up
 
-A second set of processes runs authenticated queries through `Executor.execute`. Two readers start together and request the newly committed revision, 640. One updates the index while the other waits. The timer includes planning, replay or the wait for replay, policy checks, ranking and fetching records. It excludes request encoding, transport and response serialization.
+A second set of processes runs authenticated queries through `Executor.execute`. Two readers leave a common start gate and request the newly committed revision, 640. The timer covers planning, any replay or contention, policy checks, ranking and fetching records. The harness does not record which reader applied changes or how much time either spent waiting. It excludes request encoding, transport and response serialization.
 
-Each process first runs 128 queries at revision 128, then the two queries that need revision 640, then 128 more queries at revision 640. The policy checks `record.owner == auth.uid`. Every sixteenth row belongs to a different user. The harness checks the index plan, revision and ownership of all ten results for each query. It records both overlapping durations directly. The table shows the median shorter and longer durations across the six pairs, the longest single query and the median p99 for each warm phase.
+Each process first runs 128 queries at revision 128, then the two queries that need revision 640, then 128 more queries at revision 640. The policy checks `record.owner == auth.uid`. Every sixteenth row belongs to a different user. The harness checks the index plan, revision and ownership of all ten results for each query. It times each query separately. The table shows the median shorter and longer durations across the six pairs, the longest single query and the median p99 for each warm phase.
 
 ### Recorded results
 

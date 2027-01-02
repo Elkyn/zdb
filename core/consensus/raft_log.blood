@@ -399,11 +399,16 @@ pub fn RaftLog.set_hard_state(
 pub fn RaftLog.set_applied_index(
     mut rl: RaftLog,
     applied_idx: u64,
+    group_barrier: bool = false,
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
     let wb = zdb_core.storage.wal.WriteBatch.new()
     let next = rl.stage_applied_index_update(mut wb, applied_idx)
     try {
-        let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+        if group_barrier && rl.sync_writes {
+            let _ = rl.lsm.apply_write_batch_deferred_sync(wb)?
+        } else {
+            let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+        }
     } catch {
         e => fail wrap_lsm(e)
     }

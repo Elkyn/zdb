@@ -3771,7 +3771,7 @@ priv fn err_outcome(code: zdb_core.model.record.ErrorCode) -> zdb_core.partition
 priv fn RaftNode.advance_applied(
     mut rn: RaftNode, index: u64,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
-    try { rn.log.set_applied_index(index)? } catch {
+    try { rn.log.set_applied_index(index, true)? } catch {
         e => fail map_log_error(e),
     }
     rn.applied_index = index
@@ -3779,10 +3779,18 @@ priv fn RaftNode.advance_applied(
 
 priv fn RaftNode.apply_committed_loop(
     mut rn: RaftNode,
-    mut synced_index: u64,
+    mut group: zdb_core.partition.partition_engine.ApplyGroup,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
+    let start = rn.applied_index
     while rn.applied_index < rn.commit_index {
         // apply_committed syncs even a partial prefix before it can be polled.
+        if group.grouped && rn.applied_index > std.num.max(start, group.synced_index) &&
+           (group.full() || rn.pe.lsm.foreground_rotation_pending()) {
+            try { rn.pe.lsm.sync_wal(rn.applied_index - std.num.max(start, group.synced_index))? }
+                catch { _ => fail RaftError.StorageFailure }
+            group.synced_index = rn.applied_index
+            group.publish(rn.pe)
+        }
         if rn.pause_for_storage() { rn.retry_storage = true; break }
         let next_idx = rn.applied_index + 1u64
         let entry = match rn.log.get_entry(next_idx) {
@@ -3796,7 +3804,7 @@ priv fn RaftNode.apply_committed_loop(
                 // application rejection. Leave the applied prefix intact.
                 let cmd = try { decode_command(entry.data.view_of())? }
                     catch { _ => fail RaftError.CorruptRaftState }
-                let result = try { rn.apply_decoded_command(cmd, next_idx, mut synced_index)? } catch {
+                let result = try { rn.apply_decoded_command(cmd, next_idx, mut group)? } catch {
                     e => {
                         let code: zdb_core.model.record.ErrorCode = match e {
                             .SchemaVersionEvicted => zdb_core.model.record.ErrorCode.SchemaValidationFailed,
@@ -3830,16 +3838,23 @@ priv fn RaftNode.apply_committed(
     // entry) must sync its completed prefix before exposing any results.
     let start = rn.applied_index
     let sync = rn.log.sync_writes
-    rn.log.sync_writes = false
-    let synced_index = 0u64
-    let result: Result<(), RaftError> = try { rn.apply_committed_loop(mut synced_index)? }
-    rn.log.sync_writes = sync
+    let group = zdb_core.partition.partition_engine.ApplyGroup.begin(sync, rn.commit_index - start)
+    let result: Result<(), RaftError> = if group.grouped {
+        // This job owns apply under the engine lock. Later commands must
+        // observe earlier records, receipts and tombstones in the same
+        // group. Other jobs continue reading at the durable watermark.
+        let visibility = rn.pe.lsm.begin_applied_visibility()
+        defer visibility.close()
+        try { rn.apply_committed_loop(mut group)? }
+    } else {
+        try { rn.apply_committed_loop(mut group)? }
+    }
     // Only reuse an explicit barrier for this exact applied position.
     // A record can qualify when its WAL frame also staged the position.
     // No-ops, rejected commands, replays and deferred writes need the
     // final sync unless a later durable frame already covers them.
-    if sync && rn.applied_index > start && (synced_index != rn.applied_index || rn.pe.lsm.is_poisoned()) {
-        try { rn.pe.lsm.sync_wal(rn.applied_index - start)? } catch {
+    if sync && rn.applied_index > start && (group.synced_index != rn.applied_index || rn.pe.lsm.is_poisoned()) {
+        try { rn.pe.lsm.sync_wal(rn.applied_index - std.num.max(start, group.synced_index))? } catch {
             _ => {
                 rn.applied_results.clear()
                 rn.applied_index = start
@@ -3851,6 +3866,7 @@ priv fn RaftNode.apply_committed(
             }
         }
     }
+    group.publish(rn.pe)
     if result is .Err(.StoragePaused) && !rn.pe.lsm.is_poisoned() {
         // The refused frame did not enter the WAL. The accepted prefix
         // has crossed its barrier, so the next step can resume this entry.
@@ -3886,19 +3902,24 @@ priv fn clone_schema_rule(r: zdb_core.model.schema.SchemaRule) -> zdb_core.model
 
 priv fn RaftNode.apply_admin_batch(
     rn: RaftNode, wb: zdb_core.storage.wal.WriteBatch, entry_idx: u64,
-) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftError } {
+    mut group: zdb_core.partition.partition_engine.ApplyGroup,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftError } {
     let seq = try { rn.pe.lsm.apply_write_batch(wb, rn.config.sync_writes)? } catch {
         zdb_core.storage.lsm.LsmError.WriteStall => fail RaftError.StoragePaused,
         _ => fail RaftError.StorageFailure,
     }
-    if rn.config.sync_writes && rn.pe.lsm.latest_durable_seq() >= seq { entry_idx } else { 0u64 }
+    if rn.config.sync_writes {
+        if rn.pe.lsm.latest_durable_seq() < seq { fail RaftError.StorageFailure }
+        group.synced_index = entry_idx
+        group.publish(rn.pe)
+    }
 }
 
 priv fn RaftNode.apply_decoded_command(
     mut rn: RaftNode,
     cmd: RaftCommand,
     entry_idx: u64,
-    mut synced_index: u64,
+    mut group: zdb_core.partition.partition_engine.ApplyGroup,
 ) -> Option<zdb_core.partition.partition_engine.MutateOutcome> needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
     match cmd {
         .Mutate(m) => {
@@ -3929,7 +3950,7 @@ priv fn RaftNode.apply_decoded_command(
                     m.auth,
                     exact_ver,
                     .Some(move update),
-                    mut synced_index,
+                    mut group,
                 )?
             } catch {
                 e => match e {
@@ -3960,7 +3981,7 @@ priv fn RaftNode.apply_decoded_command(
                     .None,
                     0u64,
                     .Some(move update),
-                    mut synced_index,
+                    mut group,
                 )?
             } catch {
                 e => match e {
@@ -4004,7 +4025,7 @@ priv fn RaftNode.apply_decoded_command(
                 rn.stage_security_version(mut wb, g.partition_id, new_ver)
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4044,7 +4065,7 @@ priv fn RaftNode.apply_decoded_command(
                 rn.stage_security_version(mut wb, r.partition_id, new_ver)
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4070,7 +4091,7 @@ priv fn RaftNode.apply_decoded_command(
             let wb = zdb_core.storage.wal.WriteBatch.new()
             rn.stage_security_version(mut wb, zdb_core.partition.security_catalog.catalog_partition_id, next)
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
             if rn.membership_store is .Some(ms) {
@@ -4113,7 +4134,7 @@ priv fn RaftNode.apply_decoded_command(
                 rn.stage_security_version(mut wb, rp.partition_id, new_ver)
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4222,7 +4243,7 @@ priv fn RaftNode.apply_decoded_command(
                 }
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4244,7 +4265,7 @@ priv fn RaftNode.apply_decoded_command(
             .Some(move outcome)
         }
         .SetIndexState(s) => {
-            if s.state == .Dropping { return rn.apply_drop_index(s.index_id, entry_idx, mut synced_index)? }
+            if s.state == .Dropping { return rn.apply_drop_index(s.index_id, entry_idx, mut group)? }
             let existing_def = match rn.pe.index_mgr.get_index(s.index_id) {
                 .Some(d) => move d,
                 .None => fail RaftError.IndexNotFound,
@@ -4278,7 +4299,7 @@ priv fn RaftNode.apply_decoded_command(
             }
 
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4311,7 +4332,7 @@ priv fn RaftNode.apply_decoded_command(
                 rb.bucket_count,
             )
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4346,7 +4367,7 @@ priv fn RaftNode.apply_decoded_command(
             if pe_b_res is .Err(_) { fail RaftError.InvalidPattern }
             .Some(admin_ok_outcome(entry_idx))
         }
-        .DropIndex(di) => rn.apply_drop_index(di.index_id, entry_idx, mut synced_index)?,
+        .DropIndex(di) => rn.apply_drop_index(di.index_id, entry_idx, mut group)?,
         .PutSchema(rule) => {
             if rule.collection_pattern.len() == 0u64 {
                 fail RaftError.InvalidPattern
@@ -4382,7 +4403,7 @@ priv fn RaftNode.apply_decoded_command(
             wb.put(hist_key.view_of(), hist_val.view_of())
 
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4416,7 +4437,7 @@ priv fn RaftNode.apply_decoded_command(
             wb.put(hist_key.view_of(), hist_val.view_of())
 
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4502,7 +4523,7 @@ priv fn RaftNode.apply_decoded_command(
                 wb.delete(pending_key.view_of())
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_index = rn.apply_admin_batch(wb, entry_idx)?
+            rn.apply_admin_batch(wb, entry_idx, mut group)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
             .Some(admin_ok_outcome(entry_idx))
@@ -4511,7 +4532,7 @@ priv fn RaftNode.apply_decoded_command(
 }
 
 priv fn RaftNode.apply_drop_index(
-    mut rn: RaftNode, id: u32, entry_idx: u64, mut synced_index: u64,
+    mut rn: RaftNode, id: u32, entry_idx: u64, mut group: zdb_core.partition.partition_engine.ApplyGroup,
 ) -> Option<zdb_core.partition.partition_engine.MutateOutcome>
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftError }
 {
@@ -4525,7 +4546,7 @@ priv fn RaftNode.apply_drop_index(
     wb.delete_owned(encode_index_def_storage_key(rn.config.group_id, id))
     wb.delete_owned(encode_index_state_storage_key(rn.config.group_id, id))
     let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-    synced_index = rn.apply_admin_batch(wb, entry_idx)?
+    rn.apply_admin_batch(wb, entry_idx, mut group)?
     rn.log.commit_staged_hard_state(next_hs)
     rn.applied_index = entry_idx
     let _ = rn.pe.index_mgr.set_index_state(id, .Dropping)
@@ -6719,8 +6740,85 @@ test "Raft applies an admin barrier before publication, reuses it for the prefix
     }
 }
 
+test "Raft group barriers bound publication and keep listener order across dependent records" {
+    for mode in 0u64..5u64 {
+        let count = [1u64, 8u64, 64u64, 257u64, 257u64][mode]
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(8944u64 + mode, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+        defer ch.close()
+        let single: [u32; 1] = [1u32]
+        provide {
+            zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        } {
+            let cfg = RaftConfig { auto_compact_threshold: 0u64 }
+            let sync_meta = mode != 2u64
+            let storage = zdb_core.storage.lsm.LsmConfig {
+                wal_sync_durable_meta_per_commit: sync_meta,
+            }
+            let dir = "raft-apply-width"
+            let path = zdb_core.model.path.Path.parse("/items/one")?
+            let db = zdb_core.storage.lsm.LsmEngine.open(dir, storage)?
+            defer db.close()
+            let pe = make_apply_test_engine(db)
+            defer pe.close()
+            let events = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(300u64)
+            defer std.sync.Channel.close_drain(move events) { move _ => {} }
+            pe.add_listener(events.sink())
+            let node = RaftNode.init(1u32, single, cfg.duplicate(), 9020u64, pe, .None, .None, .None)?
+            defer node.close()
+            node.log.set_hard_state(1u64, .Some(1u32))?
+            for i in 0u64..count {
+                let put = encode_command(.Mutate(MutateCmd {
+                    env: zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "client", mutation_id: "change${i}", op: .Set,
+                        path: path.clone(), payload: zdb_core.model.value.build_canonical_object([
+                            zdb_core.model.value.Field { key: "n", value: .Int64(i.to_i64()) },
+                        ])?,
+                    },
+                }))
+                let _ = node.log.append_entry(1u64, .Command, put.view_of())?
+            }
+            let base = db.latest_durable_seq()
+            let before = db.wal_sync_counts()
+            node.commit_index = count
+            let visible = count
+            if mode == 4u64 {
+                // First group syncs its segment and watermark. Failure
+                // of the remaining segment must discard the last event.
+                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(2u64) })
+                assert (try { node.apply_committed()? }) is .Err(.StorageFailure)
+                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+                assert db.is_poisoned() && node.poll_proposal(count, 1u64) is .OutcomeUnknown
+                visible = 256u64
+            } else {
+                node.apply_committed()?
+                let batches = if count > 256u64 { 2u64 } else { 1u64 }
+                let after = db.wal_sync_counts()
+                assert after.segments == before.segments + batches
+                assert after.watermarks == before.watermarks + (if sync_meta { batches } else { 0u64 })
+                assert node.applied_index == count && node.log.applied_index() == count
+                assert pe.current_revision("items", .None)? == count
+                let last = node.poll_proposal(count, 1u64)
+                assert last is .Committed(r) && r.status == .Ok && r.revision == count
+            }
+            assert db.latest_durable_seq() == base + visible
+            for i in 0u64..visible {
+                let rec = events.try_recv()
+                assert rec is .Ok(ev) && ev.revision == i + 1u64 && ev.mutation_id == "change${i}"
+            }
+            assert events.try_recv() is .Err(_)
+        }
+    }
+}
+
 test "Raft record barriers cover the exact applied position across replay, subtree deletion and crash" {
-    for mode in 0u64..6u64 {
+    for trial in 0u64..12u64 {
+        let mode = trial % 6u64
         let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
         defer clk.close()
         let sim = zdb_core.io.sim_io.SimStorageIo.new(9440u64 + mode, zdb_core.io.sim_io.StorageFaultConfig {})
@@ -6764,13 +6862,24 @@ test "Raft record barriers cover the exact applied position across replay, subtr
                 let _ = node.log.append_entry(1u64, .Command, del.view_of())?
                 let base = db.latest_durable_seq()
                 let barriers = db.wal_sync_counts().segments
-                for idx in 1u64..4u64 {
-                    node.commit_index = idx
+                if trial >= 6u64 {
+                    node.commit_index = 3u64
                     node.apply_committed()?
-                    assert node.applied_index == idx && node.log.applied_index() == idx
-                    assert db.latest_durable_seq() == base + idx
-                    assert db.wal_sync_counts().segments == barriers + idx
-                    assert pe.current_revision("orders", .None)? == (if idx == 3u64 { 2u64 } else { 1u64 })
+                    assert node.applied_index == 3u64 && node.log.applied_index() == 3u64
+                    assert db.latest_durable_seq() == base + 3u64
+                    assert db.wal_sync_counts().segments == barriers + 1u64
+                    assert pe.current_revision("orders", .None)? == 2u64
+                    let replay = node.poll_proposal(2u64, 1u64)
+                    assert replay is .Committed(r) && r.status == .Ok && r.replayed && r.revision == 1u64
+                } else {
+                    for idx in 1u64..4u64 {
+                        node.commit_index = idx
+                        node.apply_committed()?
+                        assert node.applied_index == idx && node.log.applied_index() == idx
+                        assert db.latest_durable_seq() == base + idx
+                        assert db.wal_sync_counts().segments == barriers + idx
+                        assert pe.current_revision("orders", .None)? == (if idx == 3u64 { 2u64 } else { 1u64 })
+                    }
                 }
                 sim.crash()
             }

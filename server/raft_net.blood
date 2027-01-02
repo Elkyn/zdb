@@ -3097,7 +3097,7 @@ test "raft_net idle follower with 15000 applied entries has_pending_work false a
 
 test "raft_net apply barrier rejects success on a failed WAL sync or corrupt committed command" {
     provide { std.sys.Host, std.tasks.PoolTasks, NoopRaftEngineLockHost } {
-        for mode in 0u64..8u64 {
+        for mode in 0u64..9u64 {
             let sim = zdb_core.io.sim_io.SimStorageIo.new(8801u64 + mode, zdb_core.io.sim_io.StorageFaultConfig {})
             defer sim.close()
             let clock = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
@@ -3105,6 +3105,9 @@ test "raft_net apply barrier rejects success on a failed WAL sync or corrupt com
             provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core.io.clock.SimClockLayer(clock.handle()) } {
                 let pe = open_test_pe_inner()?
                 defer pe.close()
+                let events = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(8u64)
+                defer std.sync.Channel.close_drain(move events) { move _ => {} }
+                pe.add_listener(events.sink())
                 let eng = CoreRaftEngine.init(RaftEngineConfig { all_nodes: [1u32].to_vec(), sync_writes: true }, pe, .None)?
                 defer eng.close()
                 let key = zdb_core.model.path.Path.parse("/orgs/a/posts/p1")?
@@ -3125,9 +3128,8 @@ test "raft_net apply barrier rejects success on a failed WAL sync or corrupt com
                     let entry = try { st.raft.log.append_entry(1u64, kind, data.view_of())? }
                         catch { _ => return false }
                     st.raft.commit_index = entry.index
-                    if mode == 1u64 {
-                        // The synced record covers its own applied position.
-                        // A later marker still requires the group barrier.
+                    if mode == 1u64 || mode == 8u64 {
+                        // The record and marker share the group barrier.
                         let suffix = try { st.raft.log.append_entry(1u64, .Noop, [])? }
                             catch { _ => return false }
                         st.raft.commit_index = suffix.index
@@ -3137,14 +3139,14 @@ test "raft_net apply barrier rejects success on a failed WAL sync or corrupt com
                         index: entry.index, term: entry.term, result: result.share(),
                         done_flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
                     })
-                    // Fail the final prefix barrier after an atomic record +
-                    // applied-index frame (1), the frame itself (3), its
+                    // Fail the shared segment (1) or watermark (8) after both frames,
+                    // the single record frame itself (3), its
                     // durable watermark (4), a deferred no-op marker (5)
                     // or deferred record (7). With no suffix (6), the
                     // record and watermark require exactly two file syncs.
                     let durable_before = pe.lsm.latest_durable_seq()
                     if mode == 1u64 || mode >= 3u64 {
-                        let after = if mode == 1u64 || mode == 6u64 { 2u64 } else if mode == 4u64 { 1u64 } else { 0u64 }
+                        let after = if mode == 6u64 { 2u64 } else if mode == 4u64 || mode == 8u64 { 1u64 } else { 0u64 }
                         sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(after) })
                     }
                     let advanced = step_group_locked(mut st, 1u32, eng.tcp_shared, eng.engine_mutex, eng.engine_lock_acquisitions, eng.g0_role, eng.g0_fresh_until_ns)
@@ -3167,8 +3169,8 @@ test "raft_net apply barrier rejects success on a failed WAL sync or corrupt com
                             assert st.raft.pe.lsm.is_poisoned()
                             let durable = pe.lsm.latest_durable_seq()
                             let applied = pe.lsm.latest_applied_seq()
-                            if mode == 1u64 {
-                                assert durable == durable_before + 1u64 && applied == durable + 1u64
+                            if mode == 1u64 || mode == 8u64 {
+                                assert durable == durable_before && applied == durable + 2u64
                             } else if mode == 5u64 || mode == 7u64 {
                                 assert durable == durable_before && applied == durable + 1u64
                             } else {
@@ -3184,6 +3186,10 @@ test "raft_net apply barrier rejects success on a failed WAL sync or corrupt com
                     }
                     true
                 } ?? false
+                if mode == 0u64 || mode == 6u64 {
+                    assert events.try_recv() is .Ok(ev) && ev.mutation_id == "one"
+                }
+                assert events.try_recv() is .Err(_)
                 assert ran
             }
         }

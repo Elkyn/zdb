@@ -294,6 +294,7 @@ fn print_help() needs { std.sys.Stdio } {
     b.push_str("  --range-coverage          Compare snapshot range coverage with exhaustive scans (standalone JSON lines)\n")
     b.push_str("  --archive-polling         Measure local WAL transfer with and without batching (standalone JSON lines)\n")
     b.push_str("  --checkpoint-capture      Time durable checkpoint capture with an L0 backlog (standalone JSON lines)\n")
+    b.push_str("  --raft-apply              Measure durable single-voter Raft groups and verify reopen (standalone JSON lines)\n")
     b.push_str("  --wal-rollover            Measure ordinary and rotating WAL writes in both modes (standalone JSON lines)\n")
     b.push_str("  --verify-crc              Verify hardware and portable CRC data compatibility\n")
     b.push_str("  --query-catchup-vector    Concurrent authenticated vector queries waiting for replay\n")
@@ -401,6 +402,7 @@ pub fn run() -> u8 needs { std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core_p
             return zdb_bench.checkpoint_capture.run(args[0u64] == "--checkpoint-contended")
         }
     }
+    if args.len() == 1u64 && args[0u64] == "--raft-apply" { return zdb_bench.raft_apply.run() }
     if args.len() == 1u64 && args[0u64] == "--wal-rollover" { return zdb_bench.wal_rollover.run() }
     if args.len() == 1u64 && args[0u64] == "--verify-crc" {
         if !zdb_core_posix.checksum.verify() || !zdb_core_posix.checksum.verify_storage() { return 1u8 }

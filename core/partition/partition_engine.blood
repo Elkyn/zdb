@@ -683,20 +683,100 @@ priv fn apply_batch_for_engine(
     }
 }
 
+priv struct RecordPublication {
+    partition_id: str,
+    revision: u64,
+    updates: Vec<(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)>,
+    events: Vec<zdb_core.model.mutation.ChangeEvent>,
+}
+
+/// One Raft apply call owns these changes. No channel or search image
+/// receives a change until the corresponding position has crossed its
+/// WAL barrier. Dropping a failed group discards its unpublished suffix.
+pub struct ApplyGroup {
+    pub sync_writes: bool = false,
+    pub grouped: bool = false,
+    pub synced_index: u64 = 0u64,
+    priv pending: Vec<RecordPublication> = Vec.new(),
+    priv retained: u64 = 0u64,
+}
+
+pub fn ApplyGroup.begin(sync_writes: bool, count: u64) -> ApplyGroup {
+    ApplyGroup { sync_writes, grouped: sync_writes && count > 1u64 }
+}
+
+pub fn ApplyGroup.full(group: ApplyGroup) -> bool {
+    // Finish the current command, including its entire subtree, before
+    // cutting a batch. Cap the number of retained small commands too.
+    group.pending.len() >= 256u64 || group.retained >= 4u64 * 1024u64 * 1024u64
+}
+
+priv fn ApplyGroup.finish_record(
+    mut group: ApplyGroup, pe: PartitionEngine, pid: str, revision: u64,
+    move updates: Vec<(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)>,
+    move events: Vec<zdb_core.model.mutation.ChangeEvent>,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    if !group.sync_writes {
+        if updates.len() > 0u64 { on_post_commit_built_in_indexes(pe, pid, revision, updates) }
+        notify_listeners(pe, events.view_of())
+        return
+    }
+    if group.grouped {
+        group.retained += pid.len() + std.mem.size_of<RecordPublication>()
+        group.retained += events.cap() * std.mem.size_of<zdb_core.model.mutation.ChangeEvent>()
+        group.retained += updates.cap() * std.mem.size_of<(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)>()
+        for ev in events.view_of() {
+            group.retained += ev.partition_id.len() + ev.mutation_id.len() + ev.record_path.bytes.len()
+            group.retained += ev.before_indexed_fields.owned_bytes() + ev.after_or_delta.owned_bytes()
+            group.retained += ev.changed_fields.cap() * std.mem.size_of<str>()
+            for field in ev.changed_fields.view_of() { group.retained += field.len() }
+        }
+        for update in updates.view_of() {
+            group.retained += update.0.bytes.len()
+            if update.1 is .Some(v) { group.retained += v.owned_bytes() }
+        }
+    }
+    group.pending.push(RecordPublication {
+        partition_id: pid.clone(), revision, updates: move updates, events: move events,
+    })
+}
+
+pub fn ApplyGroup.publish(mut group: ApplyGroup, pe: PartitionEngine)
+    needs { zdb_core.io.storage_io.StorageIo }
+{
+    if group.pending.len() == 0u64 { return }
+    let ready = std.mem.replace(mut group.pending, Vec.new())
+    group.retained = 0u64
+    for item in ready.view_of() {
+        if item.updates.len() > 0u64 {
+            on_post_commit_built_in_indexes(pe, item.partition_id, item.revision, item.updates)
+        }
+        notify_listeners(pe, item.events.view_of())
+    }
+}
+
 priv fn apply_record_batch(
     pe: PartitionEngine,
     mut batch: zdb_core.storage.wal.WriteBatch,
     position: Option<zdb_core.consensus.raft_log.AppliedUpdate>,
-    mut synced_index: u64,
+    mut group: ApplyGroup,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { PartitionError } {
     if position is .Some(update) { update.stage(mut batch) }
-    let (seq, synced) = try { apply_batch_for_engine(pe, batch)? } catch {
+    let (seq, synced) = try {
+        if group.sync_writes && (group.grouped || !pe.is_sync_wal()) {
+            // Only the applying job may read these unacknowledged changes.
+            // Raft covers the whole accepted prefix before releasing results.
+            (pe.lsm.apply_write_batch_deferred_sync(batch)?, false)
+        } else {
+            apply_batch_for_engine(pe, batch)?
+        }
+    } catch {
         zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
         _ => fail PartitionError.StorageFailure,
     }
     if synced && position is .Some(update) {
         if pe.lsm.latest_durable_seq() >= seq {
-            synced_index = update.next.raft_applied_index
+            group.synced_index = update.next.raft_applied_index
         }
     }
     seq
@@ -3391,8 +3471,8 @@ pub fn PartitionEngine.mutate_with_schema_version(
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
 {
-    let synced_index = 0u64
-    pe.apply_mutation(env, auth_opt, schema_version_opt, applied_update, mut synced_index)?
+    let group = ApplyGroup {}
+    pe.apply_mutation(env, auth_opt, schema_version_opt, applied_update, mut group)?
 }
 
 pub fn PartitionEngine.apply_mutation(
@@ -3401,7 +3481,7 @@ pub fn PartitionEngine.apply_mutation(
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
     schema_version_opt: Option<u64>,
     applied_update: Option<zdb_core.consensus.raft_log.AppliedUpdate>,
-    mut synced_index: u64,
+    mut group: ApplyGroup,
 ) -> MutateOutcome
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
@@ -3881,7 +3961,7 @@ pub fn PartitionEngine.apply_mutation(
     )
     write_rev_ts_to_batch(mut batch, target_pid, rev, zdb_core.io.clock.Clock.now_ns())
 
-    let applied_seq = apply_record_batch(pe, mut batch, applied_update, mut synced_index)?
+    let applied_seq = apply_record_batch(pe, mut batch, applied_update, mut group)?
 
     if rev == 1u64 { pe.index_mgr.note_partition_created() }
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)
@@ -3904,12 +3984,8 @@ pub fn PartitionEngine.apply_mutation(
     }
 
     // Update Fulltext and Vector in-memory indexes only when active & not deferred
-    if live_updates.len() > 0u64 {
-        on_post_commit_built_in_indexes(pe, target_pid, rev, live_updates)
-    }
-
     record_commit_metrics(pe, start_ns)
-    notify_listeners(pe, events.view_of())
+    group.finish_record(pe, target_pid, rev, move live_updates, move events)
 
     MutateOutcome {
         partition_id: target_pid,
@@ -3946,8 +4022,8 @@ pub fn PartitionEngine.delete_subtree(
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
 {
-    let synced_index = 0u64
-    pe.apply_subtree_delete(prefix_path, auth_opt, client_id, mutation_id, base_revision, expected_generation, max_sync_delete_records_in, applied_update, mut synced_index)?
+    let group = ApplyGroup {}
+    pe.apply_subtree_delete(prefix_path, auth_opt, client_id, mutation_id, base_revision, expected_generation, max_sync_delete_records_in, applied_update, mut group)?
 }
 
 pub fn PartitionEngine.apply_subtree_delete(
@@ -3960,7 +4036,7 @@ pub fn PartitionEngine.apply_subtree_delete(
     expected_generation: Option<u64>,
     max_sync_delete_records_in: u64,
     applied_update: Option<zdb_core.consensus.raft_log.AppliedUpdate>,
-    mut synced_index: u64,
+    mut group: ApplyGroup,
 ) -> MutateOutcome
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
@@ -4205,7 +4281,7 @@ pub fn PartitionEngine.apply_subtree_delete(
     stage_meta_u64(mut batch, pid, zdb_core.partition.change_journal.meta_next_tx_id, tx_id + 1u64)
     write_rev_ts_to_batch(mut batch, pid, rev, zdb_core.io.clock.Clock.now_ns())
 
-    let applied_seq = apply_record_batch(pe, mut batch, applied_update, mut synced_index)?
+    let applied_seq = apply_record_batch(pe, mut batch, applied_update, mut group)?
 
     if rev == 1u64 { pe.index_mgr.note_partition_created() }
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)
@@ -4225,12 +4301,8 @@ pub fn PartitionEngine.apply_subtree_delete(
         rt.stats.deletes_total = rt.stats.deletes_total + deleted_count
     }
 
-    if deleted_paths.len() > 0u64 {
-        on_post_commit_built_in_indexes(pe, pid, rev, deleted_paths)
-    }
-
     record_commit_metrics(pe, start_ns)
-    notify_listeners(pe, events.view_of())
+    group.finish_record(pe, pid, rev, move deleted_paths, move events)
 
     MutateOutcome {
         partition_id: pid,

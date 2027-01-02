@@ -1,0 +1,213 @@
+namespace zdb_bench.raft_apply
+
+// Single-voter durability and state-machine cost. The proposal and apply
+// phases both use the normal disk-backed paths. No network or JWT parser
+// is on the clock. Every mutation carries an authenticated owner context.
+priv const batches: u64 = 32u64
+priv const data_size: u64 = 128u64
+
+priv fn make_engine(db: zdb_core.storage.lsm.LsmEngine) -> zdb_core.partition.partition_engine.PartitionEngine
+    fails { zdb_core.consensus.raft.RaftError }
+{
+    let rules = zdb_core.security.rls_compiler.RlsEngine.new()
+    try {
+        rules.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/items/$id"#,
+            can_get: .Some("record.owner == auth.uid"),
+            can_create: .Some("newRecord.owner == auth.uid"),
+            can_update: .Some("record.owner == auth.uid && newRecord.owner == auth.uid"),
+        })?
+    } catch { _ => fail zdb_core.consensus.raft.RaftError.InvalidPattern }
+    let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+    let tracker: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+    let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+        db, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+        move rules, mem, tracker, zdb_core.model.record.RecordConfig {},
+    )
+    if move mem is .Some(m) { m.close() }
+    if move tracker is .Some(t) { t.close() }
+    move pe
+}
+
+priv fn commands(width: u64, batch: u64, auth: zdb_core.security.jwt.AuthContext)
+    -> Vec<zdb_core.consensus.raft.RaftCommand> fails { zdb_core.model.path.PathError }
+{
+    let out: Vec<zdb_core.consensus.raft.RaftCommand> = Vec.with_capacity(width)
+    for i in 0u64..width {
+        let id = batch * width + i
+        out.push(.Mutate(zdb_core.consensus.raft.MutateCmd {
+            auth: .Some(auth.clone()),
+            env: zdb_core.model.mutation.MutationEnvelope {
+                client_id: "owner", mutation_id: "op-$id", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/k$i")?,
+                payload: .Object([
+                    zdb_core.model.value.Field { key: "data", value: .Bytes(Vec.filled(data_size, 85u8)) },
+                    zdb_core.model.value.Field { key: "n", value: .Int64(id.to_i64()) },
+                    zdb_core.model.value.Field { key: "owner", value: .String("owner") },
+                ].to_vec()),
+            },
+        }))
+    }
+    move out
+}
+
+priv fn measure(
+    dir: str, trial: u64, width: u64, strict: bool, posix: zdb_core_posix.posix_io.PosixStorageIo,
+) needs {
+    zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo,
+    std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions,
+} fails {
+    zdb_core.consensus.raft.RaftError, zdb_core.consensus.raft_log.RaftLogError,
+    zdb_core.storage.lsm.LsmError, zdb_core.partition.partition_engine.PartitionError,
+    zdb_core.model.path.PathError, std.sys.IoError,
+} {
+    let cfg = zdb_core.storage.lsm.LsmConfig {
+        max_memtable_bytes: 32u64 * 1024u64 * 1024u64,
+        wal_sync_durable_meta_per_commit: strict,
+    }
+    let group = zdb_core.consensus.raft.RaftConfig { auto_compact_threshold: 0u64, sync_writes: true }
+    let auth = zdb_core.security.jwt.AuthContext {
+        uid: "owner", authenticated: true, claims: .Object(Vec.new()), security_version: 1u64,
+    }
+    let samples = std.bytes.Bytes.new()
+    let reported = 0u64
+    let applied = 0u64
+    let segments = 0u64
+    let watermarks = 0u64
+    let barriers = 0u64
+    {
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+        defer db.close()
+        let pe = make_engine(db)?
+        defer pe.close()
+        let node = zdb_core.consensus.raft.RaftNode.init(
+            1u32, [1u32], group.duplicate(), 9065u64, pe, .None, .None, .None,
+        )?
+        defer node.close()
+        node.trigger_election_timeout()?
+        node.step()?
+        if !node.is_leader() || node.applied_index != 1u64 {
+            fail zdb_core.consensus.raft.RaftError.CorruptRaftState
+        }
+        let start_syncs = db.wal_sync_counts()
+        let start_files = posix.sync_stats()
+        for batch in 0u64..batches {
+            let input = commands(width, batch, auth)?
+            let t0 = zdb_bench.stats.now_ns()
+            let submitted = node.propose_command_batch(input.view_of())?
+            let t1 = zdb_bench.stats.now_ns()
+            node.step()?
+            let t2 = zdb_bench.stats.now_ns()
+            for proposal in submitted.view_of() {
+                let .Proposed { index, term } = proposal else { fail zdb_core.consensus.raft.RaftError.StorageFailure }
+                let result = node.poll_proposal(index, term)
+                let .Committed(r) = result else { fail zdb_core.consensus.raft.RaftError.StorageFailure }
+                reported += 1u64
+                if r.status != .Ok || r.replayed || r.revision != reported || index != reported + 1u64 {
+                    fail zdb_core.consensus.raft.RaftError.CorruptRaftState
+                }
+            }
+            let t3 = zdb_bench.stats.now_ns()
+            if submitted.len() != width || node.applied_index != reported + 1u64 ||
+               db.latest_applied_seq() != db.latest_durable_seq() || t1 <= t0 || t2 <= t1 || t3 < t2 {
+                fail zdb_core.consensus.raft.RaftError.CorruptRaftState
+            }
+            let proposal_ns = t1 - t0
+            let apply_ns = t2 - t1
+            let total_ns = t3 - t0
+            if batch > 0u64 { samples.push_byte(44u8) }
+            samples.push_str("[$proposal_ns,$apply_ns,$total_ns]")
+        }
+        let end_syncs = db.wal_sync_counts()
+        let end_files = posix.sync_stats()
+        segments = end_syncs.segments - start_syncs.segments
+        watermarks = end_syncs.watermarks - start_syncs.watermarks
+        barriers = end_files.primary - start_files.primary
+        applied = node.applied_index
+    }
+    // Reopen with a fresh log and policy engine. Check each surviving
+    // value, its revision and the durable applied cursor.
+    let reopen_start = zdb_bench.stats.now_ns()
+    {
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+        defer db.close()
+        let log = zdb_core.consensus.raft_log.RaftLog.open(db, group.group_id, true)?
+        defer log.close()
+        let pe = make_engine(db)?
+        defer pe.close()
+        if log.applied_index() != applied || log.last_index() != applied ||
+           pe.current_revision("items", .None)? != reported || reported != batches * width {
+            fail zdb_core.consensus.raft.RaftError.CorruptRaftState
+        }
+        for i in 0u64..width {
+            let path = zdb_core.model.path.Path.parse("/items/k$i")?
+            let row = pe.get(path, .Some(auth.clone()), .None)?
+            let .Some(r) = row else { fail zdb_core.consensus.raft.RaftError.CorruptRaftState }
+            let id = (batches - 1u64) * width + i
+            if r.revision != id + 1u64 || r.payload.get_field("n") != .Int64(id.to_i64()) ||
+               r.payload.get_field("data") != .Bytes(Vec.filled(data_size, 85u8)) {
+                fail zdb_core.consensus.raft.RaftError.CorruptRaftState
+            }
+        }
+    }
+    let reopen_ns = zdb_bench.stats.elapsed_ns_since(reopen_start)
+    let files = posix.sync_stats()
+    if files.failed != 0u64 || files.fallback != 0u64 || barriers != segments + watermarks {
+        fail zdb_core.consensus.raft.RaftError.StorageFailure
+    }
+    let crc = zdb_core_posix.checksum.CrcInstructions.provider()
+    let sync = zdb_bench.stats.host_sync()
+    let mode = if strict { "sidecar" } else { "inline" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"trial\":$trial,\"width\":$width,\"mode\":\"$mode\",\"file_sync\":\"$sync\",\"crc\":\"$crc\",")
+    out.push_str("\"batches\":$batches,\"data_bytes\":$data_size,\"reported\":$reported,\"recovered_index\":$applied,")
+    out.push_str("\"segment_syncs\":$segments,\"watermark_syncs\":$watermarks,\"measured_file_syncs\":$barriers,")
+    out.push_str("\"file_barriers\":{\"primary\":${files.primary},\"fallback\":${files.fallback},\"failed\":${files.failed}},")
+    out.push_str("\"reopen_ns\":$reopen_ns,\"samples_ns\":[")
+    out.push_bytes(samples.view_of())
+    out.push_str("]}\n")
+    std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+}
+
+priv fn run_one(trial: u64, width: u64, strict: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions }
+    fails {
+        zdb_core.consensus.raft.RaftError, zdb_core.consensus.raft_log.RaftLogError,
+        zdb_core.storage.lsm.LsmError, zdb_core.partition.partition_engine.PartitionError,
+        zdb_core.model.path.PathError, std.sys.IoError,
+    }
+{
+    let dir = ".hemefox-bench/raft-${zdb_bench.stats.now_ns()}"
+    std.sys.Fs.create_dir(dir)?
+    errdefer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+    let posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+    defer posix.close()
+    let network = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer network.close()
+    provide {
+        zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+        zdb_core_posix.real_clock.RealClock, zdb_core_posix.checksum.NativeChecksums,
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(network.handle()),
+    } {
+        measure(dir, trial, width, strict, posix)?
+    }
+    std.sys.Fs.remove_tree(dir)?
+}
+
+pub fn run() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions } {
+    std.sys.Fs.make_dir_all(".hemefox-bench") catch { e => { std.sys.Stdio.eprintln("${e}"); return 1u8 } }
+    let widths = [1u64, 8u64, 64u64]
+    for trial in 0u64..6u64 {
+        for slot in 0u64..3u64 {
+            let width = widths[(trial + slot) % 3u64]
+            let first = trial % 2u64 == 0u64
+            for strict in [first, !first] {
+                try { run_one(trial, width, strict)? } catch {
+                    std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Raft I/O failed: ${kind}"); return 1u8 }
+                    _ => { std.sys.Stdio.eprintln("Raft verification failed in trial $trial at width $width (sidecar=$strict)"); return 1u8 }
+                }
+            }
+        }
+    }
+    0u8
+}
