@@ -128,6 +128,10 @@ The [five timed trials per size](../bench/results/idle-reconnect.json) used comm
 | 1,000 | 1,000 | 22.208 | 18.649 | 22.744 |
 | 10,000 | 10,000 | 160.435 | 157.220 | 166.720 |
 
+## Verifying published results
+
+Use the full Git history to verify the recorded source trees. Verification checks the measured input files against the current checkout by default. Append `--historical` when checking results from an earlier commit. This still verifies the original tree, input digests, raw samples and calculations. Release checks require matching inputs. Updating a table requires a measurement from the current inputs.
+
 ## Durable Raft groups
 
 A single voter accepts groups of 1, 8 or 64 authenticated writes on local disk. Each write sets a record with a 128-byte data field, an integer and the owner ID. The first group creates the records. The next 31 update the same keys with distinct mutation IDs. The owner policy checks creation and update permissions. A verified caller context is supplied directly. This test excludes token parsing, network traffic, replication to other voters and client-side batching delays.
@@ -142,7 +146,7 @@ The harness rotates the order of the three group sizes and alternates which wate
 node bench/compare/build_release.mjs
 node bench/compare/run_raft_apply.mjs > build/raft-apply.json
 node bench/compare/run_raft_apply.mjs --verify build/raft-apply.json
-node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.json
+node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.json --historical
 ```
 
 ### Single-voter results
@@ -169,7 +173,7 @@ node bench/compare/build_release.mjs
 mkdir -p build/results
 node bench/compare/run_index_catchup.mjs > build/results/catchup.json
 node bench/compare/run_index_catchup.mjs --verify build/results/catchup.json
-node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-catchup.json
+node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-catchup.json --historical
 ```
 
 The runner alternates the two index types and the order of the direct and executor measurements. It launches six processes per index and measurement, 24 in all. Each process starts a fresh on-disk database. It builds one index over 1,024 rows and appends 4,096 records and their journal events with eight events per revision. Setup uses 128 records per durable batch and a separate WAL metadata barrier. Setup and final row verification are outside the measured interval.

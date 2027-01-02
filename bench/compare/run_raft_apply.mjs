@@ -8,9 +8,14 @@ import { storageInfo } from "./host_info.mjs";
 import { binaryInfo, sourceId, verifyBuild, verifySource } from "./source_id.mjs";
 
 const args = process.argv.slice(2);
+const historical = args.at(-1) === "--historical";
+if (historical) {
+  args.pop();
+  assert(["--verify", "--verify-tables"].includes(args[0]), "Historical checks cannot publish tables.");
+}
 const tables = args[0] === "--update-tables" || args[0] === "--verify-tables";
 assert(!args.length || (args.length === 2 && (args[0] === "--verify" || tables)),
-  "usage: run_raft_apply.mjs [--verify|--update-tables|--verify-tables file.json]");
+  "usage: run_raft_apply.mjs [--verify|--update-tables|--verify-tables file.json [--historical]]");
 const saved = args.length ? JSON.parse(readFileSync(args[1], "utf8")) : null;
 const executable = resolve(process.env.HEMEFOX_BENCH_BIN ?? "build/bin/hemefox-bench");
 const started = saved?.started ?? new Date().toISOString();
@@ -94,7 +99,7 @@ const summary = modes.flatMap(mode => widths.map(width => {
   };
 }));
 if (saved) {
-  verifySource(saved, { historical: true });
+  verifySource(saved, { historical });
   assert.deepEqual(saved.summary, summary);
   console.log(args[1], "36 disk trials, 1,152 proposal groups and 36 reopens verified");
 } else {

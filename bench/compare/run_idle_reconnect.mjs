@@ -49,15 +49,16 @@ function validate(report) {
 }
 
 if (verify) {
-  assert.equal(process.argv.length, 4);
+  const historical = process.argv[4] === "--historical";
+  assert.equal(process.argv.length, historical ? 5 : 4);
   const report = JSON.parse(await readFile(process.argv[3], "utf8"));
   verifyBuild(report, "hemefox");
-  verifySource(report, { historical: true });
+  verifySource(report, { historical });
   validate(report);
   process.exit(0);
 }
 assert(process.argv.length === 2 || (diagnostic && process.argv.length === 3),
-  "usage: run_idle_reconnect.mjs [--diagnostic | --verify report.json]");
+  "usage: run_idle_reconnect.mjs [--diagnostic | --verify report.json [--historical]]");
 const started = new Date().toISOString();
 const bin = resolve(process.env.HEMEFOX_SERVER_BIN ?? "build/bin/hemefox");
 const source = sourceId();
