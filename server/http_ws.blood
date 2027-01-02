@@ -2384,39 +2384,32 @@ priv fn recv_more_status_with_poller(
     mut buf: std.bytes.Bytes,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     timeout_ms: u64,
-    read_cap: u64 = std.sys.READ_SPARE,
+    read_cap: u64,
+    drained: bool,
 ) -> RecvMoreStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    // A request ending exactly at the buffer boundary usually has a
+    // reply in flight. A level-triggered wait sees already queued bytes
+    // too. Probe immediately for the initial read and incomplete frames.
+    let ready = !drained
     while true {
         let stopped = std.sync.Shared.with(stop) { a => a.load(.Acquire) }
         if stopped { return .EofOrErr }
-        let r: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Net.recv_upto(fd, mut buf, read_cap)?)
-        } catch {
-            e => .Err(e)
-        }
-        match r {
-            .Ok(n) => return if n > 0u64 { .ReadData } else { .EofOrErr },
-            .Err(ioe) => {
-                if ioe.kind != .WouldBlock { return .EofOrErr }
-                let now = std.sys.Clock.now()
-                if now >= deadline { return .TimedOut }
-                let wait_ns = std.num.min(deadline - now, 25_000_000u64)
-                let w_res: Result<u64, std.sys.IoError> = try {
-                    std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
-                }
-                match w_res {
-                    .Err(_) => return .EofOrErr,
-                    .Ok(ready) => {
-                        if ready == 0u64 {
-                            if std.sys.Clock.now() >= deadline { return .TimedOut }
-                            continue
-                        }
-                        continue
-                    }
-                }
+        if ready {
+            let r: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut buf, read_cap)?)
+            } catch { e => .Err(e) }
+            match r {
+                .Ok(n) => return if n > 0u64 { .ReadData } else { .EofOrErr },
+                .Err(ioe) => if ioe.kind != .WouldBlock { return .EofOrErr },
             }
         }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .TimedOut }
+        let wait_ns = std.num.min(deadline - now, 25_000_000u64)
+        ready = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? > 0u64
+        } catch { _ => return .EofOrErr }
     }
     .EofOrErr
 }
@@ -2662,7 +2655,7 @@ priv fn run_ws_session(
         defer { if move dispatch_conn is .Some(handle) { handle.close() } }
 
         // Read loop for incoming WS frames (RPC replies written directly under write_mu).
-        // Reuse a single persistent Poll fd across all frames on this connection (zero per-frame kqueue/epoll syscalls).
+        // Register read readiness once per session. A partial frame can read immediately.
         let read_poller_opt: Option<std.sys.Poller> = try {
             let p = std.sys.Poll.open()?
             let reg: Result<(), std.sys.IoError> = try {
@@ -2711,6 +2704,7 @@ priv fn run_ws_session(
             }
             match parsed_res {
                 .Err(.NeedMoreData) => {
+                    let drained = rx_head != 0u64 && rx_head == buf.len()
                     // Compact once, only when we need another socket read.
                     if rx_head > 0u64 {
                         zdb_server.http_codec.consume_prefix(mut buf, rx_head)
@@ -2755,7 +2749,7 @@ priv fn run_ws_session(
                     let read_cap = std.num.min(16_384u64, frame_limit + 16u64 - buf.len())
                     let recv_st = match std.mem.replace(mut read_poller_opt, .None) {
                         .Some(rp) => {
-                            let st_r = recv_more_status_with_poller(fd, mut rp, mut poll_events, mut buf, conn.closed, wait_ms, read_cap)
+                            let st_r = recv_more_status_with_poller(fd, mut rp, mut poll_events, mut buf, conn.closed, wait_ms, read_cap, drained)
                             read_poller_opt = .Some(move rp)
                             st_r
                         }
