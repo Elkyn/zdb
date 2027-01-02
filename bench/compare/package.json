@@ -1,0 +1,11 @@
+{
+  "name": "hemefox-comparison-drivers",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "ioredis": "6.2.0",
+    "pg": "8.23.1",
+    "rocksdb-native": "3.21.2"
+  }
+}

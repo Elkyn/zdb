@@ -14,6 +14,9 @@ export function inputDigest(root) {
   const files = ["workspace.blood", "package.lock", "scripts/build.sh", "scripts/setup_blood.sh",
     ".github/workflows/ci.yml", "ffi/include/zdb.h", "tests/embedded.c", "tests/embedded.mjs",
     "examples/kanban-realtime/server.mjs", "sdks/typescript/package.json", "sdks/typescript/tsconfig.json", "sdks/typescript/tsconfig.build.json"];
+  for (const name of ["bench/compare/package.json", "bench/compare/package-lock.json"]) {
+    if (existsSync(join(root, name))) files.push(name);
+  }
   for (const pkg of ["core", "core_posix", "cmd", "server", "bench", "ffi", "sim", "tests"]) {
     for (const name of readdirSync(join(root, pkg), { recursive: true })) {
       if (name.endsWith(".blood") || (pkg === "bench" && name.startsWith("compare/") &&
